@@ -1,0 +1,419 @@
+namespace whatsapp_mcp_blood
+
+/// Mock `StoreBackend` for standalone API and MCP tests.
+pub layer MockStore: StoreBackend {
+    fn search_contacts_json(query: str) -> str {
+        let w = std.json.Writer.new()
+        w.begin_array()
+        w.object { c =>
+            c.field_str("jid", "12025551234@s.whatsapp.net")
+            c.field_str("name", "Alice ($query)")
+            c.field_str("phone_number", "12025551234")
+        }
+        w.end_array()
+        w.finish()
+    }
+
+    fn get_contact_json(identifier: str) -> str {
+        let is_lid = identifier.ends_with("@lid")
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("identifier", identifier)
+        w.field_str("jid", if identifier.contains("@") { identifier } else { "${identifier}@s.whatsapp.net" })
+        w.field_bool("is_lid", is_lid)
+        w.field_str("name", "Alice")
+        w.field_bool("resolved", true)
+        w.end_object()
+        w.finish()
+    }
+
+    fn list_messages_json(params_json: str) -> str {
+        let c = std.json.Cursor.new(std.bytes.of_str(params_json))
+        let limit = c.u64_or("limit", 50u64) catch { std.json.Bad { .. } => 50u64 }
+        let w = std.json.Writer.new()
+        w.begin_array()
+        w.object { m =>
+            m.field_str("id", "MSG1")
+            m.field_str("chat_jid", "12025551234@s.whatsapp.net")
+            m.field_str("sender", "12025551234@s.whatsapp.net")
+            m.field_str("content", "hello world")
+            m.field_u64("requested_limit", limit)
+        }
+        w.end_array()
+        w.finish()
+    }
+
+    fn list_chats_json(_params_json: str) -> str {
+        "[{\"jid\":\"12025551234@s.whatsapp.net\",\"name\":\"Alice\",\"is_group\":false}]"
+    }
+
+    fn get_chat_json(chat_jid: str, _include_last_message: bool) -> str {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("jid", chat_jid)
+        w.field_str("name", "Alice")
+        w.field_bool("is_group", chat_jid.ends_with("@g.us"))
+        w.end_object()
+        w.finish()
+    }
+
+    fn get_direct_chat_by_contact_json(phone: str) -> str {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("jid", "${phone}@s.whatsapp.net")
+        w.field_str("name", "Alice")
+        w.end_object()
+        w.finish()
+    }
+
+    fn get_contact_chats_json(jid: str, _limit: u64, _page: u64) -> str {
+        let w = std.json.Writer.new()
+        w.begin_array()
+        w.object { c =>
+            c.field_str("jid", jid)
+            c.field_str("name", "Alice")
+        }
+        w.end_array()
+        w.finish()
+    }
+
+    fn get_last_interaction_json(jid: str) -> str {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("id", "MSG_LAST")
+        w.field_str("chat_jid", jid)
+        w.field_str("content", "latest message")
+        w.end_object()
+        w.finish()
+    }
+
+    fn get_message_context_json(message_id: str, before: u64, after: u64) -> str {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_object("message") { m =>
+            m.field_str("id", message_id)
+            m.field_str("content", "target")
+        }
+        w.field_u64("before_count", before)
+        w.field_u64("after_count", after)
+        w.end_object()
+        w.finish()
+    }
+
+    fn get_message_receipts_json(message_id: str, chat_jid: str) -> str {
+        let w = std.json.Writer.new()
+        w.begin_array()
+        w.object { r =>
+            r.field_str("message_id", message_id)
+            r.field_str("chat_jid", chat_jid)
+            r.field_str("status", "read")
+        }
+        w.end_array()
+        w.finish()
+    }
+
+    fn validate_mark_read(_chat_jid: str, _sender_jid: str, _message_ids_json: str) -> Option<str> {
+        Option.None
+    }
+
+    fn mark_chat_read(_chat_jid: str, _timestamp: str) {}
+
+    fn get_own_message_json(message_id: str, chat_jid: str) -> Option<str> {
+        if message_id == "MISSING" {
+            return Option.None
+        }
+        if message_id == "OLD_MSG" {
+            return Option.Some("{\"id\":\"OLD_MSG\",\"content\":\"old text\",\"media_type\":\"\",\"timestamp\":\"2020-01-01T00:00:00Z\"}")
+        }
+        if message_id == "MEDIA_MSG" {
+            return Option.Some("{\"id\":\"MEDIA_MSG\",\"content\":\"\",\"media_type\":\"image\",\"timestamp\":\"2026-12-24T11:55:00Z\"}")
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("id", message_id)
+        w.field_str("chat_jid", chat_jid)
+        w.field_str("content", "typo text")
+        w.field_str("media_type", "")
+        w.field_str("timestamp", "2026-12-24T11:55:00Z")
+        w.end_object()
+        Option.Some(w.finish())
+    }
+
+    fn mark_message_edited(_message_id: str, _chat_jid: str, _new_text: str, _edited_at: str) {}
+
+    fn mark_message_revoked(_message_id: str, _chat_jid: str, _deleted_at: str) {}
+
+    fn get_message_media_json(message_id: str, chat_jid: str) -> Option<str> {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("message_id", message_id)
+        w.field_str("chat_jid", chat_jid)
+        w.field_str("media_type", "image")
+        w.field_str("filename", "photo.jpg")
+        w.end_object()
+        Option.Some(w.finish())
+    }
+
+    fn get_oldest_message_json(chat_jid: str) -> Option<str> {
+        if chat_jid == "empty@s.whatsapp.net" {
+            return Option.None
+        }
+        Option.Some("{\"id\":\"ANCHOR1\",\"is_from_me\":false,\"timestamp\":\"2026-12-20T09:00:00Z\"}")
+    }
+
+    fn get_message_sender_json(_chat_jid: str, message_id: str) -> Option<str> {
+        if message_id == "SELF_MSG" {
+            return Option.Some("{\"sender\":\"me\",\"is_from_me\":true}")
+        }
+        if message_id == "MISSING" {
+            return Option.None
+        }
+        Option.Some("{\"sender\":\"12025551234@s.whatsapp.net\",\"is_from_me\":false}")
+    }
+}
+
+priv fn test_now_ns() -> i64 {
+    // 2026-12-24T12:00:00Z
+    let ts = std.time.parse_rfc3339("2026-12-24T12:00:00Z") catch {
+        std.Malformed { .. } => std.time.Timestamp { ns: 0 },
+    }
+    ts.ns
+}
+
+priv fn test_cfg() -> ApiConfig {
+    ApiConfig.new("secret-test-token-1234567890", 8080u16)
+}
+
+priv fn res_body(r: http.Response) -> str {
+    match r.body {
+        .Empty => "",
+        .Text(s) => s.clone(),
+        .Bytes(bs) => std.text.from_utf8_slice(bs.view_of()) catch {
+            std.Malformed { .. } => "",
+        },
+    }
+}
+
+test "auth rejects bad host and missing/bad bearer token" {
+    let cfg = test_cfg()
+    let allowed = cfg.allowed_hosts.view_of()
+    assert auth_check("127.0.0.1:8080", "Bearer secret-test-token-1234567890", cfg.token, allowed) == 0u16
+    assert auth_check("LOCALHOST:8080", "Bearer secret-test-token-1234567890", cfg.token, allowed) == 0u16
+    assert auth_check("[::1]:8080", "Bearer secret-test-token-1234567890", cfg.token, allowed) == 0u16
+    assert auth_check("evil.example.com:8080", "Bearer secret-test-token-1234567890", cfg.token, allowed) == 403u16
+    assert auth_check("localhost", "Bearer secret-test-token-1234567890", cfg.token, allowed) == 403u16
+    assert auth_check("127.0.0.1:8080", "", cfg.token, allowed) == 401u16
+    assert auth_check("127.0.0.1:8080", "Bearer wrong-token", cfg.token, allowed) == 401u16
+    assert auth_check("127.0.0.1:8080", "Basic secret-test-token-1234567890", cfg.token, allowed) == 401u16
+
+    let typing = TypingStore.new()
+    provide { MockEngineConnected, MockStore } {
+        let r403 = handle_http_request(.Get, "/api/health", "", "evil.test:8080", "Bearer secret-test-token-1234567890", "", test_now_ns(), cfg, typing)
+        assert r403.status == 403u16
+
+        let r401 = handle_http_request(.Get, "/api/health", "", "127.0.0.1:8080", "", "", test_now_ns(), cfg, typing)
+        assert r401.status == 401u16
+    }
+}
+
+test "health returns 200 when connected and 503 when disconnected" {
+    let cfg = test_cfg()
+    let auth = "Bearer secret-test-token-1234567890"
+    let typing = TypingStore.new()
+    provide { MockEngineConnected, MockStore } {
+        let r = handle_http_request(.Get, "/api/health", "", "127.0.0.1:8080", auth, "", test_now_ns(), cfg, typing)
+        assert r.status == 200u16
+        assert res_body(r).contains("\"status\":\"ok\"")
+        assert res_body(r).contains("\"connected\":true")
+    }
+    provide { MockEngineDisconnected, MockStore } {
+        let r = handle_http_request(.Get, "/api/health", "", "127.0.0.1:8080", auth, "", test_now_ns(), cfg, typing)
+        assert r.status == 503u16
+        assert res_body(r).contains("\"status\":\"disconnected\"")
+        assert res_body(r).contains("\"connected\":false")
+    }
+}
+
+test "typing store tracks active entries and expires after 30s TTL" {
+    let cfg = test_cfg()
+    let auth = "Bearer secret-test-token-1234567890"
+    let now = test_now_ns()
+    let typing = TypingStore.new()
+    let changed1 = typing.update("12025551234@s.whatsapp.net", "12025551234@s.whatsapp.net", true, "audio", now)
+    assert changed1
+    let changed2 = typing.update("12025551234@s.whatsapp.net", "12025551234@s.whatsapp.net", true, "audio", now + 1_000_000_000)
+    assert !changed2
+
+    provide { MockEngineConnected, MockStore } {
+        let r_active = handle_http_request(.Get, "/api/typing", "chat_jid=12025551234%40s.whatsapp.net", "127.0.0.1:8080", auth, "", now + 5_000_000_000, cfg, typing)
+        assert r_active.status == 200u16
+        assert res_body(r_active).contains("\"media\":\"audio\"")
+
+        let r_expired = handle_http_request(.Get, "/api/typing", "chat_jid=12025551234%40s.whatsapp.net", "127.0.0.1:8080", auth, "", now + 32_000_000_000, cfg, typing)
+        assert r_expired.status == 200u16
+        assert res_body(r_expired).contains("\"typing\":[]")
+
+        let r_post = handle_http_request(.Post, "/api/typing", "", "127.0.0.1:8080", auth, "{\"recipient\":\"12025551234\",\"is_typing\":true}", now, cfg, typing)
+        assert r_post.status == 200u16
+        assert res_body(r_post).contains("\"success\":true")
+    }
+    let cleared = typing.update("12025551234@s.whatsapp.net", "12025551234@s.whatsapp.net", false, "", now + 2_000_000_000)
+    assert cleared
+}
+
+test "all 15 REST routes and GET /api/messages dispatch via MockEngine" {
+    let cfg = test_cfg()
+    let auth = "Bearer secret-test-token-1234567890"
+    let now = test_now_ns()
+    let typing = TypingStore.new()
+    let engine_state = std.sync.Shared.new_mutex(MockEngineState.new())
+    let shared_for_check = std.sync.Shared.share(engine_state)
+
+    provide { MockEngine(engine_state), MockStore } {
+        let r_conn = handle_http_request(.Get, "/api/connection", "", "127.0.0.1:8080", auth, "", now, cfg, typing)
+        assert r_conn.status == 200u16
+        assert r_conn.header("Cache-Control") == .Some("no-store")
+
+        let r_reconn = handle_http_request(.Post, "/api/connection/reconnect", "", "127.0.0.1:8080", auth, "{}", now, cfg, typing)
+        assert r_reconn.status == 200u16
+
+        let r_send = handle_http_request(.Post, "/api/send", "", "127.0.0.1:8080", auth, "{\"recipient\":\"12025551234\",\"message\":\"Hello!\"}", now, cfg, typing)
+        assert r_send.status == 200u16
+
+        let r_send_blocked = handle_http_request(.Post, "/api/send", "", "127.0.0.1:8080", auth, "{\"recipient\":\"12025551234\",\"message\":\"WAKE_RESULT: ok\"}", now, cfg, typing)
+        assert r_send_blocked.status == 403u16
+
+        let r_mark = handle_http_request(.Post, "/api/mark-read", "", "127.0.0.1:8080", auth, "{\"chat_jid\":\"12025551234@s.whatsapp.net\",\"message_ids\":[\"M1\"]}", now, cfg, typing)
+        assert r_mark.status == 200u16
+
+        let r_react = handle_http_request(.Post, "/api/react", "", "127.0.0.1:8080", auth, "{\"recipient\":\"12025551234@s.whatsapp.net\",\"message_id\":\"M1\",\"emoji\":\"👍\"}", now, cfg, typing)
+        assert r_react.status == 200u16
+
+        let r_dl = handle_http_request(.Post, "/api/download", "", "127.0.0.1:8080", auth, "{\"message_id\":\"M1\",\"chat_jid\":\"12025551234@s.whatsapp.net\"}", now, cfg, typing)
+        assert r_dl.status == 200u16
+
+        let r_hist = handle_http_request(.Post, "/api/history", "", "127.0.0.1:8080", auth, "{\"chat_jid\":\"12025551234@s.whatsapp.net\",\"count\":100}", now, cfg, typing)
+        assert r_hist.status == 200u16
+
+        let r_hist_404 = handle_http_request(.Post, "/api/history", "", "127.0.0.1:8080", auth, "{\"chat_jid\":\"empty@s.whatsapp.net\"}", now, cfg, typing)
+        assert r_hist_404.status == 404u16
+
+        let r_edit = handle_http_request(.Post, "/api/edit", "", "127.0.0.1:8080", auth, "{\"chat_jid\":\"12025551234@s.whatsapp.net\",\"message_id\":\"M1\",\"text\":\"fixed text\"}", now, cfg, typing)
+        assert r_edit.status == 200u16
+
+        let r_edit_old = handle_http_request(.Post, "/api/edit", "", "127.0.0.1:8080", auth, "{\"chat_jid\":\"12025551234@s.whatsapp.net\",\"message_id\":\"OLD_MSG\",\"text\":\"fixed\"}", now, cfg, typing)
+        assert r_edit_old.status == 409u16
+
+        let r_revoke = handle_http_request(.Post, "/api/revoke", "", "127.0.0.1:8080", auth, "{\"chat_jid\":\"12025551234@s.whatsapp.net\",\"message_id\":\"M1\"}", now, cfg, typing)
+        assert r_revoke.status == 200u16
+
+        let r_gp = handle_http_request(.Post, "/api/group-profile", "", "127.0.0.1:8080", auth, "{\"chat_jid\":\"120363000000000001@g.us\",\"message_id\":\"M1\"}", now, cfg, typing)
+        assert r_gp.status == 200u16
+
+        let r_gc = handle_http_request(.Post, "/api/group/create", "", "127.0.0.1:8080", auth, "{\"name\":\"Test Group\",\"participants\":[\"12025551234\"]}", now, cfg, typing)
+        assert r_gc.status == 200u16
+
+        let r_gpart = handle_http_request(.Post, "/api/group/participants", "", "127.0.0.1:8080", auth, "{\"jid\":\"120363000000000001@g.us\",\"action\":\"add\",\"participants\":[\"12025551234\"]}", now, cfg, typing)
+        assert r_gpart.status == 200u16
+
+        let r_gname = handle_http_request(.Post, "/api/group/name", "", "127.0.0.1:8080", auth, "{\"jid\":\"120363000000000001@g.us\",\"name\":\"New Name\"}", now, cfg, typing)
+        assert r_gname.status == 200u16
+
+        let r_msgs = handle_http_request(.Get, "/api/messages", "limit=10", "127.0.0.1:8080", auth, "", now, cfg, typing)
+        assert r_msgs.status == 200u16
+        assert res_body(r_msgs).contains("\"requested_limit\":10")
+    }
+
+    let call_count = shared_for_check.with_mutex { st => st.calls.len() }
+    assert call_count == 12u64
+    std.sync.Shared.release_mutex(move shared_for_check)
+    std.sync.Shared.release_mutex(move engine_state)
+}
+
+test "RestExchange works through pkg/http TestServer" {
+    let cfg = test_cfg()
+    let typing = std.sync.Shared.new_mutex(TypingStore.new())
+    let typing_release = std.sync.Shared.share(typing)
+    let ok = false
+    let body = ""
+    provide { MockEngineConnected, MockStore, std.sys.Clock.Fixed, RestExchange(cfg, typing) } {
+        let srv_opt = try {
+            Option.Some(http.TestServer.new()?)
+        } catch {
+            _ => Option<http.TestServer>.None,
+        }
+        if srv_opt is .Some(srv) {
+            let req = http.TestReq.get("/api/health")
+                .host("127.0.0.1:8080")
+                .bearer("secret-test-token-1234567890")
+            let res = srv.call(req)
+            ok = res.is_ok()
+            body = res.body_text() catch { std.Malformed { .. } => "" }
+        }
+    }
+    std.sync.Shared.release_mutex(move typing_release)
+    std.sync.Shared.release_mutex(move typing)
+    assert ok
+    assert body.contains("\"status\":\"ok\"")
+}
+
+test "webhook payloads match Go wire format and gate X-Bridge-Token" {
+    let p = build_message_webhook(
+        "12025551234@s.whatsapp.net",
+        "hi there",
+        "12025551234@s.whatsapp.net",
+        false,
+        "",
+        "",
+        "",
+        Option.None,
+        [],
+        "MSG_1",
+    )
+    let j = std.json.encode(p)
+    assert j.contains("\"chatJID\":\"12025551234@s.whatsapp.net\"")
+    assert j.contains("\"isFromMe\":false")
+    assert j.contains("\"messageId\":\"MSG_1\"")
+    assert !j.contains("mediaBase64")
+    assert !j.contains("reactionEmoji")
+
+    let r_payload = build_reaction_webhook("me", "12025551234@s.whatsapp.net", true, "RX1", "MSG_1", "")
+    let rj = std.json.encode(r_payload)
+    assert rj.contains("\"eventType\":\"reaction\"")
+    assert rj.contains("\"reactionRemoved\":true")
+
+    let t_payload = build_typing_webhook("12025551234@s.whatsapp.net", "12025551234@s.whatsapp.net", true, "audio", 1766577600)
+    let tj = std.json.encode(t_payload)
+    assert tj.contains("\"eventType\":\"typing\"")
+    assert tj.contains("\"isTyping\":true")
+
+    let implicit_cfg = WebhookConfig {
+        enabled: true,
+        url: DEFAULT_WEBHOOK_URL,
+        explicit_url: false,
+        auth_token: "tok-123",
+    }
+    assert !should_send_webhook_token(implicit_cfg)
+
+    let explicit_cfg = WebhookConfig {
+        enabled: true,
+        url: "http://127.0.0.1:9999/hook",
+        explicit_url: true,
+        auth_token: "tok-123",
+    }
+    assert should_send_webhook_token(explicit_cfg)
+
+    let req = build_webhook_request(explicit_cfg, j)
+    assert req.headers.get("X-Bridge-Token") == .Some("tok-123")
+    let req_no_tok = build_webhook_request(implicit_cfg, j)
+    assert req_no_tok.headers.get("X-Bridge-Token").is_none()
+}
+
+test "wa_ffi parses engine responses and exposes 7 C-ABI symbols" {
+    assert wa_engine_c_abi_symbols().len() == 7u64
+    let init_json = encode_engine_init_config(EngineInitConfig {})
+    assert init_json.contains("whatsapp_db_path")
+    assert parse_engine_response("{\"ok\":true}").ok
+    assert !parse_engine_response("{\"ok\":false,\"error\":\"boom\"}").ok
+    assert engine_error_message(parse_engine_response("{\"ok\":false,\"error\":\"boom\"}")) == "boom"
+}

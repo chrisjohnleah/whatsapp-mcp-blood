@@ -1,0 +1,223 @@
+namespace whatsapp_mcp_blood
+
+priv fn count_tools_in_response(json: str) -> u64 {
+    let root = std.json.Cursor.new(std.bytes.of_str(json))
+    let tools = root.field("result") catch { std.json.Bad { .. } => return 0u64 }
+    let arr = tools.field("tools") catch { std.json.Bad { .. } => return 0u64 }
+    let count: u64 = 0u64
+    loop {
+        let next = arr.next_elem() catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+        if next is .None {
+            break
+        }
+        count += 1u64
+    }
+    count
+}
+
+priv fn response_error_code(json: str) -> i64 {
+    let root = std.json.Cursor.new(std.bytes.of_str(json))
+    let err = root.field("error") catch { std.json.Bad { .. } => return 0 }
+    err.i64_or("code", 0) catch { std.json.Bad { .. } => 0 }
+}
+
+test "mcp initialize negotiates protocol version and returns serverInfo" {
+    let cfg = McpConfig.default()
+    provide { MockEngineConnected, MockStore } {
+        let r24 = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
+            cfg,
+        )
+        let .Some(s24) = r24 else {
+            assert false
+            return
+        }
+        assert s24.contains("\"protocolVersion\":\"2024-11-05\"")
+        assert s24.contains("\"name\":\"whatsapp-mcp-blood\"")
+
+        let r25 = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}",
+            cfg,
+        )
+        let .Some(s25) = r25 else {
+            assert false
+            return
+        }
+        assert s25.contains("\"protocolVersion\":\"2025-03-26\"")
+
+        // Notification produces no stdout reply.
+        let notif = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            cfg,
+        )
+        assert notif.is_none()
+
+        let ping = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}",
+            cfg,
+        )
+        let .Some(ps) = ping else {
+            assert false
+            return
+        }
+        assert ps.contains("\"result\":{}")
+    }
+}
+
+test "mcp tools/list returns 22 default tools and 24 with opt-in" {
+    provide { MockEngineConnected, MockStore } {
+        let r22 = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}",
+            McpConfig { allow_own_message_changes: false },
+        )
+        let .Some(s22) = r22 else {
+            assert false
+            return
+        }
+        assert count_tools_in_response(s22) == 22u64
+        assert !s22.contains("\"name\":\"edit_message\"")
+        assert !s22.contains("\"name\":\"delete_message\"")
+
+        let r24 = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}",
+            McpConfig { allow_own_message_changes: true },
+        )
+        let .Some(s24) = r24 else {
+            assert false
+            return
+        }
+        assert count_tools_in_response(s24) == 24u64
+        assert s24.contains("\"name\":\"edit_message\"")
+        assert s24.contains("\"name\":\"delete_message\"")
+    }
+}
+
+test "mcp tools/call dispatches read, write, and opt-in tools" {
+    let cfg = McpConfig { allow_own_message_changes: true }
+    let engine_state = std.sync.Shared.new_mutex(MockEngineState.new())
+    let check_state = std.sync.Shared.share(engine_state)
+
+    provide { MockEngine(engine_state), MockStore } {
+        let r_search = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search_contacts\",\"arguments\":{\"query\":\"Ali\"}}}",
+            cfg,
+        )
+        let .Some(ss) = r_search else {
+            assert false
+            return
+        }
+        assert ss.contains("Alice (Ali)")
+
+        let r_contact = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"get_contact\",\"arguments\":{\"phone\":\"12025551234\"}}}",
+            cfg,
+        )
+        let .Some(cs) = r_contact else {
+            assert false
+            return
+        }
+        assert cs.contains("12025551234@s.whatsapp.net")
+
+        let r_msgs = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_messages\",\"arguments\":{\"limit\":12}}}",
+            cfg,
+        )
+        let .Some(ms) = r_msgs else {
+            assert false
+            return
+        }
+        assert ms.contains("MSG1")
+
+        let r_send = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"send_message\",\"arguments\":{\"recipient\":\"12025551234\",\"message\":\"hi\"}}}",
+            cfg,
+        )
+        let .Some(snd) = r_send else {
+            assert false
+            return
+        }
+        assert snd.contains("Message sent")
+
+        let r_edit = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"edit_message\",\"arguments\":{\"chat_jid\":\"12025551234@s.whatsapp.net\",\"message_id\":\"M1\",\"new_text\":\"fixed\"}}}",
+            cfg,
+        )
+        let .Some(ed) = r_edit else {
+            assert false
+            return
+        }
+        assert ed.contains("\\\"ok\\\":true")
+
+        let r_del = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_message\",\"arguments\":{\"chat_jid\":\"12025551234@s.whatsapp.net\",\"message_id\":\"M1\"}}}",
+            cfg,
+        )
+        let .Some(dl) = r_del else {
+            assert false
+            return
+        }
+        assert dl.contains("\\\"ok\\\":true")
+    }
+
+    let n = check_state.with_mutex { st => st.calls.len() }
+    assert n == 3u64
+    std.sync.Shared.release_mutex(move check_state)
+    std.sync.Shared.release_mutex(move engine_state)
+}
+
+test "mcp returns proper JSON-RPC error codes" {
+    let cfg = McpConfig.default()
+    provide { MockEngineConnected, MockStore } {
+        let bad_json = handle_mcp_line("{not json", cfg)
+        let .Some(bj) = bad_json else {
+            assert false
+            return
+        }
+        assert response_error_code(bj) == JSONRPC_PARSE_ERROR
+
+        let bad_req = handle_mcp_line("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}", cfg)
+        let .Some(br) = bad_req else {
+            assert false
+            return
+        }
+        assert response_error_code(br) == JSONRPC_INVALID_REQUEST
+
+        let unknown_method = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"bogus/method\"}", cfg)
+        let .Some(um) = unknown_method else {
+            assert false
+            return
+        }
+        assert response_error_code(um) == JSONRPC_METHOD_NOT_FOUND
+
+        let unknown_tool = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"edit_message\",\"arguments\":{\"chat_jid\":\"a@s.whatsapp.net\",\"message_id\":\"1\",\"new_text\":\"x\"}}}",
+            cfg,
+        )
+        let .Some(ut) = unknown_tool else {
+            assert false
+            return
+        }
+        assert response_error_code(ut) == JSONRPC_INVALID_PARAMS
+    }
+}
+
+test "serve_mcp_stdio streams newline-delimited requests with zero stray stdout" {
+    let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n"
+    provide { std.sys.Stdio.Capture, MockEngineConnected, MockStore } {
+        std.sys.Stdio.Capture.feed_text(input)
+        serve_mcp_stdio(McpConfig.default()) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+        }
+        let out = std.sys.Stdio.Capture.stdout_text() catch {
+            std.Malformed { .. } => "",
+        }
+        let lines = out.trim().lines()
+        assert lines.len() == 2u64
+        assert lines[0].contains("\"id\":1")
+        assert lines[1].contains("\"id\":2")
+        assert count_tools_in_response(lines[1]) == 22u64
+    }
+}

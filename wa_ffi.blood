@@ -1,0 +1,366 @@
+namespace whatsapp_mcp_blood
+
+/// Result envelope returned by engine operations.
+@derive(std.Eq, std.Show)
+pub struct EngineResponse {
+    pub ok: bool,
+    pub body: str,
+}
+
+pub fn EngineResponse.success(body: str) -> EngineResponse {
+    EngineResponse { ok: true, body: body.clone() }
+}
+
+pub fn EngineResponse.error(message: str) -> EngineResponse {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("error", message)
+    w.end_object()
+    EngineResponse { ok: false, body: w.finish() }
+}
+
+/// Configuration passed as JSON to `wa_engine_init`.
+@derive(std.Json, std.Eq)
+pub struct EngineInitConfig {
+    pub whatsapp_db_path: str = "store/whatsapp.db",
+    pub store_dir: str = "store",
+    pub device_name: str = "whatsapp-mcp-blood",
+    pub full_history_pair: bool = false,
+    pub auto_download_media: bool = true,
+    pub media_roots: Vec<str> = [],
+}
+
+/// Connection status snapshot matching `GET /api/connection` and `wa_engine_status()`.
+@derive(std.Json, std.Eq)
+pub struct ConnectionSnapshot {
+    pub state: str = "disconnected",
+    pub connected: bool = false,
+    pub paired: bool = false,
+    pub message: str = "",
+    @std.Json(rename: "qrCode")
+    pub qr_code: str = "",
+    @std.Json(rename: "qrExpiresAt")
+    pub qr_expires_at: str = "",
+    @std.Json(rename: "updatedAt")
+    pub updated_at: str = "",
+    @std.Json(rename: "lastError")
+    pub last_error: str = "",
+}
+
+/// Engine service abstraction decoupling HTTP/MCP layers from `native/wa_engine`.
+///
+/// Integration wires the Go `c-archive` FFI layer (`libwa_engine.a`) to this service;
+/// tests and offline benchmark mode provide `MockEngine`.
+pub service EngineBackend {
+    fn status() -> EngineResponse
+    fn call(action: str, payload_json: str) -> EngineResponse
+    fn poll_event(timeout_ms: i32) -> Option<str>
+    fn is_connected() -> bool
+    fn is_paired() -> bool
+}
+
+/// Storage service abstraction decoupling HTTP/MCP layers from `store.blood`.
+///
+/// Integration wires the `bsqlite` store directly to this service;
+/// tests provide a mock in-memory `StoreBackend`.
+pub service StoreBackend {
+    fn search_contacts_json(query: str) -> str
+    fn get_contact_json(identifier: str) -> str
+    fn list_messages_json(params_json: str) -> str
+    fn list_chats_json(params_json: str) -> str
+    fn get_chat_json(chat_jid: str, include_last_message: bool) -> str
+    fn get_direct_chat_by_contact_json(phone: str) -> str
+    fn get_contact_chats_json(jid: str, limit: u64, page: u64) -> str
+    fn get_last_interaction_json(jid: str) -> str
+    fn get_message_context_json(message_id: str, before: u64, after: u64) -> str
+    fn get_message_receipts_json(message_id: str, chat_jid: str) -> str
+    fn validate_mark_read(chat_jid: str, sender_jid: str, message_ids_json: str) -> Option<str>
+    fn mark_chat_read(chat_jid: str, timestamp: str)
+    fn get_own_message_json(message_id: str, chat_jid: str) -> Option<str>
+    fn mark_message_edited(message_id: str, chat_jid: str, new_text: str, edited_at: str)
+    fn mark_message_revoked(message_id: str, chat_jid: str, deleted_at: str)
+    fn get_message_media_json(message_id: str, chat_jid: str) -> Option<str>
+    fn get_oldest_message_json(chat_jid: str) -> Option<str>
+    fn get_message_sender_json(chat_jid: str, message_id: str) -> Option<str>
+}
+
+/// Encodes `EngineInitConfig` into JSON for `wa_engine_init(config_json)`.
+pub fn encode_engine_init_config(cfg: EngineInitConfig) -> str {
+    std.json.encode(cfg)
+}
+
+/// Parses a JSON response returned by `wa_engine_init` / `wa_engine_start` /
+/// `wa_engine_stop` / `wa_engine_status` / `wa_engine_call`.
+///
+/// Treats `"ok": false` or `"error": "..."` (when `"ok"` is absent or false) as failure.
+/// Bare JSON objects without `"ok": false` are treated as success.
+pub fn parse_engine_response(raw: str) -> EngineResponse {
+    if raw.is_empty() {
+        return EngineResponse.error("empty engine response")
+    }
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let ok_opt = c.opt_bool("ok") catch {
+        std.json.Bad { .. } => return EngineResponse.error("invalid JSON from engine"),
+    }
+    match ok_opt {
+        .Some(false) => EngineResponse { ok: false, body: raw.clone() },
+        .Some(true) => EngineResponse { ok: true, body: raw.clone() },
+        .None => {
+            let err_opt = c.opt_str("error") catch {
+                std.json.Bad { .. } => Option<str>.None,
+            }
+            match err_opt {
+                .Some(e) if !e.is_empty() => EngineResponse { ok: false, body: raw.clone() },
+                _ => EngineResponse { ok: true, body: raw.clone() },
+            }
+        },
+    }
+}
+
+/// Extracts an `"error"` or `"message"` string from an engine response body.
+pub fn engine_error_message(resp: EngineResponse) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(resp.body))
+    let err_opt = c.opt_str("error") catch {
+        std.json.Bad { .. } => Option<str>.None,
+    }
+    if err_opt is .Some(e) && !e.is_empty() {
+        return e
+    }
+    let msg_opt = c.opt_str("message") catch {
+        std.json.Bad { .. } => Option<str>.None,
+    }
+    if msg_opt is .Some(m) && !m.is_empty() {
+        return m
+    }
+    resp.body.clone()
+}
+
+/// Returns the exact C-ABI symbol list implemented by `native/wa_engine` (`libwa_engine.a`).
+///
+/// Enable these in `package.blood` when linking `libwa_engine.a`:
+/// ```text
+/// ffi: Ffi {
+///     symbols: [
+///         "wa_engine_init",
+///         "wa_engine_start",
+///         "wa_engine_stop",
+///         "wa_engine_status",
+///         "wa_engine_call",
+///         "wa_engine_poll_event",
+///         "wa_engine_free",
+///     ]
+///     macos: Link {
+///         libs: ["wa_engine"]
+///         lib_dirs: ["native/wa_engine"]
+///         frameworks: ["CoreFoundation", "Security"]
+///     }
+/// }
+/// ```
+///
+/// Matching `extern service` declaration once `ffi:` is enabled:
+/// ```text
+/// extern service WaEngineC {
+///     fn init(config_json: std.ffi.CStr) -> std.ffi.Ptr<u8> = "wa_engine_init"
+///     fn start() -> std.ffi.Ptr<u8> = "wa_engine_start"
+///     fn stop() -> std.ffi.Ptr<u8> = "wa_engine_stop"
+///     fn status() -> std.ffi.Ptr<u8> = "wa_engine_status"
+///     fn call(action: std.ffi.CStr, payload_json: std.ffi.CStr) -> std.ffi.Ptr<u8> = "wa_engine_call"
+///     fn poll_event(timeout_ms: i32) -> std.ffi.Ptr<u8> = "wa_engine_poll_event"
+///     fn free_str(ptr: std.ffi.Ptr<u8>) = "wa_engine_free"
+/// }
+/// ```
+pub fn wa_engine_c_abi_symbols() -> Vec<str> {
+    [
+        "wa_engine_init",
+        "wa_engine_start",
+        "wa_engine_stop",
+        "wa_engine_status",
+        "wa_engine_call",
+        "wa_engine_poll_event",
+        "wa_engine_free",
+    ]
+}
+
+/// Recorded call captured by `MockEngine`.
+@derive(std.Eq, std.Show)
+pub struct MockEngineCall {
+    pub action: str,
+    pub payload_json: str,
+}
+
+/// Mutable state backing `MockEngine` for pure-Blood tests and offline benchmarks.
+pub struct MockEngineState {
+    pub connected: bool = true,
+    pub paired: bool = true,
+    pub state_label: str = "connected",
+    pub message: str = "Connected to WhatsApp",
+    pub last_error: str = "",
+    pub qr_code: str = "",
+    pub qr_expires_at: str = "",
+    pub updated_at: str = "2026-12-24T12:00:00Z",
+    pub calls: Vec<MockEngineCall> = [],
+    pub events: Vec<str> = [],
+    pub canned: Map<str, EngineResponse> = Map.new(),
+}
+
+pub fn MockEngineState.new() -> MockEngineState {
+    MockEngineState {}
+}
+
+pub fn MockEngineState.disconnected() -> MockEngineState {
+    MockEngineState {
+        connected: false,
+        paired: true,
+        state_label: "disconnected",
+        message: "Disconnected from WhatsApp",
+        last_error: "network offline",
+    }
+}
+
+pub fn MockEngineState.with_response(
+    mut s: MockEngineState,
+    action: str,
+    move resp: EngineResponse,
+) {
+    s.canned.insert(action.clone(), move resp)
+}
+
+pub fn MockEngineState.push_event(mut s: MockEngineState, event_json: str) {
+    s.events.push(event_json.clone())
+}
+
+pub fn MockEngineState.snapshot_json(s: MockEngineState) -> str {
+    let snap = ConnectionSnapshot {
+        state: s.state_label.clone(),
+        connected: s.connected,
+        paired: s.paired,
+        message: s.message.clone(),
+        qr_code: s.qr_code.clone(),
+        qr_expires_at: s.qr_expires_at.clone(),
+        updated_at: s.updated_at.clone(),
+        last_error: s.last_error.clone(),
+    }
+    std.json.encode(snap)
+}
+
+priv fn default_mock_action_response(action: str, connected: bool) -> EngineResponse {
+    if action == "reconnect" {
+        return EngineResponse.success("{\"state\":\"connecting\",\"connected\":false,\"paired\":true,\"message\":\"Reconnecting\",\"qrCode\":\"\",\"qrExpiresAt\":\"\",\"updatedAt\":\"2026-12-24T12:00:00Z\",\"lastError\":\"\"}")
+    }
+    if !connected {
+        return EngineResponse.error("Not connected to WhatsApp")
+    }
+    match action {
+        "send" => EngineResponse.success("{\"success\":true,\"message\":\"Message sent\"}"),
+        "mark_read" => EngineResponse.success("{\"success\":true,\"message\":\"Messages marked as read\"}"),
+        "react" => EngineResponse.success("{\"ok\":true}"),
+        "download" => EngineResponse.success("{\"success\":true,\"message\":\"Successfully downloaded image media\",\"filename\":\"photo.jpg\",\"path\":\"/tmp/wa/photo.jpg\"}"),
+        "typing" => EngineResponse.success("{\"success\":true,\"message\":\"Typing indicator updated\"}"),
+        "history" => EngineResponse.success("{\"success\":true,\"message\":\"History sync requested\"}"),
+        "edit" => EngineResponse.success("{\"ok\":true}"),
+        "revoke" => EngineResponse.success("{\"ok\":true}"),
+        "group_profile" => EngineResponse.success("{\"picture_url\":\"https://example.invalid/pic.jpg\",\"photo_available\":true}"),
+        "group_create" => EngineResponse.success("{\"jid\":\"120363000000000001@g.us\",\"failed\":[]}"),
+        "group_participants" => EngineResponse.success("{\"ok\":true,\"results\":[]}"),
+        "group_name" => EngineResponse.success("{\"ok\":true,\"jid\":\"120363000000000001@g.us\",\"name\":\"Renamed\"}"),
+        "resolve_lid" => EngineResponse.success("{\"ok\":true,\"lid\":\"184125298348272@lid\"}"),
+        "resolve_pn" => EngineResponse.success("{\"ok\":true,\"pn\":\"12025551234@s.whatsapp.net\"}"),
+        _ => EngineResponse.error("unknown action: $action"),
+    }
+}
+
+/// Pure-Blood mock `EngineBackend` backed by a `Shared<Mutex<MockEngineState>>`.
+pub layer MockEngine(
+    shared: std.sync.Shared<std.sync.Mutex<MockEngineState>>,
+): EngineBackend {
+    fn status() -> EngineResponse {
+        shared.with_mutex { st =>
+            EngineResponse.success(st.snapshot_json())
+        }
+    }
+
+    fn call(action: str, payload_json: str) -> EngineResponse {
+        shared.with_mutex { st =>
+            st.calls.push(MockEngineCall {
+                action: action.clone(),
+                payload_json: payload_json.clone(),
+            })
+            if st.canned.lookup(action) is .Some(resp) {
+                return resp
+            }
+            default_mock_action_response(action, st.connected)
+        }
+    }
+
+    fn poll_event(_timeout_ms: i32) -> Option<str> {
+        shared.with_mutex { st =>
+            if st.events.is_empty() {
+                return Option.None
+            }
+            let first = st.events[0].clone()
+            let rest: Vec<str> = []
+            for i in 1..st.events.len() {
+                rest.push(st.events[i].clone())
+            }
+            st.events = rest
+            Option.Some(first)
+        }
+    }
+
+    fn is_connected() -> bool {
+        shared.with_mutex { st => st.connected }
+    }
+
+    fn is_paired() -> bool {
+        shared.with_mutex { st => st.paired }
+    }
+}
+
+/// Stateless connected mock `EngineBackend` for quick tests that don't inspect calls.
+pub layer MockEngineConnected: EngineBackend {
+    fn status() -> EngineResponse {
+        let st = MockEngineState.new()
+        EngineResponse.success(st.snapshot_json())
+    }
+
+    fn call(action: str, _payload_json: str) -> EngineResponse {
+        default_mock_action_response(action, true)
+    }
+
+    fn poll_event(_timeout_ms: i32) -> Option<str> {
+        Option.None
+    }
+
+    fn is_connected() -> bool {
+        true
+    }
+
+    fn is_paired() -> bool {
+        true
+    }
+}
+
+/// Stateless disconnected mock `EngineBackend` for 503 health/offline tests.
+pub layer MockEngineDisconnected: EngineBackend {
+    fn status() -> EngineResponse {
+        let st = MockEngineState.disconnected()
+        EngineResponse.success(st.snapshot_json())
+    }
+
+    fn call(action: str, _payload_json: str) -> EngineResponse {
+        default_mock_action_response(action, false)
+    }
+
+    fn poll_event(_timeout_ms: i32) -> Option<str> {
+        Option.None
+    }
+
+    fn is_connected() -> bool {
+        false
+    }
+
+    fn is_paired() -> bool {
+        true
+    }
+}

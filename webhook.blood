@@ -1,0 +1,289 @@
+namespace whatsapp_mcp_blood
+
+/// Default local webhook endpoint when `WEBHOOK_URL` is unset or empty.
+/// Matches `whatsapp-bridge/webhook.go`.
+pub const DEFAULT_WEBHOOK_URL: str = "http://localhost:8769/whatsapp/webhook"
+
+/// Maximum file size (10 MB) that will be base64-encoded into `mediaBase64`.
+pub const MAX_MEDIA_BASE64_BYTES: u64 = 10_485_760u64
+
+/// Outbound webhook HTTP timeout in milliseconds (30 seconds).
+pub const WEBHOOK_TIMEOUT_MS: u64 = 30_000u64
+
+/// Webhook payload matching `whatsapp-bridge/webhook.go` `WebhookPayload`.
+@derive(std.Json, std.Eq)
+pub struct WebhookPayload {
+    @std.Json(rename: "eventType", omit_empty: true)
+    pub event_type: str = "",
+    pub sender: str = "",
+    pub content: str = "",
+    @std.Json(rename: "chatJID")
+    pub chat_jid: str = "",
+    @std.Json(rename: "isFromMe")
+    pub is_from_me: bool = false,
+    @std.Json(rename: "quotedMessageId", omit_empty: true)
+    pub quoted_message_id: str = "",
+    @std.Json(rename: "quotedSender", omit_empty: true)
+    pub quoted_sender: str = "",
+    @std.Json(rename: "quotedContent", omit_empty: true)
+    pub quoted_content: str = "",
+    @std.Json(rename: "quotedIsFromMe", omit_empty: true)
+    pub quoted_is_from_me: Option<bool> = Option.None,
+    @std.Json(rename: "mentionedJids", omit_empty: true)
+    pub mentioned_jids: Vec<str> = [],
+    @std.Json(rename: "messageId", omit_empty: true)
+    pub message_id: str = "",
+    @std.Json(rename: "mediaType", omit_empty: true)
+    pub media_type: str = "",
+    @std.Json(rename: "mimeType", omit_empty: true)
+    pub mime_type: str = "",
+    @std.Json(rename: "mediaFilename", omit_empty: true)
+    pub media_filename: str = "",
+    @std.Json(rename: "mediaBase64", omit_empty: true)
+    pub media_base64: str = "",
+    @std.Json(rename: "reactionToMessageId", omit_empty: true)
+    pub reaction_to_message_id: str = "",
+    @std.Json(rename: "reactionEmoji", omit_empty: true)
+    pub reaction_emoji: Option<str> = Option.None,
+    @std.Json(rename: "reactionRemoved", omit_empty: true)
+    pub reaction_removed: Option<bool> = Option.None,
+}
+
+/// Typing/composing webhook payload matching `whatsapp-bridge/webhook.go` `TypingWebhookPayload`.
+@derive(std.Json, std.Eq)
+pub struct TypingWebhookPayload {
+    @std.Json(rename: "eventType")
+    pub event_type: str = "typing",
+    @std.Json(rename: "chatJID")
+    pub chat_jid: str = "",
+    @std.Json(rename: "senderJID")
+    pub sender_jid: str = "",
+    @std.Json(rename: "isTyping")
+    pub is_typing: bool = false,
+    @std.Json(omit_empty: true)
+    pub media: str = "",
+    pub timestamp: i64 = 0,
+}
+
+/// Resolved webhook delivery configuration.
+@derive(std.Eq)
+pub struct WebhookConfig {
+    pub enabled: bool = true,
+    pub url: str = DEFAULT_WEBHOOK_URL,
+    pub explicit_url: bool = false,
+    pub auth_token: str = "",
+}
+
+priv fn parse_env_bool(raw: Option<str>, fallback: bool) -> bool {
+    let .Some(v) = raw else { return fallback }
+    let t = std.text.ascii_lower_str(v.trim())
+    if t == "1" || t == "true" || t == "yes" || t == "on" {
+        return true
+    }
+    if t == "0" || t == "false" || t == "no" || t == "off" {
+        return false
+    }
+    fallback
+}
+
+/// Loads `WEBHOOK_ENABLED` and `WEBHOOK_URL` from `std.sys.Env`.
+///
+/// Mirrors `webhook.go`: `explicit_url` is true only when `WEBHOOK_URL` is non-empty,
+/// and `X-Bridge-Token` is attached only when `explicit_url` is true.
+pub fn WebhookConfig.from_env(auth_token: str) -> WebhookConfig needs { std.sys.Env } {
+    let enabled = parse_env_bool(std.sys.Env.var("WEBHOOK_ENABLED"), true)
+    let raw_url = std.sys.Env.var("WEBHOOK_URL") ?? ""
+    let trimmed = raw_url.trim()
+    let explicit_url = !trimmed.is_empty()
+    let url = if explicit_url { trimmed } else { DEFAULT_WEBHOOK_URL }
+    WebhookConfig {
+        enabled,
+        url,
+        explicit_url,
+        auth_token: auth_token.clone(),
+    }
+}
+
+/// Builds a text message `WebhookPayload` (with optional quote, mentions, and message ID).
+pub fn build_message_webhook(
+    sender: str,
+    content: str,
+    chat_jid: str,
+    is_from_me: bool,
+    quoted_message_id: str = "",
+    quoted_sender: str = "",
+    quoted_content: str = "",
+    quoted_is_from_me: Option<bool> = Option.None,
+    mentioned_jids: Vec<str> = [],
+    message_id: str = "",
+) -> WebhookPayload {
+    WebhookPayload {
+        sender: sender.clone(),
+        content: content.clone(),
+        chat_jid: chat_jid.clone(),
+        is_from_me,
+        quoted_message_id: quoted_message_id.clone(),
+        quoted_sender: quoted_sender.clone(),
+        quoted_content: quoted_content.clone(),
+        quoted_is_from_me,
+        mentioned_jids: mentioned_jids.clone(),
+        message_id: message_id.clone(),
+    }
+}
+
+/// Builds a media message `WebhookPayload` including optional base64 payload.
+pub fn build_media_webhook(
+    sender: str,
+    content: str,
+    chat_jid: str,
+    is_from_me: bool,
+    quoted_message_id: str,
+    quoted_sender: str,
+    quoted_content: str,
+    quoted_is_from_me: Option<bool>,
+    mentioned_jids: Vec<str>,
+    message_id: str,
+    media_type: str,
+    mime_type: str,
+    media_filename: str,
+    media_base64: str,
+) -> WebhookPayload {
+    WebhookPayload {
+        sender: sender.clone(),
+        content: content.clone(),
+        chat_jid: chat_jid.clone(),
+        is_from_me,
+        quoted_message_id: quoted_message_id.clone(),
+        quoted_sender: quoted_sender.clone(),
+        quoted_content: quoted_content.clone(),
+        quoted_is_from_me,
+        mentioned_jids: mentioned_jids.clone(),
+        message_id: message_id.clone(),
+        media_type: media_type.clone(),
+        mime_type: mime_type.clone(),
+        media_filename: media_filename.clone(),
+        media_base64: media_base64.clone(),
+    }
+}
+
+/// Builds a typed reaction event `WebhookPayload`.
+pub fn build_reaction_webhook(
+    sender: str,
+    chat_jid: str,
+    is_from_me: bool,
+    message_id: str,
+    reaction_to_message_id: str,
+    emoji: str,
+) -> WebhookPayload {
+    let removed = emoji.is_empty()
+    WebhookPayload {
+        event_type: "reaction",
+        sender: sender.clone(),
+        content: emoji.clone(),
+        chat_jid: chat_jid.clone(),
+        is_from_me,
+        message_id: message_id.clone(),
+        media_type: "reaction",
+        reaction_to_message_id: reaction_to_message_id.clone(),
+        reaction_emoji: Option.Some(emoji.clone()),
+        reaction_removed: Option.Some(removed),
+    }
+}
+
+/// Builds a `TypingWebhookPayload`.
+pub fn build_typing_webhook(
+    chat_jid: str,
+    sender_jid: str,
+    is_typing: bool,
+    media: str,
+    timestamp: i64,
+) -> TypingWebhookPayload {
+    TypingWebhookPayload {
+        event_type: "typing",
+        chat_jid: chat_jid.clone(),
+        sender_jid: sender_jid.clone(),
+        is_typing,
+        media: media.clone(),
+        timestamp,
+    }
+}
+
+/// Reads and base64-encodes a local media file when it is within `MAX_MEDIA_BASE64_BYTES`.
+/// Returns `""` when path is empty, unreadable, or exceeds 10 MB.
+pub fn encode_media_base64(local_path: str) -> str needs { std.sys.Fs } {
+    if local_path.is_empty() {
+        return ""
+    }
+    let bytes = std.sys.Fs.read(local_path) catch {
+        std.sys.IoError { .. } => return "",
+    }
+    if bytes.len() > MAX_MEDIA_BASE64_BYTES {
+        return ""
+    }
+    std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+}
+
+/// Returns true iff `X-Bridge-Token` should be sent for this config.
+///
+/// Never sends the token to the implicit local default URL.
+pub fn should_send_webhook_token(cfg: WebhookConfig) -> bool {
+    cfg.explicit_url && !cfg.auth_token.is_empty()
+}
+
+/// Builds an outbound webhook POST request without redirects.
+///
+/// Note: `http.Client.execute` does not follow 3xx redirects unless wrapped in
+/// `http.Client.Redirects`; callers must not wrap webhook dispatch with redirect following
+/// because redirecting would leak `X-Bridge-Token` to another host.
+pub fn build_webhook_request(cfg: WebhookConfig, body_json: str) -> http.ClientRequest {
+    let req = http.ClientRequest.post(cfg.url.clone())
+        .with_json_body(body_json)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: WEBHOOK_TIMEOUT_MS,
+            headers_ms: WEBHOOK_TIMEOUT_MS,
+            total_ms: WEBHOOK_TIMEOUT_MS,
+            idle_ms: WEBHOOK_TIMEOUT_MS,
+        })
+    if should_send_webhook_token(cfg) {
+        return req.with_header("X-Bridge-Token", cfg.auth_token.clone()) catch {
+            _ => http.ClientRequest.post(cfg.url.clone()).with_json_body(body_json),
+        }
+    }
+    req
+}
+
+/// POSTs pre-encoded JSON to the configured webhook endpoint.
+/// Returns `0` when webhooks are disabled, otherwise the HTTP status code.
+/// Does NOT follow redirects.
+pub fn dispatch_webhook_json(cfg: WebhookConfig, body_json: str) -> u16 needs { http.Client } fails { http.ClientError } {
+    if !cfg.enabled {
+        return 0u16
+    }
+    let req = build_webhook_request(cfg, body_json)
+    let resp = http.Client.execute(req)?
+    resp.status
+}
+
+/// Encodes and POSTs a `WebhookPayload`. Returns true on HTTP 200 or when disabled.
+pub fn dispatch_message_webhook(cfg: WebhookConfig, payload: WebhookPayload) -> bool needs { http.Client } {
+    if !cfg.enabled {
+        return true
+    }
+    let body = std.json.encode(payload)
+    let status = dispatch_webhook_json(cfg, body) catch {
+        _ => return false,
+    }
+    status == 200u16
+}
+
+/// Encodes and POSTs a `TypingWebhookPayload`. Returns true on HTTP 200 or when disabled.
+pub fn dispatch_typing_webhook(cfg: WebhookConfig, payload: TypingWebhookPayload) -> bool needs { http.Client } {
+    if !cfg.enabled {
+        return true
+    }
+    let body = std.json.encode(payload)
+    let status = dispatch_webhook_json(cfg, body) catch {
+        _ => return false,
+    }
+    status == 200u16
+}
