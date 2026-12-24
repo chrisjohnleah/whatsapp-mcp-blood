@@ -1,0 +1,24 @@
+# Blood build & store artifacts
+.blood/
+whatsapp-mcp-blood
+*.o
+*.a
+*.dylib
+*.so
+
+# Go build outputs
+native/wa_engine/libwa_engine.a
+native/wa_engine/libwa_engine.h
+
+# Runtime stores & secrets
+store/
+.env
+.bridge-token
+*.db
+*.db-wal
+*.db-shm
+
+# Worktrees & OS
+.worktrees/
+.DS_Store
+bench/results/*.json
