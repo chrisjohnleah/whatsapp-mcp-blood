@@ -1,0 +1,23 @@
+{
+  "synced_at": "2026-12-24",
+  "upstreams": [
+    {
+      "name": "verygoodplugins/whatsapp-mcp",
+      "repo": "verygoodplugins/whatsapp-mcp",
+      "branch": "main",
+      "last_synced_sha": "26c695714eac2e0227b0dfd29a218edd0cf68e5b"
+    },
+    {
+      "name": "lharries/whatsapp-mcp",
+      "repo": "lharries/whatsapp-mcp",
+      "branch": "main",
+      "last_synced_sha": "0c20cbd"
+    },
+    {
+      "name": "tulir/whatsmeow",
+      "repo": "tulir/whatsmeow",
+      "branch": "main",
+      "last_synced_sha": "1eec1136a50b"
+    }
+  ]
+}
