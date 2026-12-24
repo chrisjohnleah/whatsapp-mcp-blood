@@ -1,0 +1,1083 @@
+namespace whatsapp_mcp_blood
+
+/// Default typing expiry matching `whatsapp-bridge/typing.go` (`30 * time.Second`).
+pub const DEFAULT_TYPING_EXPIRY_NS: i64 = 30_000_000_000
+
+/// Edit window (15 minutes) matching `whatsapp-bridge/own_messages.go`.
+pub const EDIT_WINDOW_NS: i64 = 900_000_000_000
+
+/// Revoke window (48 hours) matching `whatsapp-bridge/own_messages.go`.
+pub const REVOKE_WINDOW_NS: i64 = 172_800_000_000_000
+
+/// Route IDs registered on `http.RouterBuilder`.
+pub const ROUTE_HEALTH: u32 = 1u32
+pub const ROUTE_CONNECTION: u32 = 2u32
+pub const ROUTE_CONNECTION_RECONNECT: u32 = 3u32
+pub const ROUTE_SEND: u32 = 4u32
+pub const ROUTE_MARK_READ: u32 = 5u32
+pub const ROUTE_REACT: u32 = 6u32
+pub const ROUTE_DOWNLOAD: u32 = 7u32
+pub const ROUTE_TYPING_GET: u32 = 8u32
+pub const ROUTE_TYPING_POST: u32 = 9u32
+pub const ROUTE_HISTORY: u32 = 10u32
+pub const ROUTE_EDIT: u32 = 11u32
+pub const ROUTE_REVOKE: u32 = 12u32
+pub const ROUTE_GROUP_PROFILE: u32 = 13u32
+pub const ROUTE_GROUP_CREATE: u32 = 14u32
+pub const ROUTE_GROUP_PARTICIPANTS: u32 = 15u32
+pub const ROUTE_GROUP_NAME: u32 = 16u32
+pub const ROUTE_MESSAGES: u32 = 17u32
+
+/// Runtime configuration for the HTTP REST API server.
+@derive(std.Eq)
+pub struct ApiConfig {
+    pub token: str,
+    pub port: u16,
+    pub allowed_hosts: Vec<str>,
+}
+
+pub fn ApiConfig.new(token: str, port: u16) -> ApiConfig {
+    ApiConfig {
+        token: token.clone(),
+        port,
+        allowed_hosts: build_allowed_hosts(port),
+    }
+}
+
+/// Builds the loopback Host allow-list matching `whatsapp-bridge/auth.go`.
+pub fn build_allowed_hosts(port: u16) -> Vec<str> {
+    let p = std.text.show(port)
+    [
+        "127.0.0.1:$p",
+        "localhost:$p",
+        "[::1]:$p",
+    ]
+}
+
+/// Exact, case-insensitive, trimmed Host header match against `allowed`.
+pub fn host_allowed(host: str, allowed: [str]) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    if h.is_empty() {
+        return false
+    }
+    for entry in allowed {
+        if h == std.text.ascii_lower_str(entry.trim()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Constant-time Bearer token check matching `whatsapp-bridge/auth.go`.
+pub fn check_bearer_token(auth_header: str, expected: str) -> bool {
+    if expected.is_empty() {
+        return false
+    }
+    let prefix = "Bearer "
+    if !auth_header.starts_with(prefix) {
+        return false
+    }
+    let got = auth_header[prefix.len()..auth_header.len()].trim()
+    let got_bytes = std.bytes.of_str(got)
+    let exp_bytes = std.bytes.of_str(expected)
+    if got_bytes.len() != exp_bytes.len() {
+        return false
+    }
+    std.crypto.ct_eq(got_bytes.view_of(), exp_bytes.view_of())
+}
+
+/// Validates Host allow-list and Bearer auth header.
+/// Returns `0` when authorized, `403` for disallowed Host, or `401` for invalid token.
+pub fn auth_check(
+    host: str,
+    auth_header: str,
+    expected_token: str,
+    allowed_hosts: [str],
+) -> u16 {
+    if !host_allowed(host, allowed_hosts) {
+        return 403u16
+    }
+    if !check_bearer_token(auth_header, expected_token) {
+        return 401u16
+    }
+    0u16
+}
+
+priv fn starts_with_ci(line: str, prefix: str) -> bool {
+    std.text.ascii_lower_str(line).starts_with(std.text.ascii_lower_str(prefix))
+}
+
+priv fn line_has_label(trimmed_lower: str, label: str) -> bool {
+    if !trimmed_lower.starts_with(label) {
+        return false
+    }
+    let rest = trimmed_lower[label.len()..trimmed_lower.len()].trim()
+    rest.starts_with(":")
+}
+
+/// Blocks staff-wake footers and fake MCP tool call text matching `internalProtocolRe`.
+pub fn has_internal_protocol(message: str) -> bool {
+    let lower = std.text.ascii_lower_str(message)
+    if lower.contains("whatsapp-business__") {
+        return true
+    }
+    if lower.contains("whatsapp__send") {
+        return true
+    }
+    if lower.contains("send_message(") {
+        return true
+    }
+    if lower.contains("quoted_message_id=") {
+        return true
+    }
+    let lines = lower.lines()
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line_has_label(line, "wake_result")
+            || line_has_label(line, "verified")
+            || line_has_label(line, "open_items")
+            || line_has_label(line, "artifacts")
+            || line_has_label(line, "objective")
+            || line_has_label(line, "evidence")
+        {
+            return true
+        }
+        if line_has_label(line, "sent") {
+            let after_colon = line[line.find(":") catch { NotFound => line.len() }..line.len()]
+            if after_colon.len() > 1 {
+                let val = after_colon[1..after_colon.len()].trim()
+                if val.starts_with("yes") || val.starts_with("no") {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Single inbound typing indicator returned by `GET /api/typing`.
+@derive(std.Json, std.Eq)
+pub struct TypingEntry {
+    pub chat_jid: str,
+    pub sender_jid: str,
+    pub is_typing: bool,
+    @std.Json(omit_empty: true)
+    pub media: str = "",
+    pub updated_at: str,
+}
+
+priv struct TypingRecord {
+    chat_jid: str,
+    sender_jid: str,
+    is_typing: bool,
+    media: str,
+    updated_at_ns: i64,
+    updated_at_rfc3339: str,
+}
+
+/// In-memory typing state store with configurable TTL (default 30s).
+pub struct TypingStore {
+    priv entries: Map<str, TypingRecord>,
+    pub expiry_ns: i64,
+}
+
+pub fn TypingStore.new(expiry_ns: i64 = DEFAULT_TYPING_EXPIRY_NS) -> TypingStore {
+    TypingStore {
+        entries: Map.new(),
+        expiry_ns,
+    }
+}
+
+priv fn typing_key(chat_jid: str, sender_jid: str) -> str {
+    "$chat_jid|$sender_jid"
+}
+
+priv fn format_ns_rfc3339(now_ns: i64) -> str {
+    let ts = std.time.Timestamp { ns: now_ns }
+    std.time.format_rfc3339(ts)
+}
+
+/// Updates typing state for `(chat_jid, sender_jid)`.
+/// Returns `true` when the active typing state transitioned.
+pub fn TypingStore.update(
+    mut s: TypingStore,
+    chat_jid: str,
+    sender_jid: str,
+    is_typing: bool,
+    media: str,
+    now_ns: i64,
+) -> bool {
+    let key = typing_key(chat_jid, sender_jid)
+    let was_typing = match s.entries.get_view(key) {
+        .Some(prev) => prev.is_typing && (now_ns - prev.updated_at_ns) <= s.expiry_ns,
+        .None => false,
+    }
+    if is_typing {
+        let rec = TypingRecord {
+            chat_jid: chat_jid.clone(),
+            sender_jid: sender_jid.clone(),
+            is_typing: true,
+            media: media.clone(),
+            updated_at_ns: now_ns,
+            updated_at_rfc3339: format_ns_rfc3339(now_ns),
+        }
+        s.entries.insert(key, rec)
+        !was_typing
+    } else {
+        let _ = s.entries.remove(key)
+        was_typing
+    }
+}
+
+/// Removes all entries older than `expiry_ns`.
+pub fn TypingStore.cleanup(mut s: TypingStore, now_ns: i64) {
+    let expired: Vec<str> = []
+    for k in s.entries.keys_view() {
+        if s.entries.get_view(k) is .Some(rec) {
+            if !rec.is_typing || (now_ns - rec.updated_at_ns) > s.expiry_ns {
+                expired.push(k.clone())
+            }
+        }
+    }
+    for k in expired {
+        let _ = s.entries.remove(k)
+    }
+}
+
+/// Lists active typing entries for a single `chat_jid`.
+pub fn TypingStore.get_for_chat(s: TypingStore, chat_jid: str, now_ns: i64) -> Vec<TypingEntry> {
+    let out: Vec<TypingEntry> = []
+    for k in s.entries.keys_view() {
+        if s.entries.get_view(k) is .Some(rec) {
+            if rec.chat_jid == chat_jid && rec.is_typing && (now_ns - rec.updated_at_ns) <= s.expiry_ns {
+                out.push(TypingEntry {
+                    chat_jid: rec.chat_jid.clone(),
+                    sender_jid: rec.sender_jid.clone(),
+                    is_typing: rec.is_typing,
+                    media: rec.media.clone(),
+                    updated_at: rec.updated_at_rfc3339.clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Lists all active typing entries across all chats.
+pub fn TypingStore.list_active(s: TypingStore, now_ns: i64) -> Vec<TypingEntry> {
+    let out: Vec<TypingEntry> = []
+    for k in s.entries.keys_view() {
+        if s.entries.get_view(k) is .Some(rec) {
+            if rec.is_typing && (now_ns - rec.updated_at_ns) <= s.expiry_ns {
+                out.push(TypingEntry {
+                    chat_jid: rec.chat_jid.clone(),
+                    sender_jid: rec.sender_jid.clone(),
+                    is_typing: rec.is_typing,
+                    media: rec.media.clone(),
+                    updated_at: rec.updated_at_rfc3339.clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
+// --- Wire request/response structs ---
+
+@derive(std.Json)
+pub struct ApiStatusResponse {
+    pub success: bool,
+    pub message: str,
+}
+
+@derive(std.Json)
+pub struct GetTypingResponse {
+    pub success: bool,
+    pub typing: Vec<TypingEntry>,
+}
+
+@derive(std.Json)
+pub struct SendMessageRequest {
+    pub recipient: str = "",
+    pub message: str = "",
+    pub media_path: str = "",
+    pub quoted_message_id: str = "",
+    pub quoted_sender_jid: str = "",
+    pub quoted_content: str = "",
+    pub mentions: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct MarkReadRequest {
+    pub chat_jid: str = "",
+    pub message_ids: Vec<str> = [],
+    pub sender_jid: str = "",
+    pub timestamp: str = "",
+}
+
+@derive(std.Json)
+pub struct ReactRequest {
+    pub recipient: str = "",
+    pub message_id: str = "",
+    pub from_me: bool = false,
+    pub sender_jid: str = "",
+    pub emoji: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+pub struct DownloadMediaRequest {
+    pub message_id: str = "",
+    pub chat_jid: str = "",
+}
+
+@derive(std.Json)
+pub struct TypingPostRequest {
+    pub recipient: str = "",
+    pub is_typing: bool = false,
+}
+
+@derive(std.Json)
+pub struct HistoryRequest {
+    pub chat_jid: str = "",
+    pub count: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct OwnMessageRequest {
+    pub chat_jid: str = "",
+    pub message_id: str = "",
+    pub text: str = "",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct GroupProfileRequest {
+    pub chat_jid: str = "",
+    pub message_id: str = "",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct GroupCreateRequest {
+    pub name: str = "",
+    pub participants: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct GroupParticipantsRequest {
+    pub jid: str = "",
+    pub action: str = "",
+    pub participants: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct GroupNameRequest {
+    pub jid: str = "",
+    pub name: str = "",
+}
+
+priv fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+priv fn json_no_store_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone())
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn json_status(status: u16, success: bool, msg: str) -> http.Response {
+    json_response(status, std.json.encode(ApiStatusResponse {
+        success,
+        message: msg.clone(),
+    }))
+}
+
+priv fn json_error(status: u16, msg: str) -> http.Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", msg)
+    w.end_object()
+    json_response(status, w.finish())
+}
+
+priv fn plain_error(status: u16, msg: str) -> http.Response {
+    http.Response.text(status, msg.clone())
+}
+
+priv fn is_group_jid(jid: str) -> bool {
+    jid.ends_with("@g.us") && jid.len() > 5
+}
+
+priv fn is_valid_jid(jid: str) -> bool {
+    let idx = jid.find("@") catch { NotFound => return false }
+    idx > 0 && idx + 1 < jid.len()
+}
+
+priv fn clamp_history_count(count: u64) -> u64 {
+    if count == 0u64 {
+        return 50u64
+    }
+    if count > 500u64 {
+        return 500u64
+    }
+    count
+}
+
+priv fn percent_decode(s: str) -> str {
+    let src = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let b = src[i]
+        if b == 43u8 {
+            out.push_byte(32u8)
+            i += 1u64
+        } else if b == 37u8 && i + 2u64 < src.len() {
+            let hi = hex_digit(src[i + 1u64])
+            let lo = hex_digit(src[i + 2u64])
+            if hi < 16u8 && lo < 16u8 {
+                out.push_byte(hi * 16u8 + lo)
+                i += 3u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn hex_digit(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { return b - 48u8 }
+    if b >= 65u8 && b <= 70u8 { return b - 55u8 }
+    if b >= 97u8 && b <= 102u8 { return b - 87u8 }
+    255u8
+}
+
+/// Looks up a query parameter value in a raw query string (`a=1&b=2`, no leading `?`).
+pub fn query_param(query: str, key: str) -> Option<str> {
+    if query.is_empty() {
+        return Option.None
+    }
+    let q = if query.starts_with("?") { query[1..query.len()].clone() } else { query.clone() }
+    let parts = q.split("&")
+    for part in parts {
+        if part.is_empty() {
+            continue
+        }
+        let eq = part.find("=") catch {
+            NotFound => {
+                if part == key {
+                    return Option.Some("")
+                }
+                continue
+            },
+        }
+        let k = percent_decode(part[0..eq].clone())
+        if k == key {
+            return Option.Some(percent_decode(part[eq + 1..part.len()].clone()))
+        }
+    }
+    Option.None
+}
+
+priv fn handle_health(now_ns: i64) -> http.Response needs { EngineBackend } {
+    let connected = EngineBackend.is_connected()
+    let paired = EngineBackend.is_paired()
+    let status_resp = EngineBackend.status()
+    let c = std.json.Cursor.new(std.bytes.of_str(status_resp.body))
+    let state = c.str_or("state", if connected { "connected" } else { "disconnected" }) catch {
+        std.json.Bad { .. } => if connected { "connected" } else { "disconnected" },
+    }
+    let msg = c.str_or("message", "") catch { std.json.Bad { .. } => "" }
+    let last_err = c.str_or("lastError", "") catch { std.json.Bad { .. } => "" }
+    let health_label = if connected { "ok" } else { "disconnected" }
+    let http_status = if connected { 200u16 } else { 503u16 }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("status", health_label)
+    w.field_bool("connected", connected)
+    w.field_i64("timestamp", now_ns / 1_000_000_000)
+    w.field_str("state", state)
+    w.field_bool("paired", paired)
+    w.field_str("message", msg)
+    w.field_str("lastError", last_err)
+    w.end_object()
+    json_response(http_status, w.finish())
+}
+
+priv fn handle_connection() -> http.Response needs { EngineBackend } {
+    let resp = EngineBackend.status()
+    json_no_store_response(200u16, resp.body)
+}
+
+priv fn handle_connection_reconnect() -> http.Response needs { EngineBackend } {
+    let resp = EngineBackend.call("reconnect", "{}")
+    if !resp.ok {
+        return json_no_store_response(500u16, resp.body)
+    }
+    json_no_store_response(200u16, resp.body)
+}
+
+priv fn handle_send(body: str) -> http.Response needs { EngineBackend } {
+    let req = std.json.decode<SendMessageRequest>(body) catch {
+        std.json.Bad { .. } => return plain_error(400u16, "Invalid request format"),
+    }
+    if req.recipient.trim().is_empty() {
+        return plain_error(400u16, "Recipient is required")
+    }
+    if req.message.is_empty() && req.media_path.is_empty() {
+        return plain_error(400u16, "Message or media path is required")
+    }
+    if has_internal_protocol(req.message) {
+        return json_status(403u16, false, "outbound blocked: internal protocol")
+    }
+    let resp = EngineBackend.call("send", std.json.encode(req))
+    if !resp.ok {
+        return json_status(500u16, false, engine_error_message(resp))
+    }
+    json_response(200u16, resp.body)
+}
+
+priv fn handle_mark_read(body: str, now_ns: i64) -> http.Response needs { EngineBackend, StoreBackend } {
+    let req = std.json.decode<MarkReadRequest>(body) catch {
+        std.json.Bad { .. } => return plain_error(400u16, "Invalid request format"),
+    }
+    if req.chat_jid.is_empty() || req.message_ids.is_empty() {
+        return plain_error(400u16, "chat_jid and message_ids are required")
+    }
+    for id in req.message_ids {
+        if id.trim().is_empty() {
+            return plain_error(400u16, "message_ids must not contain empty values")
+        }
+    }
+    if !is_valid_jid(req.chat_jid) {
+        return plain_error(400u16, "Invalid chat_jid")
+    }
+    if !req.sender_jid.is_empty() && req.sender_jid.contains("@") && !is_valid_jid(req.sender_jid) {
+        return plain_error(400u16, "Invalid sender_jid")
+    }
+    if req.sender_jid.is_empty() && is_group_jid(req.chat_jid) {
+        return plain_error(400u16, "sender_jid is required for group read receipts")
+    }
+    let read_at = if req.timestamp.is_empty() {
+        format_ns_rfc3339(now_ns)
+    } else {
+        let _ = std.time.parse_rfc3339(req.timestamp) catch {
+            std.Malformed { .. } => return plain_error(400u16, "timestamp must be RFC 3339"),
+        }
+        req.timestamp.clone()
+    }
+    if !EngineBackend.is_connected() {
+        return json_status(503u16, false, "WhatsApp client is not connected. Please wait for reconnection.")
+    }
+    let ids_json = std.json.encode(req.message_ids)
+    if StoreBackend.validate_mark_read(req.chat_jid, req.sender_jid, ids_json) is .Some(err) {
+        return plain_error(400u16, err)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("chat_jid", req.chat_jid)
+    w.field("message_ids", req.message_ids)
+    w.field_str("sender_jid", req.sender_jid)
+    w.field_str("timestamp", read_at)
+    w.end_object()
+    let resp = EngineBackend.call("mark_read", w.finish())
+    if !resp.ok {
+        return json_status(500u16, false, engine_error_message(resp))
+    }
+    StoreBackend.mark_chat_read(req.chat_jid, read_at)
+    json_status(200u16, true, "Messages marked as read")
+}
+
+priv fn handle_react(body: str) -> http.Response needs { EngineBackend } {
+    let req = std.json.decode<ReactRequest>(body) catch {
+        std.json.Bad { .. } => return plain_error(400u16, "recipient, message_id, and emoji are required"),
+    }
+    let .Some(emoji) = req.emoji else {
+        return plain_error(400u16, "recipient, message_id, and emoji are required")
+    }
+    if req.recipient.is_empty() || req.message_id.is_empty() {
+        return plain_error(400u16, "recipient, message_id, and emoji are required")
+    }
+    if !is_valid_jid(req.recipient) {
+        return plain_error(400u16, "Invalid recipient JID")
+    }
+    if !req.from_me && req.sender_jid.is_empty() && is_group_jid(req.recipient) {
+        return plain_error(400u16, "sender_jid is required for group reactions when from_me is false")
+    }
+    if !req.from_me && !req.sender_jid.is_empty() && !is_valid_jid(req.sender_jid) {
+        return plain_error(400u16, "Invalid sender_jid")
+    }
+    if !EngineBackend.is_connected() {
+        return json_error(503u16, "Not connected to WhatsApp")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("recipient", req.recipient)
+    w.field_str("message_id", req.message_id)
+    w.field_bool("from_me", req.from_me)
+    w.field_str("sender_jid", req.sender_jid)
+    w.field_str("emoji", emoji)
+    w.end_object()
+    let resp = EngineBackend.call("react", w.finish())
+    if !resp.ok {
+        return json_error(500u16, engine_error_message(resp))
+    }
+    json_response(200u16, resp.body)
+}
+
+priv fn handle_download(body: str) -> http.Response needs { EngineBackend, StoreBackend } {
+    if !EngineBackend.is_connected() {
+        return json_status(503u16, false, "WhatsApp client is not connected. Please wait for reconnection.")
+    }
+    let req = std.json.decode<DownloadMediaRequest>(body) catch {
+        std.json.Bad { .. } => return plain_error(400u16, "Invalid request format"),
+    }
+    if req.message_id.is_empty() || req.chat_jid.is_empty() {
+        return plain_error(400u16, "Message ID and Chat JID are required")
+    }
+    let payload = match StoreBackend.get_message_media_json(req.message_id, req.chat_jid) {
+        .Some(meta) => meta,
+        .None => std.json.encode(req),
+    }
+    let resp = EngineBackend.call("download", payload)
+    if !resp.ok {
+        return json_status(500u16, false, "Failed to download media: ${engine_error_message(resp)}")
+    }
+    json_response(200u16, resp.body)
+}
+
+priv fn handle_typing_get(query: str, now_ns: i64, typing: TypingStore) -> http.Response {
+    let chat_jid = query_param(query, "chat_jid") ?? ""
+    let entries = if chat_jid.is_empty() {
+        typing.list_active(now_ns)
+    } else {
+        typing.get_for_chat(chat_jid, now_ns)
+    }
+    json_response(200u16, std.json.encode(GetTypingResponse {
+        success: true,
+        typing: entries,
+    }))
+}
+
+priv fn handle_typing_post(body: str) -> http.Response needs { EngineBackend } {
+    let req = std.json.decode<TypingPostRequest>(body) catch {
+        std.json.Bad { .. } => return plain_error(400u16, "Invalid request format"),
+    }
+    if req.recipient.trim().is_empty() {
+        return plain_error(400u16, "Recipient is required")
+    }
+    let recipient = if req.recipient.contains("@") {
+        req.recipient.clone()
+    } else {
+        "${req.recipient}@s.whatsapp.net"
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("recipient", recipient)
+    w.field_bool("is_typing", req.is_typing)
+    w.end_object()
+    let resp = EngineBackend.call("typing", w.finish())
+    if !resp.ok {
+        return json_status(500u16, false, engine_error_message(resp))
+    }
+    json_status(200u16, true, "Typing indicator set to ${std.text.show(req.is_typing)}")
+}
+
+priv fn handle_history(body: str) -> http.Response needs { EngineBackend, StoreBackend } {
+    let req = std.json.decode<HistoryRequest>(body) catch {
+        std.json.Bad { .. } => return plain_error(400u16, "Invalid request format"),
+    }
+    if req.chat_jid.is_empty() {
+        return plain_error(400u16, "chat_jid is required")
+    }
+    let count = clamp_history_count(req.count)
+    if !EngineBackend.is_connected() {
+        return json_status(503u16, false, "Not connected to WhatsApp")
+    }
+    if !EngineBackend.is_paired() {
+        return json_status(503u16, false, "Client is not paired")
+    }
+    if !is_valid_jid(req.chat_jid) {
+        return json_status(400u16, false, "Invalid chat_jid")
+    }
+    let .Some(anchor_json) = StoreBackend.get_oldest_message_json(req.chat_jid) else {
+        return json_status(404u16, false, "No stored message for this chat to anchor the request; send or receive one message first")
+    }
+    let ac = std.json.Cursor.new(std.bytes.of_str(anchor_json))
+    let anchor_id = ac.str_or("id", "") catch { std.json.Bad { .. } => "" }
+    let anchor_from_me = ac.bool_or("is_from_me", false) catch { std.json.Bad { .. } => false }
+    let anchor_ts = ac.str_or("timestamp", "") catch { std.json.Bad { .. } => "" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("chat_jid", req.chat_jid)
+    w.field_str("oldest_msg_id", anchor_id)
+    w.field_bool("oldest_from_me", anchor_from_me)
+    w.field_str("oldest_timestamp", anchor_ts)
+    w.field_u64("count", count)
+    w.end_object()
+    let resp = EngineBackend.call("history", w.finish())
+    if !resp.ok {
+        return json_status(500u16, false, engine_error_message(resp))
+    }
+    json_response(200u16, resp.body)
+}
+
+priv fn handle_own_message(
+    body: str,
+    revoke: bool,
+    now_ns: i64,
+) -> http.Response needs { EngineBackend, StoreBackend } {
+    let req = std.json.decode<OwnMessageRequest>(body) catch {
+        std.json.Bad { .. } => return plain_error(400u16, "chat_jid, message_id and (for an edit) text are required"),
+    }
+    if req.chat_jid.is_empty() || req.message_id.is_empty() || (!revoke && req.text.trim().is_empty()) {
+        return plain_error(400u16, "chat_jid, message_id and (for an edit) text are required")
+    }
+    if !is_valid_jid(req.chat_jid) {
+        return plain_error(400u16, "Invalid chat_jid")
+    }
+    if !revoke && has_internal_protocol(req.text) {
+        return plain_error(403u16, "outbound blocked: internal protocol")
+    }
+    let .Some(own_json) = StoreBackend.get_own_message_json(req.message_id, req.chat_jid) else {
+        return plain_error(404u16, "Not a message we sent in this chat, or already deleted")
+    }
+    let oc = std.json.Cursor.new(std.bytes.of_str(own_json))
+    let content = oc.str_or("content", "") catch { std.json.Bad { .. } => "" }
+    let media_type = oc.str_or("media_type", "") catch { std.json.Bad { .. } => "" }
+    let sent_ts = oc.str_or("timestamp", "") catch { std.json.Bad { .. } => "" }
+    if media_type == "reaction" {
+        return plain_error(400u16, "A reaction cannot be edited or deleted; remove it with send_reaction")
+    }
+    if !revoke && !media_type.is_empty() {
+        return plain_error(400u16, "Only text messages can be edited")
+    }
+    if !revoke && content == req.text {
+        return plain_error(400u16, "The new text is the same as the current text")
+    }
+    if !sent_ts.is_empty() {
+        let parsed = std.time.parse_rfc3339(sent_ts) catch {
+            std.Malformed { .. } => std.time.Timestamp { ns: now_ns },
+        }
+        let window = if revoke { REVOKE_WINDOW_NS } else { EDIT_WINDOW_NS }
+        if now_ns - parsed.ns > window {
+            let label = if revoke { "2 days" } else { "15 minutes" }
+            return plain_error(409u16, "Too late: WhatsApp allows this within $label of sending")
+        }
+    }
+    if !EngineBackend.is_connected() {
+        return plain_error(503u16, "Not connected to WhatsApp")
+    }
+    let action = if revoke { "revoke" } else { "edit" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("chat_jid", req.chat_jid)
+    w.field_str("message_id", req.message_id)
+    if !revoke {
+        w.field_str("text", req.text)
+    }
+    w.end_object()
+    let resp = EngineBackend.call(action, w.finish())
+    if !resp.ok {
+        return json_error(500u16, engine_error_message(resp))
+    }
+    let stamp = format_ns_rfc3339(now_ns)
+    if revoke {
+        StoreBackend.mark_message_revoked(req.message_id, req.chat_jid, stamp)
+    } else {
+        StoreBackend.mark_message_edited(req.message_id, req.chat_jid, req.text, stamp)
+    }
+    json_response(200u16, "{\"ok\":true}")
+}
+
+priv fn handle_group_profile(body: str) -> http.Response needs { EngineBackend, StoreBackend } {
+    let req = std.json.decode<GroupProfileRequest>(body) catch {
+        std.json.Bad { .. } => return plain_error(400u16, "Invalid group message"),
+    }
+    if req.message_id.is_empty() {
+        return plain_error(400u16, "Invalid group message")
+    }
+    if !is_group_jid(req.chat_jid) {
+        return plain_error(400u16, "A group is required")
+    }
+    let .Some(sender_json) = StoreBackend.get_message_sender_json(req.chat_jid, req.message_id) else {
+        return plain_error(404u16, "Human group message required")
+    }
+    let sc = std.json.Cursor.new(std.bytes.of_str(sender_json))
+    let from_me = sc.bool_or("is_from_me", false) catch { std.json.Bad { .. } => false }
+    if from_me {
+        return plain_error(404u16, "Human group message required")
+    }
+    let resp = EngineBackend.call("group_profile", body)
+    if !resp.ok {
+        return plain_error(503u16, engine_error_message(resp))
+    }
+    json_response(200u16, resp.body)
+}
+
+priv fn handle_group_create(body: str) -> http.Response needs { EngineBackend } {
+    let req = std.json.decode<GroupCreateRequest>(body) catch {
+        std.json.Bad { .. } => return plain_error(400u16, "Invalid request format"),
+    }
+    let name = req.name.trim()
+    if name.is_empty() || name.len() > 400u64 {
+        return plain_error(400u16, "Group name must be non-empty and <= 100 characters")
+    }
+    if has_internal_protocol(name) {
+        return json_error(403u16, "outbound blocked: internal protocol")
+    }
+    if req.participants.len() > 256u64 {
+        return plain_error(400u16, "Too many participants (max 256)")
+    }
+    if !EngineBackend.is_connected() || !EngineBackend.is_paired() {
+        return json_error(503u16, "Not connected to WhatsApp")
+    }
+    let resp = EngineBackend.call("group_create", std.json.encode(req))
+    if !resp.ok {
+        return json_error(500u16, engine_error_message(resp))
+    }
+    json_response(200u16, resp.body)
+}
+
+priv fn handle_group_participants(body: str) -> http.Response needs { EngineBackend } {
+    let req = std.json.decode<GroupParticipantsRequest>(body) catch {
+        std.json.Bad { .. } => return plain_error(400u16, "Invalid request format"),
+    }
+    let action = std.text.ascii_lower_str(req.action.trim())
+    if action != "add" && action != "remove" && action != "promote" && action != "demote" {
+        return plain_error(400u16, "action must be add, remove, promote or demote")
+    }
+    if !is_group_jid(req.jid) {
+        return plain_error(400u16, "A group JID ending in @g.us is required")
+    }
+    if req.participants.is_empty() || req.participants.len() > 256u64 {
+        return plain_error(400u16, "participants must contain 1..256 entries")
+    }
+    if !EngineBackend.is_connected() || !EngineBackend.is_paired() {
+        return json_error(503u16, "Not connected to WhatsApp")
+    }
+    let resp = EngineBackend.call("group_participants", std.json.encode(req))
+    if !resp.ok {
+        return json_error(500u16, engine_error_message(resp))
+    }
+    json_response(200u16, resp.body)
+}
+
+priv fn handle_group_name(body: str) -> http.Response needs { EngineBackend } {
+    let req = std.json.decode<GroupNameRequest>(body) catch {
+        std.json.Bad { .. } => return plain_error(400u16, "Invalid request format"),
+    }
+    if !is_group_jid(req.jid) {
+        return plain_error(400u16, "A group JID ending in @g.us is required")
+    }
+    let name = req.name.trim()
+    if name.is_empty() || name.len() > 400u64 {
+        return plain_error(400u16, "Group name must be non-empty and <= 100 characters")
+    }
+    if has_internal_protocol(name) {
+        return json_error(403u16, "outbound blocked: internal protocol")
+    }
+    if !EngineBackend.is_connected() || !EngineBackend.is_paired() {
+        return json_error(503u16, "Not connected to WhatsApp")
+    }
+    let resp = EngineBackend.call("group_name", std.json.encode(req))
+    if !resp.ok {
+        return json_error(500u16, engine_error_message(resp))
+    }
+    json_response(200u16, resp.body)
+}
+
+priv fn handle_messages_get(query: str) -> http.Response needs { StoreBackend } {
+    let chat_jid = query_param(query, "chat_jid") ?? ""
+    let q = query_param(query, "query") ?? ""
+    let limit_raw = query_param(query, "limit") ?? "50"
+    let page_raw = query_param(query, "page") ?? "0"
+    let limit = std.num.parse_u64(limit_raw) catch {
+        std.Malformed { .. } => 50u64,
+        std.Overflow { .. } => 50u64,
+    }
+    let page = std.num.parse_u64(page_raw) catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    let clamped_limit = if limit == 0u64 { 50u64 } else if limit > 500u64 { 500u64 } else { limit }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !chat_jid.is_empty() {
+        w.field_str("chat_jid", chat_jid)
+    }
+    if !q.is_empty() {
+        w.field_str("query", q)
+    }
+    w.field_u64("limit", clamped_limit)
+    w.field_u64("page", page)
+    w.end_object()
+    let data = StoreBackend.list_messages_json(w.finish())
+    json_response(200u16, data)
+}
+
+/// Core REST request dispatcher covering all 15 WhatsApp bridge routes (16 method+path handlers)
+/// plus `GET /api/messages`.
+pub fn handle_http_request(
+    method: http.Method,
+    path: str,
+    query: str,
+    host: str,
+    auth_header: str,
+    body: str,
+    now_ns: i64,
+    cfg: ApiConfig,
+    typing: TypingStore,
+) -> http.Response needs { EngineBackend, StoreBackend } {
+    let auth_status = auth_check(host, auth_header, cfg.token, cfg.allowed_hosts.view_of())
+    if auth_status == 403u16 {
+        return plain_error(403u16, "Forbidden: host not allowed")
+    }
+    if auth_status == 401u16 {
+        return http.Response.text(401u16, "Unauthorized")
+            .with_header("WWW-Authenticate", "Bearer realm=\"whatsapp-bridge\"")
+    }
+    match (path, method) {
+        ("/api/health", .Get) => handle_health(now_ns),
+        ("/api/connection", .Get) => handle_connection(),
+        ("/api/connection/reconnect", .Post) => handle_connection_reconnect(),
+        ("/api/send", .Post) => handle_send(body),
+        ("/api/mark-read", .Post) => handle_mark_read(body, now_ns),
+        ("/api/react", .Post) => handle_react(body),
+        ("/api/download", .Post) => handle_download(body),
+        ("/api/typing", .Get) => handle_typing_get(query, now_ns, typing),
+        ("/api/typing", .Post) => handle_typing_post(body),
+        ("/api/history", .Post) => handle_history(body),
+        ("/api/edit", .Post) => handle_own_message(body, false, now_ns),
+        ("/api/revoke", .Post) => handle_own_message(body, true, now_ns),
+        ("/api/group-profile", .Post) => handle_group_profile(body),
+        ("/api/group/create", .Post) => handle_group_create(body),
+        ("/api/group/participants", .Post) => handle_group_participants(body),
+        ("/api/group/name", .Post) => handle_group_name(body),
+        ("/api/messages", .Get) => handle_messages_get(query),
+        ("/api/connection", _) => plain_error(405u16, "Method not allowed"),
+        ("/api/connection/reconnect", _) => plain_error(405u16, "Method not allowed"),
+        ("/api/send", _) => plain_error(405u16, "Method not allowed"),
+        ("/api/mark-read", _) => plain_error(405u16, "Method not allowed"),
+        ("/api/react", _) => plain_error(405u16, "Method not allowed"),
+        ("/api/download", _) => plain_error(405u16, "Method not allowed"),
+        ("/api/typing", _) => plain_error(405u16, "Method not allowed"),
+        ("/api/history", _) => plain_error(405u16, "Method not allowed"),
+        ("/api/edit", _) => plain_error(405u16, "Method not allowed"),
+        ("/api/revoke", _) => plain_error(405u16, "Method not allowed"),
+        ("/api/group-profile", _) => plain_error(405u16, "Method not allowed"),
+        ("/api/group/create", _) => plain_error(405u16, "Method not allowed"),
+        ("/api/group/participants", _) => plain_error(405u16, "Method not allowed"),
+        ("/api/group/name", _) => plain_error(405u16, "Method not allowed"),
+        ("/api/messages", _) => plain_error(405u16, "Method not allowed"),
+        _ => plain_error(404u16, "Not found"),
+    }
+}
+
+/// Registers all REST API routes on a `pkg/http` `RouterBuilder`.
+pub fn register_rest_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/health", ROUTE_HEALTH)?
+    b.add(.Get, "/api/connection", ROUTE_CONNECTION)?
+    b.add(.Post, "/api/connection/reconnect", ROUTE_CONNECTION_RECONNECT)?
+    b.add(.Post, "/api/send", ROUTE_SEND)?
+    b.add(.Post, "/api/mark-read", ROUTE_MARK_READ)?
+    b.add(.Post, "/api/react", ROUTE_REACT)?
+    b.add(.Post, "/api/download", ROUTE_DOWNLOAD)?
+    b.add(.Get, "/api/typing", ROUTE_TYPING_GET)?
+    b.add(.Post, "/api/typing", ROUTE_TYPING_POST)?
+    b.add(.Post, "/api/history", ROUTE_HISTORY)?
+    b.add(.Post, "/api/edit", ROUTE_EDIT)?
+    b.add(.Post, "/api/revoke", ROUTE_REVOKE)?
+    b.add(.Post, "/api/group-profile", ROUTE_GROUP_PROFILE)?
+    b.add(.Post, "/api/group/create", ROUTE_GROUP_CREATE)?
+    b.add(.Post, "/api/group/participants", ROUTE_GROUP_PARTICIPANTS)?
+    b.add(.Post, "/api/group/name", ROUTE_GROUP_NAME)?
+    b.add(.Get, "/api/messages", ROUTE_MESSAGES)?
+}
+
+priv fn route_path_for_id(id: u32) -> str {
+    match id {
+        ROUTE_HEALTH => "/api/health",
+        ROUTE_CONNECTION => "/api/connection",
+        ROUTE_CONNECTION_RECONNECT => "/api/connection/reconnect",
+        ROUTE_SEND => "/api/send",
+        ROUTE_MARK_READ => "/api/mark-read",
+        ROUTE_REACT => "/api/react",
+        ROUTE_DOWNLOAD => "/api/download",
+        ROUTE_TYPING_GET => "/api/typing",
+        ROUTE_TYPING_POST => "/api/typing",
+        ROUTE_HISTORY => "/api/history",
+        ROUTE_EDIT => "/api/edit",
+        ROUTE_REVOKE => "/api/revoke",
+        ROUTE_GROUP_PROFILE => "/api/group-profile",
+        ROUTE_GROUP_CREATE => "/api/group/create",
+        ROUTE_GROUP_PARTICIPANTS => "/api/group/participants",
+        ROUTE_GROUP_NAME => "/api/group/name",
+        ROUTE_MESSAGES => "/api/messages",
+        _ => "",
+    }
+}
+
+/// `http.Exchange` layer wiring all REST routes into `http.BoundServer` / `http.TestServer`.
+pub layer RestExchange(
+    cfg: ApiConfig,
+    typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
+): http.Exchange needs { EngineBackend, StoreBackend, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_rest_routes(mut b)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let host = req.header("host") ?? ""
+        let auth = req.header("authorization") ?? ""
+        let method = req.method()
+        let path = route_path_for_id(req.route_id())
+        let query = std.text.from_utf8_slice(req.query()) catch {
+            std.Malformed { .. } => "",
+        }
+        let body = std.text.from_utf8_slice(req.body_bytes()) catch {
+            std.Malformed { .. } => "",
+        }
+        let now_ns = std.sys.Clock.wall().ns
+        let res = typing.with_mutex { ts =>
+            handle_http_request(method, path, query, host, auth, body, now_ns, cfg, ts)
+        }
+        http.Outcome.Reply(move res)
+    }
+}
+
+/// Binds a `http.BoundServer` on `127.0.0.1:<port>` and serves the REST API until stopped.
+pub fn serve_rest_api(
+    cfg: ApiConfig,
+    typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
+) needs {
+    EngineBackend,
+    StoreBackend,
+    http.Ticker,
+    http.SseHub,
+    http.WorkerLane,
+    http.PipeLane,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} fails { std.sys.IoError, http.RouteConflict } {
+    let sc = http.ServerConfig {
+        addr: http.LOOPBACK,
+        port: cfg.port,
+    }
+    let (server, handle) = http.BoundServer.bind(move sc)?
+    defer {
+        handle.release()
+    }
+    provide { RestExchange(cfg, typing) } {
+        server.run()?
+    }
+}
