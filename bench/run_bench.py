@@ -29,7 +29,7 @@ from typing import Any
 
 BLOOD_REPO = Path(__file__).resolve().parent.parent
 BLOOD_BIN = BLOOD_REPO / "whatsapp-mcp-blood"
-REF_REPO = Path(os.environ.get("WA_MCP_REF_REPO", "/Users/christopherleah/Repositories/whatsapp-mcp"))
+REF_REPO = Path(os.environ.get("WA_MCP_REF_REPO", str(ROOT.parent / "whatsapp-mcp")))
 GO_BIN = REF_REPO / "whatsapp-bridge" / "whatsapp-bridge"
 PY_DIR = REF_REPO / "whatsapp-mcp-server"
 PY_VENV = PY_DIR / ".venv"
