@@ -1,0 +1,716 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3"
+	"go.mau.fi/whatsmeow"
+	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waCompanionReg"
+	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
+	"rsc.io/qr"
+)
+
+const defaultEventQueueCap = 2048
+
+type EngineConfig struct {
+	WhatsAppDBPath    string   `json:"whatsapp_db_path"`
+	StoreDir          string   `json:"store_dir"`
+	DeviceName        string   `json:"device_name"`
+	FullHistoryPair   bool     `json:"full_history_pair"`
+	AutoDownloadMedia *bool    `json:"auto_download_media"`
+	MediaRoots        []string `json:"media_roots"`
+}
+
+func (c EngineConfig) autoDownload() bool {
+	if c.AutoDownloadMedia == nil {
+		return true
+	}
+	return *c.AutoDownloadMedia
+}
+
+// eventQueue is a bounded, thread-safe FIFO ring buffer that drops oldest
+// entries on overflow so whatsmeow's event goroutine never blocks.
+type eventQueue struct {
+	mu      sync.Mutex
+	cap     int
+	buf     []string
+	head    int
+	count   int
+	dropped uint64
+	closed  bool
+	notify  chan struct{}
+	done    chan struct{}
+}
+
+func newEventQueue(capacity int) *eventQueue {
+	if capacity <= 0 {
+		capacity = defaultEventQueueCap
+	}
+	return &eventQueue{
+		cap:    capacity,
+		buf:    make([]string, capacity),
+		notify: make(chan struct{}, 1),
+		done:   make(chan struct{}),
+	}
+}
+
+func (q *eventQueue) Push(item string) bool {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return false
+	}
+	if q.count == q.cap {
+		q.buf[q.head] = ""
+		q.head = (q.head + 1) % q.cap
+		q.count--
+		q.dropped++
+	}
+	tail := (q.head + q.count) % q.cap
+	q.buf[tail] = item
+	q.count++
+	q.mu.Unlock()
+
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (q *eventQueue) popLocked() (string, bool) {
+	if q.count == 0 {
+		return "", false
+	}
+	item := q.buf[q.head]
+	q.buf[q.head] = ""
+	q.head = (q.head + 1) % q.cap
+	q.count--
+	return item, true
+}
+
+func (q *eventQueue) Poll(timeoutMS int) (string, bool) {
+	q.mu.Lock()
+	if item, ok := q.popLocked(); ok {
+		q.mu.Unlock()
+		return item, true
+	}
+	if q.closed || timeoutMS <= 0 {
+		q.mu.Unlock()
+		return "", false
+	}
+	q.mu.Unlock()
+
+	timer := time.NewTimer(time.Duration(timeoutMS) * time.Millisecond)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-q.notify:
+			q.mu.Lock()
+			item, ok := q.popLocked()
+			closed := q.closed
+			q.mu.Unlock()
+			if ok {
+				return item, true
+			}
+			if closed {
+				return "", false
+			}
+		case <-q.done:
+			q.mu.Lock()
+			item, ok := q.popLocked()
+			q.mu.Unlock()
+			return item, ok
+		case <-timer.C:
+			return "", false
+		}
+	}
+}
+
+func (q *eventQueue) Close() {
+	q.mu.Lock()
+	if !q.closed {
+		q.closed = true
+		close(q.done)
+	}
+	q.mu.Unlock()
+}
+
+func (q *eventQueue) Dropped() uint64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.dropped
+}
+
+// Engine owns the whatsmeow client, sqlstore, connection manager, and event queue.
+// It emits zero stdout output so host processes running MCP JSON-RPC over stdio stay clean.
+type Engine struct {
+	cfg          EngineConfig
+	mediaRoots   []string
+	container    *sqlstore.Container
+	connection   *connectionManager
+	events       *eventQueue
+	mediaRefresh *mediaRefreshManager
+	logger       waLog.Logger
+	started      atomic.Bool
+	stopped      atomic.Bool
+	handlerID    atomic.Uint32
+
+	origTSMu sync.Mutex
+	origTS   map[string]time.Time
+}
+
+func initEngine(configJSON string) (*Engine, error) {
+	var cfg EngineConfig
+	if strings.TrimSpace(configJSON) != "" {
+		if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
+			return nil, fmt.Errorf("invalid config JSON: %w", err)
+		}
+	}
+	if cfg.StoreDir == "" {
+		if cfg.WhatsAppDBPath != "" {
+			cfg.StoreDir = filepath.Dir(cfg.WhatsAppDBPath)
+		} else {
+			cfg.StoreDir = "store"
+		}
+	}
+	if cfg.WhatsAppDBPath == "" {
+		cfg.WhatsAppDBPath = filepath.Join(cfg.StoreDir, "whatsapp.db")
+	}
+	if err := os.MkdirAll(cfg.StoreDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create store_dir %q: %w", cfg.StoreDir, err)
+	}
+	if dbDir := filepath.Dir(cfg.WhatsAppDBPath); dbDir != "" {
+		if err := os.MkdirAll(dbDir, 0o700); err != nil {
+			return nil, fmt.Errorf("create whatsapp_db_path dir %q: %w", dbDir, err)
+		}
+	}
+
+	mediaRoots, err := resolveMediaRoots(cfg.MediaRoots)
+	if err != nil {
+		return nil, err
+	}
+
+	if cfg.FullHistoryPair {
+		store.DeviceProps.RequireFullSync = proto.Bool(true)
+		store.DeviceProps.HistorySyncConfig = &waCompanionReg.DeviceProps_HistorySyncConfig{
+			FullSyncDaysLimit:   proto.Uint32(3650),
+			FullSyncSizeMbLimit: proto.Uint32(102400),
+			StorageQuotaMb:      proto.Uint32(102400),
+		}
+	}
+	if name := strings.TrimSpace(cfg.DeviceName); name != "" {
+		store.DeviceProps.Os = proto.String(name)
+	}
+
+	// Silent logger to protect MCP stdio stdout; callers inspect connection status & events.
+	logger := waLog.Noop
+	dsn := "file:" + cfg.WhatsAppDBPath + "?_foreign_keys=on"
+	container, err := sqlstore.New(context.Background(), "sqlite3", dsn, logger)
+	if err != nil {
+		return nil, fmt.Errorf("open whatsmeow sqlstore: %w", err)
+	}
+	deviceStore, err := container.GetFirstDevice(context.Background())
+	if err != nil {
+		_ = container.Close()
+		return nil, fmt.Errorf("get device store: %w", err)
+	}
+
+	client := whatsmeow.NewClient(deviceStore, logger)
+	client.EnableAutoReconnect = false
+
+	evq := newEventQueue(defaultEventQueueCap)
+	conn := newConnectionManager(client.Store.ID != nil)
+	conn.client.Store(client)
+	conn.onStatusChange = func(s connectionStatus) {
+		evq.Push(marshalJSON(map[string]any{
+			"type":        "connection",
+			"timestamp":   s.UpdatedAt.UTC().Format(time.RFC3339),
+			"state":       s.State,
+			"connected":   s.Connected,
+			"paired":      s.Paired,
+			"message":     s.Message,
+			"qrCode":      s.QRCode,
+			"qrExpiresAt": s.QRExpiresAt,
+			"updatedAt":   s.UpdatedAt,
+			"lastError":   s.LastError,
+		}))
+	}
+
+	mr := newMediaRefreshManager()
+	mr.normalizeChat = func(chat types.JID) types.JID {
+		return resolveUserJID(conn.client.Load(), chat, types.EmptyJID)
+	}
+
+	eng := &Engine{
+		cfg:          cfg,
+		mediaRoots:   mediaRoots,
+		container:    container,
+		connection:   conn,
+		events:       evq,
+		mediaRefresh: mr,
+		logger:       logger,
+		origTS:       make(map[string]time.Time),
+	}
+
+	conn.connect = func(ctx context.Context) error { return conn.client.Load().ConnectContext(ctx) }
+	conn.disconnect = func() {
+		if c := conn.client.Load(); c != nil {
+			c.Disconnect()
+		}
+	}
+	conn.socketAlive = func() bool {
+		c := conn.client.Load()
+		return c != nil && c.IsConnected()
+	}
+	conn.qrChannel = func(ctx context.Context) (<-chan whatsmeow.QRChannelItem, error) {
+		return conn.client.Load().GetQRChannel(ctx)
+	}
+	conn.preparePairing = func() {
+		conn.replaceDeletedClient(container.NewDevice, eng.registerClientHandlers)
+	}
+	conn.renderQR = func(code string) {
+		eng.writeQRPNG(code)
+	}
+
+	eng.registerClientHandlers(client)
+	return eng, nil
+}
+
+func (e *Engine) registerClientHandlers(client *whatsmeow.Client) {
+	if client == nil {
+		return
+	}
+	id := client.AddEventHandler(func(evt any) {
+		if e.connection.client.Load() != client {
+			return
+		}
+		e.mediaRefresh.handleEvent(evt)
+		e.connection.handleEvent(evt)
+		e.handleEvent(client, evt)
+	})
+	e.handlerID.Store(id)
+}
+
+func (e *Engine) client() *whatsmeow.Client {
+	if e.connection == nil {
+		return nil
+	}
+	return e.connection.client.Load()
+}
+
+func (e *Engine) Start() error {
+	if e.stopped.Load() {
+		return fmt.Errorf("engine is stopped")
+	}
+	if e.started.CompareAndSwap(false, true) {
+		e.connection.start()
+	}
+	return nil
+}
+
+func (e *Engine) Stop() {
+	if !e.stopped.CompareAndSwap(false, true) {
+		return
+	}
+	if e.connection != nil {
+		e.connection.close()
+	}
+	if e.events != nil {
+		e.events.Close()
+	}
+	if e.container != nil {
+		_ = e.container.Close()
+	}
+}
+
+func (e *Engine) Status() connectionStatus {
+	return e.connection.snapshot()
+}
+
+func (e *Engine) PollEvent(timeoutMS int) (string, bool) {
+	return e.events.Poll(timeoutMS)
+}
+
+func (e *Engine) Call(action, payload string) string {
+	switch action {
+	case "reconnect":
+		e.connection.reconnect()
+		return marshalJSON(e.connection.snapshot())
+	case "send":
+		return e.handleSend(payload)
+	case "mark_read":
+		return e.handleMarkRead(payload)
+	case "react":
+		return e.handleReact(payload)
+	case "download":
+		return e.handleDownload(payload)
+	case "typing":
+		return e.handleTyping(payload)
+	case "history":
+		return e.handleHistory(payload)
+	case "edit":
+		return e.handleEdit(payload)
+	case "revoke":
+		return e.handleRevoke(payload)
+	case "group_profile":
+		return e.handleGroupProfile(payload)
+	case "group_create":
+		return e.handleGroupCreate(payload)
+	case "group_participants":
+		return e.handleGroupParticipants(payload)
+	case "group_name":
+		return e.handleGroupName(payload)
+	case "resolve_lid":
+		return e.handleResolveLID(payload)
+	case "resolve_pn":
+		return e.handleResolvePN(payload)
+	default:
+		return errJSON("unknown action: " + action)
+	}
+}
+
+func (e *Engine) rememberOrigTS(id string, ts time.Time) {
+	if id == "" || ts.IsZero() {
+		return
+	}
+	e.origTSMu.Lock()
+	if len(e.origTS) > 4096 {
+		e.origTS = make(map[string]time.Time)
+	}
+	e.origTS[id] = ts
+	e.origTSMu.Unlock()
+}
+
+func (e *Engine) takeOrigTS(id string) (time.Time, bool) {
+	e.origTSMu.Lock()
+	ts, ok := e.origTS[id]
+	if ok {
+		delete(e.origTS, id)
+	}
+	e.origTSMu.Unlock()
+	return ts, ok
+}
+
+func (e *Engine) writeQRPNG(code string) {
+	q, err := qr.Encode(code, qr.L)
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(filepath.Join(e.cfg.StoreDir, "qr.png"), q.PNG(), 0o600)
+}
+
+func (e *Engine) handleEvent(client *whatsmeow.Client, evt any) {
+	switch v := evt.(type) {
+	case *events.UndecryptableMessage:
+		e.rememberOrigTS(v.Info.ID, v.Info.Timestamp)
+
+	case *events.Message:
+		e.emitMessageEvent(client, v)
+
+	case *events.HistorySync:
+		e.emitHistorySyncEvent(client, v)
+
+	case *events.Receipt:
+		chat := resolveLIDChat(client, v.Chat, v.SenderAlt, v.RecipientAlt, v.IsFromMe).String()
+		sender := resolveUserJID(client, v.Sender, v.SenderAlt).User
+		ids := make([]string, len(v.MessageIDs))
+		for i, id := range v.MessageIDs {
+			ids[i] = string(id)
+		}
+		isSelfRead := v.Type == types.ReceiptTypeReadSelf || (v.Type == types.ReceiptTypeRead && v.IsFromMe)
+		e.events.Push(marshalJSON(map[string]any{
+			"type":         "receipt",
+			"timestamp":    v.Timestamp.UTC().Format(time.RFC3339),
+			"chat_jid":     chat,
+			"sender":       sender,
+			"receipt_type": string(v.Type),
+			"message_ids":  ids,
+			"is_self_read": isSelfRead,
+			"is_from_me":   v.IsFromMe,
+		}))
+
+	case *events.ChatPresence:
+		chat := resolveLIDChat(client, v.Chat, v.SenderAlt, v.RecipientAlt, v.IsFromMe).String()
+		sender := resolveUserJID(client, v.Sender, v.SenderAlt).String()
+		e.events.Push(marshalJSON(map[string]any{
+			"type":       "typing",
+			"timestamp":  time.Now().UTC().Format(time.RFC3339),
+			"chat_jid":   chat,
+			"sender_jid": sender,
+			"is_typing":  v.State == types.ChatPresenceComposing,
+			"media":      string(v.Media),
+		}))
+
+	case *events.CallOffer:
+		e.emitCallEvent("offer", v.BasicCallMeta, "voice", false, "")
+	case *events.CallOfferNotice:
+		e.emitCallEvent("offer", v.BasicCallMeta, v.Media, v.Type == "group", "")
+	case *events.CallAccept:
+		e.emitCallEvent("accept", v.BasicCallMeta, "", false, "")
+	case *events.CallReject:
+		e.emitCallEvent("reject", v.BasicCallMeta, "", false, "")
+	case *events.CallTerminate:
+		e.emitCallEvent("terminate", v.BasicCallMeta, "", false, v.Reason)
+
+	case *events.GroupInfo:
+		ev := map[string]any{
+			"type":      "group_info",
+			"timestamp": v.Timestamp.UTC().Format(time.RFC3339),
+			"chat_jid":  v.JID.String(),
+		}
+		if v.Name != nil {
+			ev["name"] = v.Name.Name
+		}
+		if v.Ephemeral != nil {
+			exp := uint32(0)
+			if v.Ephemeral.IsEphemeral {
+				exp = v.Ephemeral.DisappearingTimer
+			}
+			ev["ephemeral_expiration"] = exp
+		}
+		if len(v.Join) > 0 {
+			ev["participants_added"] = jidsToStrings(v.Join)
+		}
+		if len(v.Leave) > 0 {
+			ev["participants_removed"] = jidsToStrings(v.Leave)
+		}
+		if len(v.Promote) > 0 {
+			ev["participants_promoted"] = jidsToStrings(v.Promote)
+		}
+		if len(v.Demote) > 0 {
+			ev["participants_demoted"] = jidsToStrings(v.Demote)
+		}
+		e.events.Push(marshalJSON(ev))
+	}
+}
+
+func (e *Engine) emitCallEvent(eventName string, meta types.BasicCallMeta, callType string, isGroup bool, reason string) {
+	chat := meta.CallCreator.ToNonAD()
+	if !meta.GroupJID.IsEmpty() {
+		chat = meta.GroupJID.ToNonAD()
+	}
+	ev := map[string]any{
+		"type":      "call",
+		"event":     eventName,
+		"timestamp": meta.Timestamp.UTC().Format(time.RFC3339),
+		"call_id":   meta.CallID,
+		"chat_jid":  chat.String(),
+		"from_jid":  meta.From.ToNonAD().String(),
+		"is_group":  isGroup,
+	}
+	if callType != "" {
+		ev["call_type"] = callType
+	}
+	if reason != "" {
+		ev["reason"] = reason
+	}
+	e.events.Push(marshalJSON(ev))
+}
+
+func (e *Engine) emitMessageEvent(client *whatsmeow.Client, msg *events.Message) {
+	if msg == nil || msg.Message == nil {
+		return
+	}
+	chat := resolveLIDChat(client, msg.Info.Chat, msg.Info.SenderAlt, msg.Info.RecipientAlt, msg.Info.IsFromMe)
+	chatJID := chat.String()
+	senderAlt := msg.Info.SenderAlt
+	if msg.Info.IsFromMe && client.Store != nil && client.Store.ID != nil {
+		senderAlt = *client.Store.ID
+	}
+	sender := resolveUserJID(client, msg.Info.Sender, senderAlt).User
+
+	ts := msg.Info.Timestamp
+	if orig, ok := e.takeOrigTS(msg.Info.ID); ok {
+		ts = orig
+	}
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+
+	raw := unwrapMessageContent(msg.Message)
+	ev := map[string]any{
+		"type":       "message",
+		"timestamp":  ts.UTC().Format(time.RFC3339),
+		"id":         msg.Info.ID,
+		"chat_jid":   chatJID,
+		"sender":     sender,
+		"is_from_me": msg.Info.IsFromMe,
+		"is_group":   msg.Info.IsGroup,
+		"push_name":  msg.Info.PushName,
+		"content":    extractTextContent(raw),
+	}
+
+	if rxn := raw.GetReactionMessage(); rxn != nil {
+		ev["is_reaction"] = true
+		ev["reaction_emoji"] = rxn.GetText()
+		if key := rxn.GetKey(); key != nil {
+			ev["reaction_target_id"] = key.GetID()
+		}
+	}
+	if pm := raw.GetProtocolMessage(); pm != nil {
+		switch pm.GetType() {
+		case waProto.ProtocolMessage_REVOKE:
+			ev["is_revoke"] = true
+			if key := pm.GetKey(); key != nil {
+				ev["revoke_target_id"] = key.GetID()
+			}
+		case waProto.ProtocolMessage_MESSAGE_EDIT:
+			ev["is_edit"] = true
+			if key := pm.GetKey(); key != nil {
+				ev["edit_target_id"] = key.GetID()
+			}
+			ev["edit_text"] = extractTextContent(pm.GetEditedMessage())
+		case waProto.ProtocolMessage_EPHEMERAL_SETTING:
+			if em := pm.GetEphemeralExpiration(); em > 0 {
+				ev["ephemeral_expiration"] = em
+			}
+		}
+	}
+
+	mediaType, filename, rawURL, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(raw, ts, msg.Info.ID)
+	if mediaType != "" {
+		ev["media_type"] = mediaType
+		ev["filename"] = filename
+		ev["url"] = rawURL
+		ev["media_key"] = mediaKey
+		ev["file_sha256"] = fileSHA256
+		ev["file_enc_sha256"] = fileEncSHA256
+		ev["file_length"] = fileLength
+	}
+	if qid, qsender, qcontent := extractQuotedMessageInfo(raw); qid != "" {
+		ev["quoted_message_id"] = qid
+		ev["quoted_sender_jid"] = qsender
+		ev["quoted_content"] = qcontent
+	}
+	if mentions := extractMentionedJIDs(raw); len(mentions) > 0 {
+		ev["mentions"] = mentions
+	}
+	e.events.Push(marshalJSON(ev))
+}
+
+func (e *Engine) emitHistorySyncEvent(client *whatsmeow.Client, hs *events.HistorySync) {
+	if hs == nil || hs.Data == nil {
+		return
+	}
+	chats := make([]map[string]any, 0, len(hs.Data.Conversations))
+	msgs := make([]map[string]any, 0)
+	for _, conv := range hs.Data.Conversations {
+		if conv.ID == nil {
+			continue
+		}
+		jid, err := types.ParseJID(*conv.ID)
+		if err != nil {
+			continue
+		}
+		resolved := resolveLIDChat(client, jid, types.EmptyJID, types.EmptyJID, false)
+		chatJID := resolved.String()
+		chatEntry := map[string]any{
+			"jid":                         chatJID,
+			"name":                        conv.GetName(),
+			"ephemeral_expiration":        conv.GetEphemeralExpiration(),
+			"ephemeral_setting_timestamp": conv.GetEphemeralSettingTimestamp(),
+		}
+		if conv.UnreadCount != nil {
+			chatEntry["unread_count"] = conv.GetUnreadCount()
+			chatEntry["marked_as_unread"] = conv.GetMarkedAsUnread()
+		}
+		chats = append(chats, chatEntry)
+
+		for _, m := range conv.Messages {
+			if m == nil || m.Message == nil {
+				continue
+			}
+			tsSec := int64(m.Message.GetMessageTimestamp())
+			if tsSec == 0 {
+				continue
+			}
+			ts := time.Unix(tsSec, 0).UTC()
+			key := m.Message.GetKey()
+			msgID := ""
+			fromMe := false
+			sender := resolved.User
+			if key != nil {
+				msgID = key.GetID()
+				fromMe = key.GetFromMe()
+				if fromMe && client.Store != nil && client.Store.ID != nil {
+					sender = client.Store.ID.User
+				} else if p := key.GetParticipant(); p != "" {
+					if pj, err := types.ParseJID(p); err == nil {
+						sender = resolveUserJID(client, pj, types.EmptyJID).User
+					}
+				}
+			}
+			content := extractTextContent(m.Message.Message)
+			mediaType, filename, rawURL, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(m.Message.Message, ts, msgID)
+			if content == "" && mediaType == "" {
+				continue
+			}
+			entry := map[string]any{
+				"id":         msgID,
+				"chat_jid":   chatJID,
+				"sender":     sender,
+				"content":    content,
+				"timestamp":  ts.Format(time.RFC3339),
+				"is_from_me": fromMe,
+			}
+			if mediaType != "" {
+				entry["media_type"] = mediaType
+				entry["filename"] = filename
+				entry["url"] = rawURL
+				entry["media_key"] = mediaKey
+				entry["file_sha256"] = fileSHA256
+				entry["file_enc_sha256"] = fileEncSHA256
+				entry["file_length"] = fileLength
+			}
+			msgs = append(msgs, entry)
+		}
+	}
+	e.events.Push(marshalJSON(map[string]any{
+		"type":      "history_sync",
+		"timestamp": time.Now().UTC().Format(time.RFC3339),
+		"sync_type": hs.Data.GetSyncType().String(),
+		"progress":  hs.Data.GetProgress(),
+		"chats":     chats,
+		"messages":  msgs,
+	}))
+}
+
+func jidsToStrings(jids []types.JID) []string {
+	out := make([]string, len(jids))
+	for i, j := range jids {
+		out[i] = j.String()
+	}
+	return out
+}
+
+func okJSON() string {
+	return `{"ok":true}`
+}
+
+func errJSON(msg string) string {
+	return marshalJSON(map[string]any{"ok": false, "error": msg})
+}
+
+func marshalJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return `{"ok":false,"error":"json marshal failed"}`
+	}
+	return string(b)
+}
