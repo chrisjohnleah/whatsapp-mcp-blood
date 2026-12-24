@@ -1,0 +1,326 @@
+namespace whatsapp_mcp_blood
+
+pub const DEFAULT_DB_PATH: str = "../whatsapp-bridge/store/messages.db"
+pub const DEFAULT_WHATSMEOW_DB_PATH: str = "../whatsapp-bridge/store/whatsapp.db"
+pub const DEFAULT_API_URL: str = "http://localhost:8080/api"
+pub const DEFAULT_BRIDGE_PORT: u16 = 8080
+pub const DEFAULT_DEVICE_NAME: str = "whatsmeow"
+pub const DEFAULT_WEBHOOK_URL: str = "http://localhost:8769/whatsapp/webhook"
+pub const DEFAULT_MEDIA_OUTBOX_REL: str = ".local/share/whatsapp-mcp/outbox"
+pub const DEFAULT_MCP_TRANSPORT: str = "stdio"
+pub const DEFAULT_MCP_HOST: str = "127.0.0.1"
+pub const DEFAULT_MCP_PORT: u16 = 8000
+pub const MIN_TOKEN_LEN: u64 = 16
+pub const TOKEN_BYTE_LEN: u64 = 32
+
+@derive(std.Eq, std.Show)
+pub enum ConfigError {
+    TooShort,
+    Io { detail: str },
+    RandomFailed,
+}
+
+pub struct TokenResult {
+    pub token: str,
+    pub generated: bool,
+    pub path: str,
+}
+
+pub struct Config {
+    pub db_path: str,
+    pub whatsmeow_db_path: str,
+    pub api_url: str,
+    pub bridge_port: u16,
+    pub bridge_token: str,
+    pub media_roots: Vec<str>,
+    pub device_name: str,
+    pub webhook_url: str,
+    pub webhook_url_explicit: bool,
+    pub webhook_enabled: bool,
+    pub auto_download_media: bool,
+    pub forward_self: bool,
+    pub allow_own_message_changes: bool,
+    pub mcp_transport: str,
+    pub mcp_host: str,
+    pub mcp_port: u16,
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn parse_env_bool(raw: str, default_val: bool) -> bool {
+    let v = ascii_lower(raw.trim())
+    if v == "" {
+        return default_val
+    }
+    match v {
+        "1" => true
+        "true" => true
+        "yes" => true
+        "on" => true
+        "0" => false
+        "false" => false
+        "no" => false
+        "off" => false
+        _ => default_val
+    }
+}
+
+pub fn parse_env_port(raw: str, default_val: u16) -> u16 {
+    let v = raw.trim()
+    if v == "" {
+        return default_val
+    }
+    let parsed = std.text.parse_u64(v) catch {
+        std.Malformed { .. } => return default_val
+        std.Overflow { .. } => return default_val
+    }
+    if parsed == 0 || parsed > 65535 {
+        return default_val
+    }
+    parsed.to_u16()
+}
+
+priv fn split_media_roots(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = raw.split(":")
+    for p in parts {
+        let t = p.trim()
+        if t != "" {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn default_media_roots(home: str) -> Vec<str> {
+    let h = home.trim()
+    if h != "" {
+        [std.path.join(h, DEFAULT_MEDIA_OUTBOX_REL)]
+    } else {
+        ["~/$DEFAULT_MEDIA_OUTBOX_REL"]
+    }
+}
+
+pub fn default_config() -> Config {
+    Config {
+        db_path: DEFAULT_DB_PATH,
+        whatsmeow_db_path: DEFAULT_WHATSMEOW_DB_PATH,
+        api_url: DEFAULT_API_URL,
+        bridge_port: DEFAULT_BRIDGE_PORT,
+        bridge_token: "",
+        media_roots: default_media_roots(""),
+        device_name: DEFAULT_DEVICE_NAME,
+        webhook_url: DEFAULT_WEBHOOK_URL,
+        webhook_url_explicit: false,
+        webhook_enabled: true,
+        auto_download_media: true,
+        forward_self: true,
+        allow_own_message_changes: false,
+        mcp_transport: DEFAULT_MCP_TRANSPORT,
+        mcp_host: DEFAULT_MCP_HOST,
+        mcp_port: DEFAULT_MCP_PORT,
+    }
+}
+
+priv fn env_non_empty(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let .Some(val) = std.sys.Env.var(name) else { return fallback.clone() }
+    let t = val.trim()
+    if t == "" { fallback.clone() } else { t }
+}
+
+pub fn load_config() -> Config needs { std.sys.Env } {
+    let db_path = env_non_empty("WHATSAPP_DB_PATH", DEFAULT_DB_PATH)
+    let whatsmeow_db_path = env_non_empty("WHATSMEOW_DB_PATH", DEFAULT_WHATSMEOW_DB_PATH)
+    let api_url = env_non_empty("WHATSAPP_API_URL", DEFAULT_API_URL)
+
+    let bridge_port = match std.sys.Env.var("WHATSAPP_BRIDGE_PORT") {
+        .Some(v) => parse_env_port(v, DEFAULT_BRIDGE_PORT)
+        .None => DEFAULT_BRIDGE_PORT
+    }
+
+    let bridge_token = match std.sys.Env.var("WHATSAPP_BRIDGE_TOKEN") {
+        .Some(v) => v.trim()
+        .None => ""
+    }
+
+    let home = match std.sys.Env.var("HOME") {
+        .Some(v) => v.trim()
+        .None => ""
+    }
+
+    let media_roots = match std.sys.Env.var("WHATSAPP_MEDIA_ROOTS") {
+        .Some(v) => {
+            let parsed = split_media_roots(v)
+            if parsed.is_empty() { default_media_roots(home) } else { parsed }
+        }
+        .None => default_media_roots(home)
+    }
+
+    let device_name = env_non_empty("WHATSAPP_DEVICE_NAME", DEFAULT_DEVICE_NAME)
+
+    let raw_webhook_url = match std.sys.Env.var("WEBHOOK_URL") {
+        .Some(v) => v.trim()
+        .None => ""
+    }
+    let webhook_url_explicit = raw_webhook_url != ""
+    let webhook_url = if webhook_url_explicit { raw_webhook_url } else { DEFAULT_WEBHOOK_URL }
+
+    let webhook_enabled = match std.sys.Env.var("WEBHOOK_ENABLED") {
+        .Some(v) => parse_env_bool(v, true)
+        .None => true
+    }
+
+    let auto_download_media = match std.sys.Env.var("WHATSAPP_AUTO_DOWNLOAD_MEDIA") {
+        .Some(v) => parse_env_bool(v, true)
+        .None => true
+    }
+
+    let forward_self = match std.sys.Env.var("FORWARD_SELF") {
+        .Some(v) => parse_env_bool(v, true)
+        .None => true
+    }
+
+    let allow_own_message_changes = match std.sys.Env.var("WA_ALLOW_OWN_MESSAGE_CHANGES") {
+        .Some(v) => parse_env_bool(v, false)
+        .None => false
+    }
+
+    let mcp_transport = env_non_empty("WHATSAPP_MCP_TRANSPORT", DEFAULT_MCP_TRANSPORT)
+    let mcp_host = env_non_empty("WHATSAPP_MCP_HOST", DEFAULT_MCP_HOST)
+    let mcp_port = match std.sys.Env.var("WHATSAPP_MCP_PORT") {
+        .Some(v) => parse_env_port(v, DEFAULT_MCP_PORT)
+        .None => DEFAULT_MCP_PORT
+    }
+
+    Config {
+        db_path,
+        whatsmeow_db_path,
+        api_url,
+        bridge_port,
+        bridge_token,
+        media_roots,
+        device_name,
+        webhook_url,
+        webhook_url_explicit,
+        webhook_enabled,
+        auto_download_media,
+        forward_self,
+        allow_own_message_changes,
+        mcp_transport,
+        mcp_host,
+        mcp_port,
+    }
+}
+
+pub fn token_file_path(whatsmeow_db_path: str) -> str {
+    let p = whatsmeow_db_path.trim()
+    if p == "" {
+        return ".bridge-token"
+    }
+    let flavor = std.path.host_flavor()
+    match std.path.parent_view_in(flavor, p) {
+        .Some(parent) => {
+            let dir = parent.to_owned()
+            if dir == "" || dir == "." {
+                ".bridge-token"
+            } else {
+                std.path.join_in(flavor, dir, ".bridge-token")
+            }
+        }
+        .None => ".bridge-token"
+    }
+}
+
+priv fn read_existing_token(path: str) -> Option<str> needs { std.sys.Fs } fails { ConfigError } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail ConfigError.Io { detail: "failed to stat token file $path" }
+    }
+    if !exists {
+        return .None
+    }
+    let content = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail ConfigError.Io { detail: "failed to read token file $path" }
+        std.Malformed { .. } => fail ConfigError.Io { detail: "invalid utf-8 in token file $path" }
+    }
+    let trimmed = content.trim()
+    if trimmed == "" { .None } else { .Some(trimmed) }
+}
+
+pub fn load_bridge_token_readonly(env_token: str, whatsmeow_db_path: str) -> Option<str> needs { std.sys.Fs } {
+    let env = env_token.trim()
+    if env != "" {
+        return .Some(env)
+    }
+    let path = token_file_path(whatsmeow_db_path)
+    let found = try read_existing_token(path)
+    match found {
+        .Ok(opt) => opt
+        .Err(_) => .None
+    }
+}
+
+priv fn ensure_token_dir(path: str) needs { std.sys.Fs } fails { ConfigError } {
+    let flavor = std.path.host_flavor()
+    let .Some(parent_view) = std.path.parent_view_in(flavor, path) else { return }
+    let parent = parent_view.to_owned()
+    if parent == "" || parent == "." || std.path.is_root_in(flavor, parent) {
+        return
+    }
+    let exists = std.sys.Fs.exists(parent) catch {
+        std.sys.IoError { .. } => fail ConfigError.Io { detail: "failed to stat token directory $parent" }
+    }
+    if exists {
+        return
+    }
+    std.sys.Fs.make_dir_all(parent) catch {
+        std.sys.IoError { .. } => fail ConfigError.Io { detail: "failed to create token directory $parent" }
+    }
+}
+
+priv fn write_token_file_0600(path: str, token: str) needs { std.sys.Fs } fails { ConfigError } {
+    ensure_token_dir(path)?
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_path, .ReadWriteCreateTrunc, 0o600) catch {
+        std.sys.IoError { .. } => fail ConfigError.Io { detail: "failed to open token file $path" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(token.len() + 1)
+    buf.push_str(token)
+    buf.push_byte('\n')
+    std.sys.Fs.write_all(fd, buf.view_of()) catch {
+        std.sys.IoError { .. } => fail ConfigError.Io { detail: "failed to write token file $path" }
+    }
+}
+
+pub fn load_or_create_bridge_token(env_token: str, whatsmeow_db_path: str) -> TokenResult needs { std.sys.Fs, std.sys.Random } fails { ConfigError } {
+    let path = token_file_path(whatsmeow_db_path)
+    let env = env_token.trim()
+    if env != "" {
+        if env.len() < MIN_TOKEN_LEN {
+            fail ConfigError.TooShort
+        }
+        return TokenResult { token: env, generated: false, path }
+    }
+
+    if read_existing_token(path)? is .Some(existing) {
+        return TokenResult { token: existing, generated: false, path }
+    }
+
+    let raw = std.sys.Random.bytes(TOKEN_BYTE_LEN) catch {
+        std.os.Errno { .. } => fail ConfigError.RandomFailed
+    }
+    let new_token = std.enc.hex_str(raw.view_of())
+    write_token_file_0600(path, new_token)?
+    TokenResult { token: new_token, generated: true, path }
+}

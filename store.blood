@@ -1,0 +1,2040 @@
+namespace whatsapp_mcp_blood
+
+@derive(std.Eq, std.Show)
+pub enum StoreError {
+    Db { detail: str },
+    Io { detail: str },
+    NotFound { detail: str },
+    InvalidInput { detail: str },
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Chat {
+    pub jid: str,
+    pub name: Option<str>,
+    pub is_group: bool,
+    pub last_message_time: Option<str>,
+    pub last_message: Option<str>,
+    pub last_sender: Option<str>,
+    pub last_is_from_me: Option<bool>,
+    pub last_read_time: Option<str>,
+    pub unread: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Message {
+    pub id: str,
+    pub timestamp: str,
+    pub sender_jid: str,
+    pub sender_phone: str,
+    pub sender_name: Option<str>,
+    pub sender_display: Option<str>,
+    pub content: str,
+    pub is_from_me: bool,
+    pub chat_jid: str,
+    pub chat_name: Option<str>,
+    pub media_type: Option<str>,
+    pub reaction_to_message_id: Option<str>,
+    pub quoted_message_id: Option<str>,
+    pub edited_at: Option<str>,
+    pub original_content: Option<str>,
+    pub deleted_at: Option<str>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct MessageContext {
+    pub message: Message,
+    pub before: Vec<Message>,
+    pub after: Vec<Message>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Contact {
+    pub phone_number: str,
+    pub name: Option<str>,
+    pub jid: str,
+    pub lid: Option<str>,
+    pub display_name: Option<str>,
+    pub is_lid: bool,
+    pub resolved: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Receipt {
+    pub chat_jid: str,
+    pub reader_phone: str,
+    pub reader_name: Option<str>,
+    pub status: str,
+    pub delivered_at: Option<str>,
+    pub read_at: Option<str>,
+    pub played_at: Option<str>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CallRecord {
+    pub call_id: str,
+    pub chat_jid: str,
+    pub from_jid: str,
+    pub timestamp: str,
+    pub is_from_me: bool,
+    pub call_type: str,
+    pub is_group: bool,
+    pub result: str,
+    pub duration_sec: Option<i64>,
+    pub ended_at: Option<str>,
+    pub reason: Option<str>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ListMessagesParams {
+    pub after: Option<str> = .None,
+    pub before: Option<str> = .None,
+    pub sender_phone_number: Option<str> = .None,
+    pub chat_jid: Option<str> = .None,
+    pub query: Option<str> = .None,
+    pub limit: u64 = 20,
+    pub page: u64 = 0,
+    pub sort_by: str = "newest",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ListChatsParams {
+    pub query: Option<str> = .None,
+    pub limit: u64 = 20,
+    pub page: u64 = 0,
+    pub include_last_message: bool = true,
+    pub sort_by: str = "last_active",
+}
+
+pub struct MediaInfo {
+    pub media_type: str,
+    pub filename: str,
+    pub url: str,
+    pub media_key: Vec<u8>,
+    pub file_sha256: Vec<u8>,
+    pub file_enc_sha256: Vec<u8>,
+    pub file_length: u64,
+}
+
+pub struct OldestMessage {
+    pub id: str,
+    pub is_from_me: bool,
+    pub timestamp: str,
+}
+
+pub struct StoreMessageInput {
+    pub id: str,
+    pub chat_jid: str,
+    pub sender: str,
+    pub content: str,
+    pub timestamp: str,
+    pub is_from_me: bool,
+    pub media_type: str = "",
+    pub filename: str = "",
+    pub url: str = "",
+    pub media_key: Vec<u8> = [],
+    pub file_sha256: Vec<u8> = [],
+    pub file_enc_sha256: Vec<u8> = [],
+    pub file_length: u64 = 0,
+    pub quoted_message_id: str = "",
+}
+
+@derive(Copy)
+priv struct SchemaFlags {
+    pub has_last_read_time: bool = false,
+    pub has_edited_at: bool = false,
+    pub has_original_content: bool = false,
+    pub has_deleted_at: bool = false,
+    pub has_quoted_message_id: bool = false,
+    pub has_receipts: bool = false,
+    pub has_calls: bool = false,
+    pub has_lid_map: bool = false,
+    pub has_wa_contacts: bool = false,
+    pub has_wa_device: bool = false,
+}
+
+pub linear struct Store {
+    priv db: bsqlite.Database,
+    priv wa_db: Vec<bsqlite.Database>,
+    pub db_path: str,
+    pub whatsmeow_db_path: str,
+    priv flags: SchemaFlags,
+    priv own_users: Vec<str>,
+    priv name_cache: Map<str, str>,
+}
+
+priv fn db_err(op: str, e: bsqlite.Error) -> StoreError {
+    StoreError.Db { detail: "$op: ${bsqlite.error_text(e)}" }
+}
+
+priv fn cell_opt_str(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let .Some(v) = rows.cell(row, col) else { return .None }
+    match v {
+        .Null => .None
+        .Text(bytes) => {
+            let s = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => return .None }
+            .Some(s)
+        }
+        .Int(n) => .Some("$n")
+        .Real(f) => .Some("$f")
+        .Blob(_) => .None
+    }
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    cell_opt_str(rows, row, col) ?? ""
+}
+
+priv fn cell_opt_bool(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<bool> {
+    let .Some(v) = rows.cell(row, col) else { return .None }
+    match v {
+        .Null => .None
+        .Int(n) => .Some(n != 0)
+        .Real(f) => .Some(f != 0.0)
+        .Text(bytes) => {
+            let s = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => return .None }
+            let l = ascii_lower(s.trim())
+            if l == "1" || l == "true" { .Some(true) }
+            else if l == "0" || l == "false" { .Some(false) }
+            else { .None }
+        }
+        .Blob(_) => .None
+    }
+}
+
+priv fn cell_bool(rows: bsqlite.RowSet, row: u64, col: u64) -> bool {
+    cell_opt_bool(rows, row, col) ?? false
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    let .Some(v) = rows.cell(row, col) else { return 0 }
+    match v {
+        .Int(n) => n
+        .Real(f) => f.to_i64()
+        .Text(bytes) => {
+            let s = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => return 0 }
+            std.text.parse_i64(s.trim()) catch {
+                std.Malformed { .. } => 0
+                std.Overflow { .. } => 0
+            }
+        }
+        _ => 0
+    }
+}
+
+priv fn cell_blob(rows: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> {
+    let .Some(v) = rows.cell(row, col) else { return [] }
+    match v {
+        .Blob(bytes) => bytes.clone()
+        .Text(bytes) => bytes.clone()
+        _ => []
+    }
+}
+
+priv fn opt_non_empty_str(s: str) -> Option<str> {
+    if s == "" { .None } else { .Some(s.clone()) }
+}
+
+priv fn jid_user(jid: str) -> str {
+    let idx = jid.find("@") catch { NotFound => return jid.clone() }
+    jid[0..idx].clone()
+}
+
+priv fn jid_server(jid: str) -> str {
+    let idx = jid.find("@") catch { NotFound => return "" }
+    jid[idx + 1..jid.len()].clone()
+}
+
+priv fn strip_device_suffix(user: str) -> str {
+    let c = user.find(":") catch { NotFound => user.len() }
+    let d = user.find(".") catch { NotFound => user.len() }
+    let end = std.num.min(c, d)
+    user[0..end].clone()
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    if s == "" {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_digits_or_plus(s: str) -> bool {
+    if s == "" {
+        return false
+    }
+    let saw_digit = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 48 && b <= 57 {
+            saw_digit = true
+        } else if b != 43 {
+            return false
+        }
+    }
+    saw_digit
+}
+
+priv fn extract_digits(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 48 && b <= 57 {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn is_group_jid(jid: str) -> bool {
+    jid.ends_with("@g.us")
+}
+
+priv fn is_placeholder_chat_name(jid: str, name: Option<str>) -> bool {
+    let .Some(n) = name else { return true }
+    if n == "" {
+        return true
+    }
+    let bare = jid_user(jid)
+    n == bare || n == "Group $bare"
+}
+
+priv fn has_non_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn unicode_lower_scalar(c: u32) -> u32 {
+    // ASCII A..Z
+    if c >= 0x41 && c <= 0x5A {
+        return c + 0x20
+    }
+    // Latin-1 Supplement uppercase: À..Ö (0xC0..0xD6), Ø..Þ (0xD8..0xDE)
+    if (c >= 0xC0 && c <= 0xD6) || (c >= 0xD8 && c <= 0xDE) {
+        return c + 0x20
+    }
+    // Latin Extended-A: 0x0100..0x012E even->odd, 0x0132..0x0136 even->odd,
+    // 0x0139..0x0147 odd->even, 0x014A..0x0176 even->odd, 0x0179..0x017D odd->even
+    if c >= 0x0100 && c <= 0x012E && (c & 1) == 0 {
+        return c + 1
+    }
+    if c >= 0x0132 && c <= 0x0136 && (c & 1) == 0 {
+        return c + 1
+    }
+    if c >= 0x0139 && c <= 0x0147 && (c & 1) == 1 {
+        return c + 1
+    }
+    if c >= 0x014A && c <= 0x0176 && (c & 1) == 0 {
+        return c + 1
+    }
+    if c >= 0x0179 && c <= 0x017D && (c & 1) == 1 {
+        return c + 1
+    }
+    // Greek uppercase Α..Ρ (0x0391..0x03A1), Σ..Ω (0x03A3..0x03AB)
+    if (c >= 0x0391 && c <= 0x03A1) || (c >= 0x03A3 && c <= 0x03AB) {
+        return c + 0x20
+    }
+    // Cyrillic uppercase А..Я (0x0410..0x042F)
+    if c >= 0x0410 && c <= 0x042F {
+        return c + 0x20
+    }
+    if c >= 0x0400 && c <= 0x040F {
+        return c + 0x50
+    }
+    c
+}
+
+priv fn unicode_lower(s: str) -> str {
+    if !has_non_ascii(s) {
+        return ascii_lower(s)
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        std.text.push_scalar(mut out, unicode_lower_scalar(dec.c))
+        i += dec.len
+    }
+    out
+}
+
+pub fn contains_unicode_ci(haystack: str, needle: str) -> bool {
+    if needle == "" {
+        return true
+    }
+    unicode_lower(haystack).contains(unicode_lower(needle))
+}
+
+priv fn like_escape(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 4)
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 92 || b == 37 || b == 95 {
+            out.push_byte(92)
+        }
+        out.push_byte(b)
+    }
+    out.to_str() catch { std.Malformed { .. } => value.clone() }
+}
+
+priv fn owned_val_str(v: view bsqlite.OwnedVal) -> str {
+    match v {
+        .Text(bytes) => std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => "" }
+        _ => ""
+    }
+}
+
+priv fn finish_statement(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    match move bsqlite.Statement.finish(move st, mut db) {
+        .Closed => ()
+        .Failed(_) => ()
+        .WrongOwner(orphan) => {
+            match move bsqlite.Statement.release_closed(move orphan) {
+                .None => ()
+                .Some(left) => finish_statement(move left, mut db)
+            }
+        }
+    }
+}
+
+priv fn table_columns(mut db: bsqlite.Database, table: str) -> Set<str> needs { std.sys.Fs } fails { StoreError } {
+    let cols: Set<str> = Set.new()
+    let st = db.prepare("PRAGMA table_info($table)") catch {
+        e => fail db_err("table_info($table)", e)
+    }
+    let step_err: Option<bsqlite.Error> = .None
+    loop {
+        let stepped = try st.step(mut db)
+        match stepped {
+            .Ok(.Row) => {
+                if (try st.column(1)) is .Ok(v) {
+                    let name = owned_val_str(v)
+                    if name != "" {
+                        let _ = cols.insert(name)
+                    }
+                }
+            }
+            .Ok(.Done) => break
+            .Err(e) => {
+                step_err = .Some(e)
+                break
+            }
+        }
+    }
+    finish_statement(move st, mut db)
+    if step_err is .Some(e) {
+        fail db_err("table_info($table)", e)
+    }
+    cols
+}
+
+priv fn table_exists(mut db: bsqlite.Database, table: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(table)]
+    let rows = db.query_params(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+        params.view_of(),
+    ) catch {
+        e => fail db_err("sqlite_master($table)", e)
+    }
+    rows.len() > 0
+}
+
+priv fn ensure_column(mut db: bsqlite.Database, cols: Set<str>, table: str, column: str, spec: str) needs { std.sys.Fs } fails { StoreError } {
+    if cols.contains(column) {
+        return
+    }
+    let _ = db.exec("ALTER TABLE $table ADD COLUMN $column $spec") catch {
+        e => fail db_err("alter $table.$column", e)
+    }
+}
+
+priv fn create_core_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError } {
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS chats (
+            jid TEXT PRIMARY KEY,
+            name TEXT,
+            last_message_time TIMESTAMP,
+            ephemeral_expiration INTEGER NOT NULL DEFAULT 0,
+            ephemeral_setting_timestamp INTEGER NOT NULL DEFAULT 0,
+            last_read_time TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS messages (
+            id TEXT,
+            chat_jid TEXT,
+            sender TEXT,
+            content TEXT,
+            timestamp TIMESTAMP,
+            is_from_me BOOLEAN,
+            media_type TEXT,
+            filename TEXT,
+            url TEXT,
+            media_key BLOB,
+            file_sha256 BLOB,
+            file_enc_sha256 BLOB,
+            file_length INTEGER,
+            quoted_message_id TEXT,
+            edited_at TIMESTAMP,
+            original_content TEXT,
+            deleted_at TIMESTAMP,
+            PRIMARY KEY (id, chat_jid),
+            FOREIGN KEY (chat_jid) REFERENCES chats(jid)
+        );
+        CREATE TABLE IF NOT EXISTS receipts (
+            message_id TEXT,
+            chat_jid TEXT,
+            reader TEXT,
+            type TEXT,
+            timestamp TIMESTAMP,
+            PRIMARY KEY (message_id, chat_jid, reader, type)
+        );
+        CREATE TABLE IF NOT EXISTS calls (
+            call_id TEXT,
+            chat_jid TEXT,
+            from_jid TEXT,
+            timestamp TIMESTAMP,
+            is_from_me BOOLEAN,
+            call_type TEXT,
+            is_group BOOLEAN,
+            result TEXT,
+            duration_sec INTEGER,
+            ended_at TIMESTAMP,
+            reason TEXT,
+            PRIMARY KEY (call_id, chat_jid)
+        );
+    """) catch {
+        e => fail db_err("create schema", e)
+    }
+}
+
+priv fn create_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError } {
+    let _ = db.exec("""
+        CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_jid, timestamp DESC);
+        CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp DESC);
+        CREATE INDEX IF NOT EXISTS idx_receipts_msg ON receipts(message_id, chat_jid);
+        CREATE INDEX IF NOT EXISTS idx_calls_chat ON calls(chat_jid);
+        CREATE INDEX IF NOT EXISTS idx_calls_timestamp ON calls(timestamp);
+    """) catch {
+        e => fail db_err("create indexes", e)
+    }
+}
+
+priv fn open_wa_db_vec(path: str) -> Vec<bsqlite.Database> needs { std.sys.Fs } {
+    let out: Vec<bsqlite.Database> = Vec.new_linear<bsqlite.Database>()
+    let p = path.trim()
+    if p == "" {
+        return out
+    }
+    let exists = std.sys.Fs.exists(p) catch {
+        std.sys.IoError { .. } => return out
+    }
+    if !exists {
+        return out
+    }
+    match move (try bsqlite.Database.open(p)) {
+        .Ok(db) => {
+            out.push_linear(move db)
+            out
+        }
+        .Err(_) => out
+    }
+}
+
+priv fn Store.wa_query_params(mut s: Store, sql: str, params: [bsqlite.OwnedVal]) -> Option<bsqlite.RowSet> needs { std.sys.Fs } {
+    if s.wa_db.is_empty_linear() {
+        return .None
+    }
+    let .Ok(wa) = move (try s.wa_db.pop_linear()) else { return .None }
+    let res = try wa.query_params(sql, params)
+    s.wa_db.push_linear(move wa)
+    match res {
+        .Ok(rs) => .Some(rs)
+        .Err(_) => .None
+    }
+}
+
+priv fn Store.wa_query(mut s: Store, sql: str) -> Option<bsqlite.RowSet> needs { std.sys.Fs } {
+    if s.wa_db.is_empty_linear() {
+        return .None
+    }
+    let .Ok(wa) = move (try s.wa_db.pop_linear()) else { return .None }
+    let res = try wa.query(sql)
+    s.wa_db.push_linear(move wa)
+    match res {
+        .Ok(rs) => .Some(rs)
+        .Err(_) => .None
+    }
+}
+
+priv fn probe_wa_flags_and_own_users(mut wa_db: bsqlite.Database) -> (bool, bool, bool, Vec<str>) needs { std.sys.Fs } {
+    let has_lid_map = match (try table_exists(mut wa_db, "whatsmeow_lid_map")) {
+        .Ok(v) => v
+        .Err(_) => false
+    }
+    let has_contacts = match (try table_exists(mut wa_db, "whatsmeow_contacts")) {
+        .Ok(v) => v
+        .Err(_) => false
+    }
+    let has_device = match (try table_exists(mut wa_db, "whatsmeow_device")) {
+        .Ok(v) => v
+        .Err(_) => false
+    }
+    let own: Vec<str> = []
+    if has_device {
+        let cols = match (try table_columns(mut wa_db, "whatsmeow_device")) {
+            .Ok(v) => v
+            .Err(_) => Set.new()
+        }
+        let fields: Vec<str> = []
+        if cols.contains("jid") { fields.push("jid") }
+        if cols.contains("lid") { fields.push("lid") }
+        if !fields.is_empty() {
+            let sel = std.text.join(fields, ", ")
+            let rows = try wa_db.query("SELECT $sel FROM whatsmeow_device")
+            match rows {
+                .Ok(rs) => {
+                    for r in 0..rs.len() {
+                        for c in 0..fields.len() {
+                            if cell_opt_str(rs, r, c) is .Some(j) {
+                                let u = strip_device_suffix(jid_user(j))
+                                if u != "" && !own.contains(u) {
+                                    own.push(u)
+                                }
+                            }
+                        }
+                    }
+                }
+                .Err(_) => ()
+            }
+        }
+    }
+    if own.is_empty() && has_contacts {
+        match (try wa_db.query("SELECT DISTINCT our_jid FROM whatsmeow_contacts")) {
+            .Ok(rs) => {
+                for r in 0..rs.len() {
+                    if cell_opt_str(rs, r, 0) is .Some(j) {
+                        let u = strip_device_suffix(jid_user(j))
+                        if u != "" && !own.contains(u) {
+                            own.push(u)
+                        }
+                    }
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    (has_lid_map, has_contacts, has_device, own)
+}
+
+pub fn open_and_migrate(db_path: str, whatsmeow_db_path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let db = bsqlite.Database.open_rw(db_path) catch {
+        e => fail db_err("open_rw($db_path)", e)
+    }
+    db.set_clock_wall_ns(std.time.wall_ns())
+    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;") catch {
+        e => {
+            bsqlite.Database.close(move db)
+            fail db_err("pragmas", e)
+        }
+    }
+
+    let ok_create = try create_core_schema(mut db)
+    if ok_create is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+
+    let chat_cols_res = try table_columns(mut db, "chats")
+    let chat_cols = match chat_cols_res {
+        .Ok(c) => c
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+    let msg_cols_res = try table_columns(mut db, "messages")
+    let msg_cols = match msg_cols_res {
+        .Ok(c) => c
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+
+    // Safe additive migrations for legacy lharries/whatsapp-mcp and older verygoodplugins stores.
+    let mig_res = try {
+        ensure_column(mut db, chat_cols, "chats", "ephemeral_expiration", "INTEGER NOT NULL DEFAULT 0")?
+        ensure_column(mut db, chat_cols, "chats", "ephemeral_setting_timestamp", "INTEGER NOT NULL DEFAULT 0")?
+        ensure_column(mut db, chat_cols, "chats", "last_read_time", "TIMESTAMP")?
+        ensure_column(mut db, msg_cols, "messages", "deleted_at", "TIMESTAMP")?
+        ensure_column(mut db, msg_cols, "messages", "quoted_message_id", "TEXT")?
+        ensure_column(mut db, msg_cols, "messages", "edited_at", "TIMESTAMP")?
+        ensure_column(mut db, msg_cols, "messages", "original_content", "TEXT")?
+        create_indexes(mut db)?
+    }
+    if mig_res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+
+    let wa_final = open_wa_db_vec(whatsmeow_db_path)
+    let has_lid_map = false
+    let has_wa_contacts = false
+    let has_wa_device = false
+    let own_users: Vec<str> = []
+    if !wa_final.is_empty_linear() {
+        if move (try wa_final.pop_linear()) is .Ok(wa_db) {
+            let (lm, ct, dv, own) = probe_wa_flags_and_own_users(mut wa_db)
+            has_lid_map = lm
+            has_wa_contacts = ct
+            has_wa_device = dv
+            own_users = own
+            wa_final.push_linear(move wa_db)
+        }
+    }
+
+    let flags = SchemaFlags {
+        has_last_read_time: true,
+        has_edited_at: true,
+        has_original_content: true,
+        has_deleted_at: true,
+        has_quoted_message_id: true,
+        has_receipts: true,
+        has_calls: true,
+        has_lid_map,
+        has_wa_contacts,
+        has_wa_device,
+    }
+
+    Store {
+        db: move db,
+        wa_db: move wa_final,
+        db_path: db_path.clone(),
+        whatsmeow_db_path: whatsmeow_db_path.clone(),
+        flags,
+        own_users,
+        name_cache: Map.new(),
+    }
+}
+
+pub fn open_readonly(db_path: str, whatsmeow_db_path: str) -> Store needs { std.sys.Fs } fails { StoreError } {
+    let exists = std.sys.Fs.exists(db_path) catch {
+        std.sys.IoError { .. } => fail StoreError.Io { detail: "cannot stat messages database at $db_path" }
+    }
+    if !exists {
+        fail StoreError.NotFound { detail: "WhatsApp messages database not found at $db_path" }
+    }
+    let db = bsqlite.Database.open(db_path) catch {
+        e => fail db_err("open($db_path)", e)
+    }
+
+    let chat_cols = match (try table_columns(mut db, "chats")) {
+        .Ok(v) => v
+        .Err(_) => Set.new()
+    }
+    let msg_cols = match (try table_columns(mut db, "messages")) {
+        .Ok(v) => v
+        .Err(_) => Set.new()
+    }
+    let has_receipts = match (try table_exists(mut db, "receipts")) {
+        .Ok(v) => v
+        .Err(_) => false
+    }
+    let has_calls = match (try table_exists(mut db, "calls")) {
+        .Ok(v) => v
+        .Err(_) => false
+    }
+
+    let wa_final = open_wa_db_vec(whatsmeow_db_path)
+    let has_lid_map = false
+    let has_wa_contacts = false
+    let has_wa_device = false
+    let own_users: Vec<str> = []
+    if !wa_final.is_empty_linear() {
+        if move (try wa_final.pop_linear()) is .Ok(wa_db) {
+            let (lm, ct, dv, own) = probe_wa_flags_and_own_users(mut wa_db)
+            has_lid_map = lm
+            has_wa_contacts = ct
+            has_wa_device = dv
+            own_users = own
+            wa_final.push_linear(move wa_db)
+        }
+    }
+
+    let flags = SchemaFlags {
+        has_last_read_time: chat_cols.contains("last_read_time"),
+        has_edited_at: msg_cols.contains("edited_at"),
+        has_original_content: msg_cols.contains("original_content"),
+        has_deleted_at: msg_cols.contains("deleted_at"),
+        has_quoted_message_id: msg_cols.contains("quoted_message_id"),
+        has_receipts,
+        has_calls,
+        has_lid_map,
+        has_wa_contacts,
+        has_wa_device,
+    }
+
+    Store {
+        db: move db,
+        wa_db: move wa_final,
+        db_path: db_path.clone(),
+        whatsmeow_db_path: whatsmeow_db_path.clone(),
+        flags,
+        own_users,
+        name_cache: Map.new(),
+    }
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db, wa_db, .. } = move s
+    wa_db.drain_with { move w => bsqlite.Database.close(move w) }
+    bsqlite.Database.close(move db)
+}
+
+priv fn Store.resolve_lid_to_phone(mut s: Store, lid_or_jid: str) -> Option<str> needs { std.sys.Fs } {
+    if !s.flags.has_lid_map {
+        return .None
+    }
+    let lid = jid_user(lid_or_jid)
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(lid)]
+    let .Some(rs) = s.wa_query_params("SELECT pn FROM whatsmeow_lid_map WHERE lid = ? LIMIT 1", params.view_of()) else {
+        return .None
+    }
+    if rs.len() == 0 { .None } else { cell_opt_str(rs, 0, 0) }
+}
+
+priv fn Store.resolve_phone_to_lid(mut s: Store, phone_or_jid: str) -> Option<str> needs { std.sys.Fs } {
+    if !s.flags.has_lid_map {
+        return .None
+    }
+    let pn = jid_user(phone_or_jid)
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(pn)]
+    let .Some(rs) = s.wa_query_params("SELECT lid FROM whatsmeow_lid_map WHERE pn = ? LIMIT 1", params.view_of()) else {
+        return .None
+    }
+    if rs.len() == 0 { .None } else { cell_opt_str(rs, 0, 0) }
+}
+
+priv fn Store.sender_aliases(mut s: Store, value: str) -> Vec<str> needs { std.sys.Fs } {
+    let bare = jid_user(value)
+    let pn: Option<str> = .None
+    let lid: Option<str> = .None
+    if s.resolve_phone_to_lid(bare) is .Some(found_lid) {
+        pn = .Some(bare.clone())
+        lid = .Some(found_lid)
+    } else if s.resolve_lid_to_phone(bare) is .Some(found_pn) {
+        lid = .Some(bare.clone())
+        pn = .Some(found_pn)
+    }
+
+    let aliases: Vec<str> = []
+    if pn is .Some(p) {
+        aliases.push("$p@s.whatsapp.net")
+        aliases.push(p)
+    }
+    if lid is .Some(l) {
+        aliases.push("$l@lid")
+        aliases.push(l)
+    }
+    if aliases.is_empty() {
+        aliases.push("$bare@s.whatsapp.net")
+        aliases.push("$bare@lid")
+        aliases.push(bare)
+    }
+    aliases
+}
+
+priv fn first_non_empty_name(rs: bsqlite.RowSet, row: u64, start_col: u64) -> Option<str> {
+    for offset in 0..4u64 {
+        if cell_opt_str(rs, row, start_col + offset) is .Some(val) {
+            if val != "" {
+                return .Some(val)
+            }
+        }
+    }
+    .None
+}
+
+priv fn Store.resolve_name_from_whatsmeow(mut s: Store, jid: str) -> Option<str> needs { std.sys.Fs } {
+    if !s.flags.has_wa_contacts {
+        return .None
+    }
+    let user = jid_user(jid)
+    let server = jid_server(jid)
+    let lookup_jid = jid.clone()
+    if server == "lid" || server == "" {
+        if s.resolve_lid_to_phone(user) is .Some(phone) {
+            lookup_jid = "$phone@s.whatsapp.net"
+        } else if server == "lid" {
+            return .None
+        } else {
+            lookup_jid = "$user@s.whatsapp.net"
+        }
+    }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(lookup_jid)]
+    let .Some(rs) = s.wa_query_params(
+        "SELECT full_name, push_name, first_name, business_name FROM whatsmeow_contacts WHERE their_jid = ? LIMIT 1",
+        params.view_of(),
+    ) else { return .None }
+    if rs.len() == 0 { .None } else { first_non_empty_name(rs, 0, 0) }
+}
+
+priv fn Store.is_stored_self_name(mut s: Store, jid: str, name: Option<str>) -> bool needs { std.sys.Fs } {
+    let .Some(n) = name else { return false }
+    if s.own_users.is_empty() || !is_all_ascii_digits(n) {
+        return false
+    }
+    let server = jid_server(jid)
+    let user = jid_user(jid)
+    if (server != "s.whatsapp.net" && server != "lid") || user == n {
+        return false
+    }
+    let peer = if server == "lid" {
+        s.resolve_lid_to_phone(user) ?? user
+    } else {
+        user
+    }
+    let named_user = s.resolve_lid_to_phone(n) ?? n
+    s.own_users.contains(named_user) && !s.own_users.contains(peer)
+}
+
+priv fn Store.display_chat_name(mut s: Store, jid: str, stored_name: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let placeholder = is_placeholder_chat_name(jid, stored_name)
+    let wrong_self = !placeholder && s.is_stored_self_name(jid, stored_name)
+    if !placeholder && !wrong_self {
+        return stored_name.clone()
+    }
+    let fallback: Option<str> = if wrong_self { .Some(jid_user(jid)) } else { stored_name.clone() }
+    match s.resolve_name_from_whatsmeow(jid) {
+        .Some(resolved) => .Some(resolved)
+        .None => fallback
+    }
+}
+
+priv fn Store.get_sender_name(mut s: Store, sender_jid: str) -> str needs { std.sys.Fs } {
+    if s.name_cache.lookup(sender_jid) is .Some(cached) {
+        return cached
+    }
+    let resolved = sender_jid.clone()
+    let found_name: Option<str> = .None
+
+    let p1: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(sender_jid)]
+    if (try s.db.query_params("SELECT name FROM chats WHERE jid = ? LIMIT 1", p1.view_of())) is .Ok(rs) {
+        if rs.len() > 0 {
+            found_name = cell_opt_str(rs, 0, 0)
+        }
+    }
+
+    if found_name is .None {
+        let phone_part = jid_user(sender_jid)
+        let pattern = "${like_escape(phone_part)}@%"
+        let p2: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(pattern)]
+        if (try s.db.query_params("SELECT name FROM chats WHERE jid LIKE ? ESCAPE '\\' LIMIT 1", p2.view_of())) is .Ok(rs) {
+            if rs.len() > 0 {
+                found_name = cell_opt_str(rs, 0, 0)
+            }
+        }
+    }
+
+    if found_name is .Some(nm) {
+        if nm != "" && !is_digits_or_plus(nm) {
+            s.name_cache.insert(sender_jid.clone(), nm.clone())
+            return nm
+        }
+    }
+
+    if s.resolve_name_from_whatsmeow(sender_jid) is .Some(wa_name) {
+        s.name_cache.insert(sender_jid.clone(), wa_name.clone())
+        return wa_name
+    }
+
+    if !sender_jid.contains("@") {
+        if s.resolve_name_from_whatsmeow("$sender_jid@s.whatsapp.net") is .Some(wa_name) {
+            s.name_cache.insert(sender_jid.clone(), wa_name.clone())
+            return wa_name
+        }
+    }
+
+    s.name_cache.insert(sender_jid.clone(), resolved.clone())
+    resolved
+}
+
+priv fn Store.msg_select_cols(s: Store) -> str {
+    let q = if s.flags.has_quoted_message_id { "m.quoted_message_id" } else { "NULL" }
+    let ed = if s.flags.has_edited_at { "m.edited_at" } else { "NULL" }
+    let orig = if s.flags.has_original_content { "m.original_content" } else { "NULL" }
+    let del = if s.flags.has_deleted_at { "m.deleted_at" } else { "NULL" }
+    "m.id, m.timestamp, m.sender, m.content, m.is_from_me, m.chat_jid, c.name, m.media_type, m.filename, $q, $ed, $orig, $del"
+}
+
+priv fn Store.last_read_col(s: Store, alias: str) -> str {
+    if s.flags.has_last_read_time { "$alias.last_read_time" } else { "NULL" }
+}
+
+priv fn Store.build_message(mut s: Store, rs: bsqlite.RowSet, row: u64) -> Message needs { std.sys.Fs } {
+    let id = cell_str(rs, row, 0)
+    let timestamp = cell_str(rs, row, 1)
+    let sender_jid = cell_str(rs, row, 2)
+    let content = cell_str(rs, row, 3)
+    let is_from_me = cell_bool(rs, row, 4)
+    let chat_jid = cell_str(rs, row, 5)
+    let chat_name = cell_opt_str(rs, row, 6)
+    let media_type = cell_opt_str(rs, row, 7)
+    let filename = cell_opt_str(rs, row, 8)
+    let quoted_message_id = cell_opt_str(rs, row, 9)
+    let edited_at = cell_opt_str(rs, row, 10)
+    let original_content = cell_opt_str(rs, row, 11)
+    let deleted_at = cell_opt_str(rs, row, 12)
+
+    let sender_phone = jid_user(sender_jid)
+    let sender_name = ""
+    let sender_display = ""
+    if is_from_me {
+        sender_name = "Me"
+        sender_display = "Me"
+    } else {
+        let resolved = s.get_sender_name(sender_jid)
+        if resolved != "" && resolved != sender_jid && resolved != sender_phone {
+            sender_name = resolved.clone()
+            sender_display = "$resolved ($sender_phone)"
+        } else {
+            sender_name = sender_phone.clone()
+            sender_display = sender_phone.clone()
+        }
+    }
+
+    let reaction_to_message_id: Option<str> = match media_type {
+        .Some(mt) if mt == "reaction" => filename
+        _ => .None
+    }
+
+    Message {
+        id,
+        timestamp,
+        sender_jid,
+        sender_phone,
+        sender_name: .Some(sender_name),
+        sender_display: .Some(sender_display),
+        content,
+        is_from_me,
+        chat_jid,
+        chat_name,
+        media_type,
+        reaction_to_message_id,
+        quoted_message_id,
+        edited_at,
+        original_content,
+        deleted_at,
+    }
+}
+
+priv fn Store.fetch_last_message(mut s: Store, chat_jid: str, lmt: Option<str>) -> (Option<str>, Option<str>, Option<bool>) needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = if lmt is .Some(t) {
+        [bsqlite.OwnedVal.text(chat_jid), bsqlite.OwnedVal.text(t)]
+    } else {
+        [bsqlite.OwnedVal.text(chat_jid)]
+    }
+    let sql = if lmt is .Some(_) {
+        "SELECT content, sender, is_from_me FROM messages WHERE chat_jid = ? AND timestamp = ? ORDER BY id DESC LIMIT 1"
+    } else {
+        "SELECT content, sender, is_from_me FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC, id DESC LIMIT 1"
+    }
+    let rs = s.db.query_params(sql, params.view_of()) catch {
+        _ => return (.None, .None, .None)
+    }
+    if rs.len() == 0 {
+        return (.None, .None, .None)
+    }
+    (cell_opt_str(rs, 0, 0), cell_opt_str(rs, 0, 1), cell_opt_bool(rs, 0, 2))
+}
+
+priv fn Store.build_chat_row(mut s: Store, rs: bsqlite.RowSet, row: u64, include_last_message: bool) -> Chat needs { std.sys.Fs } {
+    let jid = cell_str(rs, row, 0)
+    let stored_name = cell_opt_str(rs, row, 1)
+    let last_message_time = cell_opt_str(rs, row, 2)
+    let last_read_time = cell_opt_str(rs, row, 3)
+    let newer_than_read = cell_bool(rs, row, 4)
+
+    let (raw_msg, raw_sender, last_is_from_me) = s.fetch_last_message(jid, last_message_time)
+    let last_message: Option<str> = if include_last_message { raw_msg } else { .None }
+    let last_sender: Option<str> = if include_last_message { raw_sender } else { .None }
+    let unread = match last_is_from_me {
+        .Some(from_me) => !from_me && newer_than_read
+        .None => false
+    }
+    let name = s.display_chat_name(jid, stored_name)
+
+    Chat {
+        jid: jid.clone(),
+        name,
+        is_group: is_group_jid(jid),
+        last_message_time,
+        last_message,
+        last_sender,
+        last_is_from_me,
+        last_read_time,
+        unread,
+    }
+}
+
+priv fn chat_newer_than_read_sql(chat_alias: str, has_last_read: bool) -> str {
+    if has_last_read {
+        "CASE WHEN $chat_alias.last_message_time IS NOT NULL AND ($chat_alias.last_read_time IS NULL OR julianday($chat_alias.last_message_time) > julianday($chat_alias.last_read_time)) THEN 1 ELSE 0 END"
+    } else {
+        "CASE WHEN $chat_alias.last_message_time IS NOT NULL THEN 1 ELSE 0 END"
+    }
+}
+
+// ============================================================
+// 10 MCP Read Queries
+// ============================================================
+
+pub fn Store.search_contacts(mut s: Store, query: str) -> Vec<Contact> needs { std.sys.Fs } fails { StoreError } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<Contact> = []
+    let q = query.trim()
+    let unicode_q = has_non_ascii(q)
+    let jid_pat = "%${like_escape(q)}%"
+
+    let chat_rows = if unicode_q {
+        s.db.query("SELECT DISTINCT jid, name FROM chats WHERE jid NOT LIKE '%@g.us' ORDER BY name, jid") catch {
+            e => fail db_err("search_contacts chats", e)
+        }
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(q),
+            bsqlite.OwnedVal.text(q),
+            bsqlite.OwnedVal.text(jid_pat),
+        ]
+        s.db.query_params(
+            """
+            SELECT DISTINCT jid, name FROM chats
+            WHERE (instr(LOWER(name), LOWER(?)) > 0 OR instr(name, ?) > 0 OR jid LIKE ? ESCAPE '\\')
+              AND jid NOT LIKE '%@g.us'
+            ORDER BY name, jid
+            LIMIT 50
+            """,
+            params.view_of(),
+        ) catch {
+            e => fail db_err("search_contacts chats", e)
+        }
+    }
+
+    for r in 0..chat_rows.len() {
+        if out.len() >= 50 {
+            break
+        }
+        let jid = cell_str(chat_rows, r, 0)
+        let name = cell_opt_str(chat_rows, r, 1)
+        if unicode_q {
+            let nm = name ?? ""
+            if !contains_unicode_ci(nm, q) && !contains_unicode_ci(jid, q) {
+                continue
+            }
+        }
+        if !seen.contains(jid) {
+            seen.insert(jid.clone())
+            let is_lid = jid_server(jid) == "lid"
+            let user = jid_user(jid)
+            out.push(Contact {
+                phone_number: if is_lid { "" } else { user.clone() },
+                name: name.clone(),
+                jid,
+                lid: if is_lid { .Some(user) } else { .None },
+                display_name: name.clone(),
+                is_lid,
+                resolved: name is .Some(_),
+            })
+        }
+    }
+
+    if s.flags.has_wa_contacts {
+        let wa_res = if unicode_q {
+            s.wa_query("SELECT their_jid, full_name, push_name, first_name, business_name FROM whatsmeow_contacts")
+        } else {
+            let p: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(q),
+                bsqlite.OwnedVal.text(q),
+                bsqlite.OwnedVal.text(q),
+                bsqlite.OwnedVal.text(q),
+                bsqlite.OwnedVal.text(q),
+                bsqlite.OwnedVal.text(q),
+                bsqlite.OwnedVal.text(q),
+                bsqlite.OwnedVal.text(q),
+                bsqlite.OwnedVal.text(jid_pat),
+            ]
+            s.wa_query_params(
+                """
+                SELECT their_jid, full_name, push_name, first_name, business_name
+                FROM whatsmeow_contacts
+                WHERE instr(LOWER(full_name), LOWER(?)) > 0 OR instr(full_name, ?) > 0
+                   OR instr(LOWER(push_name), LOWER(?)) > 0 OR instr(push_name, ?) > 0
+                   OR instr(LOWER(first_name), LOWER(?)) > 0 OR instr(first_name, ?) > 0
+                   OR instr(LOWER(business_name), LOWER(?)) > 0 OR instr(business_name, ?) > 0
+                   OR their_jid LIKE ? ESCAPE '\\'
+                LIMIT 50
+                """,
+                p.view_of(),
+            )
+        }
+        if wa_res is .Some(wrs) {
+            for r in 0..wrs.len() {
+                if out.len() >= 100 {
+                    break
+                }
+                let their_jid = cell_str(wrs, r, 0)
+                let fn_ = cell_opt_str(wrs, r, 1) ?? ""
+                let pn_ = cell_opt_str(wrs, r, 2) ?? ""
+                let fi_ = cell_opt_str(wrs, r, 3) ?? ""
+                let bn_ = cell_opt_str(wrs, r, 4) ?? ""
+                if unicode_q {
+                    let matched = contains_unicode_ci(fn_, q)
+                        || contains_unicode_ci(pn_, q)
+                        || contains_unicode_ci(fi_, q)
+                        || contains_unicode_ci(bn_, q)
+                        || contains_unicode_ci(their_jid, q)
+                    if !matched {
+                        continue
+                    }
+                }
+                if !seen.contains(their_jid) {
+                    seen.insert(their_jid.clone())
+                    let best = first_non_empty_name(wrs, r, 1)
+                    let is_lid = jid_server(their_jid) == "lid"
+                    let user = jid_user(their_jid)
+                    out.push(Contact {
+                        phone_number: if is_lid { "" } else { user.clone() },
+                        name: best.clone(),
+                        jid: their_jid,
+                        lid: if is_lid { .Some(user) } else { .None },
+                        display_name: best.clone(),
+                        is_lid,
+                        resolved: best is .Some(_),
+                    })
+                }
+            }
+        }
+    }
+
+    out
+}
+
+pub fn Store.get_contact(mut s: Store, identifier: str) -> Option<Contact> needs { std.sys.Fs } fails { StoreError } {
+    let raw = identifier.trim()
+    if raw == "" {
+        return .None
+    }
+
+    let jid = raw.clone()
+    let is_lid = false
+    let bare_numeric: Option<str> = .None
+    if raw.contains("@") {
+        is_lid = jid_server(raw) == "lid"
+    } else {
+        let digits = extract_digits(raw)
+        if digits != "" {
+            jid = "$digits@s.whatsapp.net"
+            if is_all_ascii_digits(raw) {
+                bare_numeric = .Some(digits)
+            }
+        }
+    }
+
+    // Try LID -> phone resolution early when given @lid or bare numeric LID.
+    let resolved_phone: Option<str> = .None
+    let resolved_lid: Option<str> = .None
+    if is_lid {
+        resolved_lid = .Some(jid_user(jid))
+        if s.resolve_lid_to_phone(jid) is .Some(pn) {
+            resolved_phone = .Some(pn)
+        }
+    } else if bare_numeric is .Some(digits) {
+        if s.resolve_lid_to_phone(digits) is .Some(pn) {
+            resolved_lid = .Some(digits.clone())
+            resolved_phone = .Some(pn.clone())
+            jid = "$pn@s.whatsapp.net"
+        } else if s.resolve_phone_to_lid(digits) is .Some(lid) {
+            resolved_phone = .Some(digits.clone())
+            resolved_lid = .Some(lid)
+        }
+    } else {
+        let u = jid_user(jid)
+        resolved_phone = .Some(u.clone())
+        resolved_lid = s.resolve_phone_to_lid(u)
+    }
+
+    let candidates: Vec<(str, bool)> = [(jid.clone(), is_lid)]
+    if resolved_phone is .Some(p) {
+        let p_jid = "$p@s.whatsapp.net"
+        if p_jid != jid {
+            candidates.push((p_jid, false))
+        }
+    }
+    if bare_numeric is .Some(digits) {
+        let l_jid = "$digits@lid"
+        if l_jid != jid {
+            candidates.push((l_jid, true))
+        }
+    }
+
+    let found_chat: Option<Chat> = .None
+    for (cand_jid, cand_is_lid) in candidates {
+        if s.get_chat(cand_jid, false)? is .Some(ch) {
+            jid = cand_jid.clone()
+            is_lid = cand_is_lid
+            found_chat = .Some(ch)
+            break
+        }
+    }
+
+    let user = jid_user(jid)
+    let display_name: Option<str> = .None
+    let resolved = false
+    if found_chat is .Some(ch) {
+        if ch.name is .Some(nm) {
+            if nm != "" {
+                display_name = .Some(nm.clone())
+                resolved = nm != jid && nm != user
+            }
+        }
+    }
+    if !resolved {
+        if s.resolve_name_from_whatsmeow(jid) is .Some(wa_name) {
+            display_name = .Some(wa_name)
+            resolved = true
+        } else if resolved_phone is .Some(p) {
+            if s.resolve_name_from_whatsmeow("$p@s.whatsapp.net") is .Some(wa_name) {
+                display_name = .Some(wa_name)
+                resolved = true
+            }
+        }
+    }
+
+    let phone_number = match resolved_phone {
+        .Some(p) => p
+        .None => if is_lid { "" } else { user.clone() }
+    }
+    let lid_out: Option<str> = match resolved_lid {
+        .Some(l) => .Some(l)
+        .None => if is_lid { .Some(user.clone()) } else { .None }
+    }
+    let name_out: Option<str> = if resolved { display_name.clone() } else { .Some(user.clone()) }
+    if !resolved && display_name is .None {
+        display_name = .Some(user)
+    }
+
+    .Some(Contact {
+        phone_number,
+        name: name_out,
+        jid: jid.clone(),
+        lid: lid_out,
+        display_name,
+        is_lid,
+        resolved,
+    })
+}
+
+pub fn Store.list_messages(mut s: Store, params: ListMessagesParams) -> Vec<Message> needs { std.sys.Fs } fails { StoreError } {
+    let where_parts: Vec<str> = []
+    let sql_params: Vec<bsqlite.OwnedVal> = []
+
+    if params.after is .Some(after) {
+        if after != "" {
+            where_parts.push("strftime('%Y-%m-%d %H:%M:%f', m.timestamp) > strftime('%Y-%m-%d %H:%M:%f', ?)")
+            sql_params.push(bsqlite.OwnedVal.text(after))
+        }
+    }
+    if params.before is .Some(before) {
+        if before != "" {
+            where_parts.push("strftime('%Y-%m-%d %H:%M:%f', m.timestamp) < strftime('%Y-%m-%d %H:%M:%f', ?)")
+            sql_params.push(bsqlite.OwnedVal.text(before))
+        }
+    }
+    if params.sender_phone_number is .Some(sender) {
+        if sender != "" {
+            let aliases = s.sender_aliases(sender)
+            let phs: Vec<str> = []
+            for a in aliases {
+                phs.push("?")
+                sql_params.push(bsqlite.OwnedVal.text(a))
+            }
+            where_parts.push("m.sender IN (${std.text.join(phs, ",")})")
+        }
+    }
+    if params.chat_jid is .Some(chat_jid) {
+        if chat_jid != "" {
+            where_parts.push("m.chat_jid = ?")
+            sql_params.push(bsqlite.OwnedVal.text(chat_jid))
+        }
+    }
+
+    let unicode_query: Option<str> = .None
+    if params.query is .Some(q) {
+        if q != "" {
+            if has_non_ascii(q) {
+                unicode_query = .Some(q.clone())
+            } else {
+                where_parts.push("(instr(LOWER(m.content), LOWER(?)) > 0 OR instr(m.content, ?) > 0)")
+                sql_params.push(bsqlite.OwnedVal.text(q))
+                sql_params.push(bsqlite.OwnedVal.text(q))
+            }
+        }
+    }
+
+    let where_sql = if where_parts.is_empty() {
+        ""
+    } else {
+        "WHERE ${std.text.join(where_parts, " AND ")}"
+    }
+    let order = if params.sort_by == "oldest" { "ASC" } else { "DESC" }
+    let limit = if params.limit == 0 { 20u64 } else { params.limit }
+    let offset = params.page * limit
+
+    let cols = s.msg_select_cols()
+    let sql = if unicode_query is .Some(_) {
+        "SELECT $cols FROM messages m JOIN chats c ON m.chat_jid = c.jid $where_sql ORDER BY m.timestamp $order, m.id $order"
+    } else {
+        sql_params.push(bsqlite.OwnedVal.Int(limit.to_i64()))
+        sql_params.push(bsqlite.OwnedVal.Int(offset.to_i64()))
+        "SELECT $cols FROM messages m JOIN chats c ON m.chat_jid = c.jid $where_sql ORDER BY m.timestamp $order, m.id $order LIMIT ? OFFSET ?"
+    }
+
+    let rs = s.db.query_params(sql, sql_params.view_of()) catch {
+        e => fail db_err("list_messages", e)
+    }
+
+    let out: Vec<Message> = []
+    if unicode_query is .Some(uq) {
+        let skipped: u64 = 0
+        for r in 0..rs.len() {
+            let content = cell_str(rs, r, 3)
+            if !contains_unicode_ci(content, uq) {
+                continue
+            }
+            if skipped < offset {
+                skipped += 1
+                continue
+            }
+            out.push(s.build_message(rs, r))
+            if out.len() >= limit {
+                break
+            }
+        }
+    } else {
+        for r in 0..rs.len() {
+            out.push(s.build_message(rs, r))
+        }
+    }
+    out
+}
+
+pub fn Store.list_chats(mut s: Store, params: ListChatsParams) -> Vec<Chat> needs { std.sys.Fs } fails { StoreError } {
+    let lrt = s.last_read_col("c")
+    let newer_expr = chat_newer_than_read_sql("c", s.flags.has_last_read_time)
+    let limit = if params.limit == 0 { 20u64 } else { params.limit }
+    let offset = params.page * limit
+    let order_by = if params.sort_by == "name" { "c.name ASC, c.jid ASC" } else { "c.last_message_time DESC, c.jid ASC" }
+
+    let q_opt: Option<str> = match params.query {
+        .Some(q) if q != "" => .Some(q.clone())
+        _ => .None
+    }
+    let filter_in_blood = match q_opt {
+        .Some(q) => has_non_ascii(q) || s.flags.has_wa_contacts
+        .None => false
+    }
+
+    let sql_params: Vec<bsqlite.OwnedVal> = []
+    let sql = if filter_in_blood {
+        """
+        SELECT c.jid, c.name, c.last_message_time, $lrt, $newer_expr
+        FROM chats c
+        WHERE (c.last_message_time IS NOT NULL OR EXISTS (SELECT 1 FROM messages a WHERE a.chat_jid = c.jid))
+        ORDER BY $order_by
+        """
+    } else {
+        let q_clause = match q_opt {
+            .Some(q) => {
+                let pat = "%${like_escape(q)}%"
+                sql_params.push(bsqlite.OwnedVal.text(q))
+                sql_params.push(bsqlite.OwnedVal.text(q))
+                sql_params.push(bsqlite.OwnedVal.text(pat))
+                "AND (instr(LOWER(c.name), LOWER(?)) > 0 OR instr(c.name, ?) > 0 OR c.jid LIKE ? ESCAPE '\\')"
+            }
+            .None => ""
+        }
+        sql_params.push(bsqlite.OwnedVal.Int(limit.to_i64()))
+        sql_params.push(bsqlite.OwnedVal.Int(offset.to_i64()))
+        """
+        SELECT c.jid, c.name, c.last_message_time, $lrt, $newer_expr
+        FROM chats c
+        WHERE (c.last_message_time IS NOT NULL OR EXISTS (SELECT 1 FROM messages a WHERE a.chat_jid = c.jid))
+          $q_clause
+        ORDER BY $order_by
+        LIMIT ? OFFSET ?
+        """
+    }
+
+    let rs = s.db.query_params(sql, sql_params.view_of()) catch {
+        e => fail db_err("list_chats", e)
+    }
+
+    let out: Vec<Chat> = []
+    if filter_in_blood {
+        let q = q_opt ?? ""
+        let matched: Vec<Chat> = []
+        for r in 0..rs.len() {
+            let ch = s.build_chat_row(rs, r, params.include_last_message)
+            let name_str = ch.name ?? ""
+            if contains_unicode_ci(name_str, q) || contains_unicode_ci(ch.jid, q) {
+                matched.push(ch)
+            }
+        }
+        if params.sort_by == "name" {
+            matched.sort_by { a, b =>
+                let an = a.name ?? a.jid
+                let bn = b.name ?? b.jid
+                std.text.cmp(unicode_lower(an), unicode_lower(bn))
+            }
+        }
+        let end = std.num.min(matched.len(), offset + limit)
+        if offset < end {
+            for i in offset..end {
+                out.push(matched[i].clone())
+            }
+        }
+    } else {
+        for r in 0..rs.len() {
+            out.push(s.build_chat_row(rs, r, params.include_last_message))
+        }
+    }
+    out
+}
+
+pub fn Store.get_chat(mut s: Store, chat_jid: str, include_last_message: bool) -> Option<Chat> needs { std.sys.Fs } fails { StoreError } {
+    let lrt = s.last_read_col("c")
+    let newer_expr = chat_newer_than_read_sql("c", s.flags.has_last_read_time)
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(chat_jid)]
+    let rs = s.db.query_params(
+        """
+        SELECT c.jid, c.name, c.last_message_time, $lrt, $newer_expr
+        FROM chats c
+        WHERE c.jid = ?
+        LIMIT 1
+        """,
+        params.view_of(),
+    ) catch {
+        e => fail db_err("get_chat", e)
+    }
+    if rs.len() == 0 {
+        return .None
+    }
+    .Some(s.build_chat_row(rs, 0, include_last_message))
+}
+
+pub fn Store.get_direct_chat_by_contact(mut s: Store, sender_phone_number: str) -> Option<Chat> needs { std.sys.Fs } fails { StoreError } {
+    let bare = jid_user(sender_phone_number.trim())
+    if bare == "" {
+        return .None
+    }
+    let lrt = s.last_read_col("c")
+    let newer_expr = chat_newer_than_read_sql("c", s.flags.has_last_read_time)
+    let pattern = "${like_escape(bare)}@%"
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(pattern)]
+    let rs = s.db.query_params(
+        """
+        SELECT c.jid, c.name, c.last_message_time, $lrt, $newer_expr
+        FROM chats c
+        WHERE c.jid LIKE ? ESCAPE '\\' AND c.jid NOT LIKE '%@g.us'
+        LIMIT 1
+        """,
+        params.view_of(),
+    ) catch {
+        e => fail db_err("get_direct_chat_by_contact", e)
+    }
+    if rs.len() > 0 {
+        return .Some(s.build_chat_row(rs, 0, true))
+    }
+
+    // If not found directly, try resolving phone <-> LID in whatsapp.db.
+    if s.resolve_phone_to_lid(bare) is .Some(lid) {
+        if s.get_chat("$lid@lid", true)? is .Some(ch) {
+            return .Some(ch)
+        }
+    }
+    if s.resolve_lid_to_phone(bare) is .Some(pn) {
+        if s.get_chat("$pn@s.whatsapp.net", true)? is .Some(ch) {
+            return .Some(ch)
+        }
+    }
+    .None
+}
+
+pub fn Store.get_contact_chats(mut s: Store, jid: str, limit: u64, page: u64) -> Vec<Chat> needs { std.sys.Fs } fails { StoreError } {
+    let aliases = s.sender_aliases(jid)
+    let sql_params: Vec<bsqlite.OwnedVal> = []
+    let phs: Vec<str> = []
+    for a in aliases {
+        phs.push("?")
+        sql_params.push(bsqlite.OwnedVal.text(a))
+    }
+    sql_params.push(bsqlite.OwnedVal.text(jid))
+    let lim = if limit == 0 { 20u64 } else { limit }
+    let off = page * lim
+    sql_params.push(bsqlite.OwnedVal.Int(lim.to_i64()))
+    sql_params.push(bsqlite.OwnedVal.Int(off.to_i64()))
+
+    let lrt = s.last_read_col("c")
+    let newer_expr = chat_newer_than_read_sql("c", s.flags.has_last_read_time)
+    let rs = s.db.query_params(
+        """
+        SELECT DISTINCT c.jid, c.name, c.last_message_time, $lrt, $newer_expr
+        FROM chats c
+        WHERE EXISTS (
+            SELECT 1 FROM messages cm
+            WHERE cm.chat_jid = c.jid AND cm.sender IN (${std.text.join(phs, ",")})
+        ) OR c.jid = ?
+        ORDER BY c.last_message_time DESC, c.jid ASC
+        LIMIT ? OFFSET ?
+        """,
+        sql_params.view_of(),
+    ) catch {
+        e => fail db_err("get_contact_chats", e)
+    }
+
+    let out: Vec<Chat> = []
+    for r in 0..rs.len() {
+        out.push(s.build_chat_row(rs, r, true))
+    }
+    out
+}
+
+pub fn Store.get_last_interaction(mut s: Store, jid: str) -> Option<Message> needs { std.sys.Fs } fails { StoreError } {
+    let aliases = s.sender_aliases(jid)
+    let sql_params: Vec<bsqlite.OwnedVal> = []
+    let phs: Vec<str> = []
+    for a in aliases {
+        phs.push("?")
+        sql_params.push(bsqlite.OwnedVal.text(a))
+    }
+    sql_params.push(bsqlite.OwnedVal.text(jid))
+
+    let cols = s.msg_select_cols()
+    let rs = s.db.query_params(
+        """
+        SELECT $cols FROM messages m
+        JOIN chats c ON m.chat_jid = c.jid
+        WHERE m.sender IN (${std.text.join(phs, ",")}) OR c.jid = ?
+        ORDER BY m.timestamp DESC, m.id DESC
+        LIMIT 1
+        """,
+        sql_params.view_of(),
+    ) catch {
+        e => fail db_err("get_last_interaction", e)
+    }
+    if rs.len() == 0 {
+        return .None
+    }
+    .Some(s.build_message(rs, 0))
+}
+
+pub fn Store.get_message_context(mut s: Store, message_id: str, before: u64, after: u64) -> Option<MessageContext> needs { std.sys.Fs } fails { StoreError } {
+    let cols = s.msg_select_cols()
+    let p_target: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(message_id)]
+    let target_rs = s.db.query_params(
+        "SELECT $cols FROM messages m JOIN chats c ON m.chat_jid = c.jid WHERE m.id = ? LIMIT 1",
+        p_target.view_of(),
+    ) catch {
+        e => fail db_err("get_message_context target", e)
+    }
+    if target_rs.len() == 0 {
+        return .None
+    }
+    let target = s.build_message(target_rs, 0)
+
+    let before_msgs: Vec<Message> = []
+    if before > 0 {
+        let p_before: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(target.chat_jid),
+            bsqlite.OwnedVal.text(target.timestamp),
+            bsqlite.OwnedVal.text(target.timestamp),
+            bsqlite.OwnedVal.text(target.id),
+            bsqlite.OwnedVal.Int(before.to_i64()),
+        ]
+        let brs = s.db.query_params(
+            """
+            SELECT $cols FROM messages m
+            JOIN chats c ON m.chat_jid = c.jid
+            WHERE m.chat_jid = ?
+              AND (julianday(m.timestamp) < julianday(?)
+                   OR (julianday(m.timestamp) = julianday(?) AND m.id < ?))
+            ORDER BY m.timestamp DESC, m.id DESC
+            LIMIT ?
+            """,
+            p_before.view_of(),
+        ) catch {
+            e => fail db_err("get_message_context before", e)
+        }
+        // Return in chronological order (oldest first).
+        let n = brs.len()
+        for idx in 0..n {
+            before_msgs.push(s.build_message(brs, n - 1 - idx))
+        }
+    }
+
+    let after_msgs: Vec<Message> = []
+    if after > 0 {
+        let p_after: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(target.chat_jid),
+            bsqlite.OwnedVal.text(target.timestamp),
+            bsqlite.OwnedVal.text(target.timestamp),
+            bsqlite.OwnedVal.text(target.id),
+            bsqlite.OwnedVal.Int(after.to_i64()),
+        ]
+        let ars = s.db.query_params(
+            """
+            SELECT $cols FROM messages m
+            JOIN chats c ON m.chat_jid = c.jid
+            WHERE m.chat_jid = ?
+              AND (julianday(m.timestamp) > julianday(?)
+                   OR (julianday(m.timestamp) = julianday(?) AND m.id > ?))
+            ORDER BY m.timestamp ASC, m.id ASC
+            LIMIT ?
+            """,
+            p_after.view_of(),
+        ) catch {
+            e => fail db_err("get_message_context after", e)
+        }
+        for r in 0..ars.len() {
+            after_msgs.push(s.build_message(ars, r))
+        }
+    }
+
+    .Some(MessageContext {
+        message: target,
+        before: before_msgs,
+        after: after_msgs,
+    })
+}
+
+priv fn receipt_rank(kind: str) -> u64 {
+    match kind {
+        "delivered" => 1
+        "read" => 2
+        "played" => 3
+        _ => 0
+    }
+}
+
+pub fn Store.get_message_receipts(mut s: Store, message_id: str, chat_jid: str) -> Vec<Receipt> needs { std.sys.Fs } fails { StoreError } {
+    if !s.flags.has_receipts {
+        return []
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(message_id),
+        bsqlite.OwnedVal.text(chat_jid),
+        bsqlite.OwnedVal.text(chat_jid),
+    ]
+    let rs = s.db.query_params(
+        """
+        SELECT chat_jid, reader, type, MIN(timestamp)
+        FROM receipts
+        WHERE message_id = ? AND (? = '' OR chat_jid = ?)
+        GROUP BY chat_jid, reader, type
+        ORDER BY chat_jid ASC, reader ASC
+        """,
+        params.view_of(),
+    ) catch {
+        e => fail db_err("get_message_receipts", e)
+    }
+
+    let order: Vec<str> = []
+    let chats: Map<str, str> = Map.new()
+    let readers: Map<str, str> = Map.new()
+    let delivered: Map<str, str> = Map.new()
+    let read_at: Map<str, str> = Map.new()
+    let played: Map<str, str> = Map.new()
+    let best_status: Map<str, str> = Map.new()
+    let best_rank: Map<str, u64> = Map.new()
+
+    for r in 0..rs.len() {
+        let ch = cell_str(rs, r, 0)
+        let reader = cell_str(rs, r, 1)
+        let kind = cell_str(rs, r, 2)
+        let at = cell_str(rs, r, 3)
+        let key = "$ch\t$reader"
+        if !chats.contains(key) {
+            order.push(key.clone())
+            chats.insert(key.clone(), ch)
+            readers.insert(key.clone(), reader)
+            best_status.insert(key.clone(), kind.clone())
+            best_rank.insert(key.clone(), receipt_rank(kind))
+        } else {
+            let cur = best_rank.lookup(key) ?? 0
+            let rk = receipt_rank(kind)
+            if rk > cur {
+                best_rank.insert(key.clone(), rk)
+                best_status.insert(key.clone(), kind.clone())
+            }
+        }
+        match kind {
+            "delivered" => delivered.insert(key, at)
+            "read" => read_at.insert(key, at)
+            "played" => played.insert(key, at)
+            _ => ()
+        }
+    }
+
+    let out: Vec<Receipt> = []
+    for key in order {
+        let ch = chats.lookup(key) ?? ""
+        let reader = readers.lookup(key) ?? ""
+        let rname = s.get_sender_name(reader)
+        out.push(Receipt {
+            chat_jid: ch,
+            reader_phone: reader,
+            reader_name: opt_non_empty_str(rname),
+            status: best_status.lookup(key) ?? "",
+            delivered_at: delivered.lookup(key),
+            read_at: read_at.lookup(key),
+            played_at: played.lookup(key),
+        })
+    }
+    out
+}
+
+// ============================================================
+// Bridge Write & Lookup Operations
+// ============================================================
+
+pub fn Store.store_chat(mut s: Store, jid: str, name: str, last_message_time: str) needs { std.sys.Fs } fails { StoreError } {
+    let ts_val = if last_message_time == "" { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(last_message_time) }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(jid),
+        bsqlite.OwnedVal.text(name),
+        move ts_val,
+    ]
+    let _ = s.db.exec_params(
+        """
+        INSERT INTO chats (jid, name, last_message_time)
+        VALUES (?, ?, ?)
+        ON CONFLICT(jid) DO UPDATE SET
+            name = CASE WHEN excluded.name = '' THEN chats.name ELSE excluded.name END,
+            last_message_time = CASE
+                WHEN chats.last_message_time IS NULL THEN excluded.last_message_time
+                WHEN excluded.last_message_time IS NULL THEN chats.last_message_time
+                WHEN julianday(excluded.last_message_time) > julianday(chats.last_message_time) THEN excluded.last_message_time
+                ELSE chats.last_message_time
+            END
+        """,
+        params.view_of(),
+    ) catch {
+        e => fail db_err("store_chat", e)
+    }
+    if name != "" {
+        s.name_cache.insert(jid.clone(), name.clone())
+    }
+}
+
+pub fn Store.store_message(mut s: Store, msg: StoreMessageInput) needs { std.sys.Fs } fails { StoreError } {
+    if msg.content == "" && msg.media_type == "" {
+        return
+    }
+    let mk = if msg.media_key.is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.blob(msg.media_key.view_of()) }
+    let sha = if msg.file_sha256.is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.blob(msg.file_sha256.view_of()) }
+    let esha = if msg.file_enc_sha256.is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.blob(msg.file_enc_sha256.view_of()) }
+    let qmid = if msg.quoted_message_id == "" { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(msg.quoted_message_id) }
+
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(msg.id),
+        bsqlite.OwnedVal.text(msg.chat_jid),
+        bsqlite.OwnedVal.text(msg.sender),
+        bsqlite.OwnedVal.text(msg.content),
+        bsqlite.OwnedVal.text(msg.timestamp),
+        bsqlite.OwnedVal.bool(msg.is_from_me),
+        bsqlite.OwnedVal.text(msg.media_type),
+        bsqlite.OwnedVal.text(msg.filename),
+        bsqlite.OwnedVal.text(msg.url),
+        move mk,
+        move sha,
+        move esha,
+        bsqlite.OwnedVal.Int(msg.file_length.to_i64()),
+        move qmid,
+    ]
+    let _ = s.db.exec_params(
+        """
+        INSERT INTO messages
+        (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, quoted_message_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id, chat_jid) DO UPDATE SET
+            sender = excluded.sender,
+            content = CASE
+                WHEN messages.edited_at IS NOT NULL THEN messages.content
+                WHEN excluded.media_type = 'audio' AND excluded.content = ''
+                     AND messages.media_type = 'audio' AND messages.content LIKE '[transcript (%'
+                THEN messages.content
+                ELSE excluded.content
+            END,
+            timestamp = excluded.timestamp,
+            is_from_me = excluded.is_from_me,
+            media_type = excluded.media_type,
+            filename = excluded.filename,
+            url = excluded.url,
+            media_key = excluded.media_key,
+            file_sha256 = excluded.file_sha256,
+            file_enc_sha256 = excluded.file_enc_sha256,
+            file_length = excluded.file_length,
+            quoted_message_id = COALESCE(excluded.quoted_message_id, messages.quoted_message_id)
+        """,
+        params.view_of(),
+    ) catch {
+        e => fail db_err("store_message", e)
+    }
+}
+
+pub fn Store.update_message_edit(
+    mut s: Store,
+    message_id: str,
+    chat_jid: str,
+    new_content: str,
+    edited_at: str,
+    editor_is_from_me: bool,
+    editor_sender: str,
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(new_content),
+        bsqlite.OwnedVal.text(edited_at),
+        bsqlite.OwnedVal.text(message_id),
+        bsqlite.OwnedVal.text(chat_jid),
+        bsqlite.OwnedVal.text(edited_at),
+        bsqlite.OwnedVal.bool(editor_is_from_me),
+        bsqlite.OwnedVal.text(editor_sender),
+    ]
+    let changed = s.db.exec_params(
+        """
+        UPDATE messages
+        SET original_content = COALESCE(original_content, content),
+            content = ?,
+            edited_at = ?
+        WHERE id = ? AND chat_jid = ?
+          AND (edited_at IS NULL OR julianday(edited_at) <= julianday(?))
+          AND is_from_me = ? AND (is_from_me = 1 OR sender = ?)
+        """,
+        params.view_of(),
+    ) catch {
+        e => fail db_err("update_message_edit", e)
+    }
+    changed > 0
+}
+
+pub fn Store.mark_message_revoked(mut s: Store, message_id: str, chat_jid: str, deleted_at: str) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(deleted_at),
+        bsqlite.OwnedVal.text(message_id),
+        bsqlite.OwnedVal.text(chat_jid),
+    ]
+    let _ = s.db.exec_params(
+        "UPDATE messages SET deleted_at = ? WHERE id = ? AND chat_jid = ? AND deleted_at IS NULL",
+        params.view_of(),
+    ) catch {
+        e => fail db_err("mark_message_revoked", e)
+    }
+}
+
+pub fn Store.update_chat_last_read(mut s: Store, chat_jid: str, read_at: str) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(chat_jid),
+        bsqlite.OwnedVal.text(read_at),
+    ]
+    let _ = s.db.exec_params(
+        """
+        INSERT INTO chats (jid, last_read_time)
+        VALUES (?, ?)
+        ON CONFLICT(jid) DO UPDATE SET
+            last_read_time = CASE
+                WHEN chats.last_read_time IS NULL THEN excluded.last_read_time
+                WHEN excluded.last_read_time IS NULL THEN chats.last_read_time
+                WHEN julianday(excluded.last_read_time) > julianday(chats.last_read_time) THEN excluded.last_read_time
+                ELSE chats.last_read_time
+            END
+        """,
+        params.view_of(),
+    ) catch {
+        e => fail db_err("update_chat_last_read", e)
+    }
+}
+
+pub fn Store.store_receipt(mut s: Store, chat_jid: str, reader: str, kind: str, message_id: str, at: str) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(message_id),
+        bsqlite.OwnedVal.text(chat_jid),
+        bsqlite.OwnedVal.text(reader),
+        bsqlite.OwnedVal.text(kind),
+        bsqlite.OwnedVal.text(at),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR IGNORE INTO receipts (message_id, chat_jid, reader, type, timestamp) VALUES (?, ?, ?, ?, ?)",
+        params.view_of(),
+    ) catch {
+        e => fail db_err("store_receipt", e)
+    }
+}
+
+pub fn Store.get_message_media_info(mut s: Store, message_id: str, chat_jid: str) -> Option<MediaInfo> needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(message_id),
+        bsqlite.OwnedVal.text(chat_jid),
+    ]
+    let rs = s.db.query_params(
+        """
+        SELECT media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length
+        FROM messages WHERE id = ? AND chat_jid = ? LIMIT 1
+        """,
+        params.view_of(),
+    ) catch {
+        e => fail db_err("get_message_media_info", e)
+    }
+    if rs.len() == 0 {
+        return .None
+    }
+    .Some(MediaInfo {
+        media_type: cell_str(rs, 0, 0),
+        filename: cell_str(rs, 0, 1),
+        url: cell_str(rs, 0, 2),
+        media_key: cell_blob(rs, 0, 3),
+        file_sha256: cell_blob(rs, 0, 4),
+        file_enc_sha256: cell_blob(rs, 0, 5),
+        file_length: cell_i64(rs, 0, 6).to_u64(),
+    })
+}
+
+pub fn Store.oldest_stored_message(mut s: Store, chat_jid: str) -> Option<OldestMessage> needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(chat_jid)]
+    let rs = s.db.query_params(
+        """
+        SELECT id, is_from_me, timestamp
+        FROM messages WHERE chat_jid = ?
+        ORDER BY timestamp ASC, id ASC LIMIT 1
+        """,
+        params.view_of(),
+    ) catch {
+        e => fail db_err("oldest_stored_message", e)
+    }
+    if rs.len() == 0 {
+        return .None
+    }
+    .Some(OldestMessage {
+        id: cell_str(rs, 0, 0),
+        is_from_me: cell_bool(rs, 0, 1),
+        timestamp: cell_str(rs, 0, 2),
+    })
+}
