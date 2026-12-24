@@ -92,7 +92,7 @@ pub struct ListMessagesParams {
     pub sender_phone_number: Option<str> = .None,
     pub chat_jid: Option<str> = .None,
     pub query: Option<str> = .None,
-    pub limit: u64 = 20,
+    pub limit: u64 = 50,
     pub page: u64 = 0,
     pub sort_by: str = "newest",
 }
@@ -100,7 +100,7 @@ pub struct ListMessagesParams {
 @derive(std.Json, std.Eq, std.Show)
 pub struct ListChatsParams {
     pub query: Option<str> = .None,
-    pub limit: u64 = 20,
+    pub limit: u64 = 50,
     pub page: u64 = 0,
     pub include_last_message: bool = true,
     pub sort_by: str = "last_active",
@@ -1415,7 +1415,7 @@ pub fn Store.list_messages(mut s: Store, params: ListMessagesParams) -> Vec<Mess
         "WHERE ${std.text.join(where_parts, " AND ")}"
     }
     let order = if params.sort_by == "oldest" { "ASC" } else { "DESC" }
-    let limit = if params.limit == 0 { 20u64 } else { params.limit }
+    let limit = if params.limit == 0 { 50u64 } else { params.limit }
     let offset = params.page * limit
 
     let cols = s.msg_select_cols()
@@ -1459,7 +1459,7 @@ pub fn Store.list_messages(mut s: Store, params: ListMessagesParams) -> Vec<Mess
 pub fn Store.list_chats(mut s: Store, params: ListChatsParams) -> Vec<Chat> needs { std.sys.Fs } fails { StoreError } {
     let lrt = s.last_read_col("c")
     let newer_expr = chat_newer_than_read_sql("c", s.flags.has_last_read_time)
-    let limit = if params.limit == 0 { 20u64 } else { params.limit }
+    let limit = if params.limit == 0 { 50u64 } else { params.limit }
     let offset = params.page * limit
     let order_by = if params.sort_by == "name" { "c.name ASC, c.jid ASC" } else { "c.last_message_time DESC, c.jid ASC" }
 

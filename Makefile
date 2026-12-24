@@ -3,7 +3,7 @@ BINARY := whatsapp-mcp-blood
 ENGINE_DIR := native/wa_engine
 ENGINE_LIB := $(ENGINE_DIR)/libwa_engine.a
 
-.PHONY: all engine build test check lint clean
+.PHONY: all engine build test check lint bench clean
 
 all: engine build
 
@@ -24,6 +24,9 @@ check:
 
 lint:
 	$(BLOOD) lint
+
+bench: build
+	python3 bench/run_bench.py
 
 clean:
 	rm -f $(BINARY) $(ENGINE_LIB) $(ENGINE_DIR)/libwa_engine.h
