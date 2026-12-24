@@ -1,0 +1,528 @@
+namespace whatsapp_mcp_blood
+
+priv fn setup_legacy_lharries_db(db_path: str) needs { std.sys.Fs } fails { StoreError } {
+    let db = bsqlite.Database.open_rw(db_path) catch {
+        e => fail db_err("setup legacy open", e)
+    }
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("""
+        CREATE TABLE chats (
+            jid TEXT PRIMARY KEY,
+            name TEXT,
+            last_message_time TIMESTAMP
+        );
+        CREATE TABLE messages (
+            id TEXT,
+            chat_jid TEXT,
+            sender TEXT,
+            content TEXT,
+            timestamp TIMESTAMP,
+            is_from_me BOOLEAN,
+            media_type TEXT,
+            filename TEXT,
+            url TEXT,
+            media_key BLOB,
+            file_sha256 BLOB,
+            file_enc_sha256 BLOB,
+            file_length INTEGER,
+            PRIMARY KEY (id, chat_jid),
+            FOREIGN KEY (chat_jid) REFERENCES chats(jid)
+        );
+        INSERT INTO chats (jid, name, last_message_time)
+            VALUES ('447700900111@s.whatsapp.net', 'Alice legacy', '2026-10-01 09:00:00+00:00');
+        INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length)
+            VALUES ('L1', '447700900111@s.whatsapp.net', '447700900111', 'Hello from legacy', '2026-10-01 09:00:00+00:00', 0, '', '', '', NULL, NULL, NULL, 0);
+    """) catch {
+        e => fail db_err("setup legacy exec", e)
+    }
+}
+
+priv fn setup_verygoodplugins_db(db_path: str) needs { std.sys.Fs } fails { StoreError } {
+    let db = bsqlite.Database.open_rw(db_path) catch {
+        e => fail db_err("setup vgp open", e)
+    }
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("""
+        CREATE TABLE chats (
+            jid TEXT PRIMARY KEY,
+            name TEXT,
+            last_message_time TIMESTAMP,
+            ephemeral_expiration INTEGER NOT NULL DEFAULT 0,
+            ephemeral_setting_timestamp INTEGER NOT NULL DEFAULT 0,
+            last_read_time TIMESTAMP
+        );
+        CREATE TABLE messages (
+            id TEXT,
+            chat_jid TEXT,
+            sender TEXT,
+            content TEXT,
+            timestamp TIMESTAMP,
+            is_from_me BOOLEAN,
+            media_type TEXT,
+            filename TEXT,
+            url TEXT,
+            media_key BLOB,
+            file_sha256 BLOB,
+            file_enc_sha256 BLOB,
+            file_length INTEGER,
+            deleted_at TIMESTAMP,
+            quoted_message_id TEXT,
+            edited_at TIMESTAMP,
+            original_content TEXT,
+            PRIMARY KEY (id, chat_jid),
+            FOREIGN KEY (chat_jid) REFERENCES chats(jid)
+        );
+        CREATE TABLE receipts (
+            message_id TEXT,
+            chat_jid TEXT,
+            reader TEXT,
+            type TEXT,
+            timestamp TIMESTAMP,
+            PRIMARY KEY (message_id, chat_jid, reader, type)
+        );
+        CREATE TABLE calls (
+            call_id TEXT,
+            chat_jid TEXT,
+            from_jid TEXT,
+            timestamp TIMESTAMP,
+            is_from_me BOOLEAN,
+            call_type TEXT,
+            is_group BOOLEAN,
+            result TEXT,
+            duration_sec INTEGER,
+            ended_at TIMESTAMP,
+            reason TEXT,
+            PRIMARY KEY (call_id, chat_jid)
+        );
+        INSERT INTO chats VALUES ('447700900222@s.whatsapp.net', 'Bob VGP', '2026-10-02 10:00:00+00:00', 604800, 1700000000, '2026-10-02 10:00:00+00:00');
+        INSERT INTO messages VALUES ('V1', '447700900222@s.whatsapp.net', 'me', 'First msg', '2026-10-02 09:59:00+00:00', 1, '', '', '', NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL);
+        INSERT INTO messages VALUES ('V2', '447700900222@s.whatsapp.net', '447700900222', 'Second msg', '2026-10-02 10:00:00+00:00', 0, '', '', '', NULL, NULL, NULL, 0, NULL, 'V1', NULL, NULL);
+        INSERT INTO receipts VALUES ('V1', '447700900222@s.whatsapp.net', '447700900222', 'delivered', '2026-10-02 09:59:05+00:00');
+        INSERT INTO receipts VALUES ('V1', '447700900222@s.whatsapp.net', '447700900222', 'read', '2026-10-02 09:59:10+00:00');
+        INSERT INTO calls VALUES ('C1', '447700900222@s.whatsapp.net', '447700900222@s.whatsapp.net', '2026-10-02 10:05:00+00:00', 0, 'audio', 0, 'ended', 90, '2026-10-02 10:06:30+00:00', 'completed');
+    """) catch {
+        e => fail db_err("setup vgp exec", e)
+    }
+}
+
+priv fn setup_wa_db(wa_path: str) needs { std.sys.Fs } fails { StoreError } {
+    let db = bsqlite.Database.open_rw(wa_path) catch {
+        e => fail db_err("setup wa open", e)
+    }
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("""
+        CREATE TABLE whatsmeow_lid_map (
+            lid TEXT PRIMARY KEY,
+            pn TEXT UNIQUE
+        );
+        CREATE TABLE whatsmeow_contacts (
+            our_jid TEXT,
+            their_jid TEXT,
+            first_name TEXT,
+            full_name TEXT,
+            push_name TEXT,
+            business_name TEXT,
+            PRIMARY KEY (our_jid, their_jid)
+        );
+        CREATE TABLE whatsmeow_device (
+            jid TEXT,
+            lid TEXT
+        );
+        INSERT INTO whatsmeow_lid_map (lid, pn) VALUES ('184125298348272', '447700900333');
+        INSERT INTO whatsmeow_contacts VALUES ('447700900000@s.whatsapp.net', '447700900333@s.whatsapp.net', 'Chloe', 'Chloé Café', 'ChloeP', '');
+        INSERT INTO whatsmeow_contacts VALUES ('447700900000@s.whatsapp.net', '447700900444@s.whatsapp.net', '', '', 'Dave Push', '');
+        INSERT INTO whatsmeow_device VALUES ('447700900000:1@s.whatsapp.net', '999888777666@lid');
+    """) catch {
+        e => fail db_err("setup wa exec", e)
+    }
+}
+
+priv fn index_exists(db_path: str, index_name: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let db = bsqlite.Database.open(db_path) catch {
+        e => fail db_err("index_exists open", e)
+    }
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(index_name)]
+    let rs = db.query_params(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ? LIMIT 1",
+        params.view_of(),
+    ) catch {
+        e => fail db_err("index_exists query", e)
+    }
+    rs.len() > 0
+}
+
+test "config defaults and env parsing" {
+    let cfg = default_config()
+    assert cfg.db_path == "../whatsapp-bridge/store/messages.db"
+    assert cfg.whatsmeow_db_path == "../whatsapp-bridge/store/whatsapp.db"
+    assert cfg.api_url == "http://localhost:8080/api"
+    assert cfg.bridge_port == 8080
+    assert cfg.device_name == "whatsmeow"
+    assert cfg.webhook_url == "http://localhost:8769/whatsapp/webhook"
+    assert !cfg.webhook_url_explicit
+    assert cfg.webhook_enabled
+    assert cfg.auto_download_media
+    assert cfg.forward_self
+    assert !cfg.allow_own_message_changes
+    assert cfg.mcp_transport == "stdio"
+    assert cfg.mcp_host == "127.0.0.1"
+    assert cfg.mcp_port == 8000
+
+    assert parse_env_bool("true", false)
+    assert parse_env_bool("YES", false)
+    assert parse_env_bool("1", false)
+    assert parse_env_bool("on", false)
+    assert !parse_env_bool("false", true)
+    assert !parse_env_bool("0", true)
+    assert !parse_env_bool("No", true)
+    assert !parse_env_bool("OFF", true)
+    assert parse_env_bool("nonsense", true)
+    assert !parse_env_bool("", false)
+
+    assert parse_env_port("9090", 8080) == 9090
+    assert parse_env_port("0", 8080) == 8080
+    assert parse_env_port("99999", 8080) == 8080
+    assert parse_env_port("bad", 8080) == 8080
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("WHATSAPP_DB_PATH", "/tmp/custom/messages.db")
+        std.sys.Env.Test.set("WHATSAPP_BRIDGE_PORT", "8123")
+        std.sys.Env.Test.set("WEBHOOK_URL", "https://hooks.example.com/wa")
+        std.sys.Env.Test.set("FORWARD_SELF", "false")
+        std.sys.Env.Test.set("WA_ALLOW_OWN_MESSAGE_CHANGES", "1")
+        std.sys.Env.Test.set("WHATSAPP_MEDIA_ROOTS", "/a:/b: ")
+        let loaded = load_config()
+        assert loaded.db_path == "/tmp/custom/messages.db"
+        assert loaded.bridge_port == 8123
+        assert loaded.webhook_url == "https://hooks.example.com/wa"
+        assert loaded.webhook_url_explicit
+        assert !loaded.forward_self
+        assert loaded.allow_own_message_changes
+        assert loaded.media_roots.len() == 2
+        assert loaded.media_roots[0] == "/a"
+        assert loaded.media_roots[1] == "/b"
+    }
+}
+
+test "config bridge token generation reuse and validation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_tok_")?
+        defer dir.close_quiet()
+        let wa_path = dir.join("store/whatsapp.db")?
+        assert token_file_path(wa_path).ends_with(".bridge-token")
+
+        // Missing token -> generated 64-char hex token written to .bridge-token.
+        let first = load_or_create_bridge_token("", wa_path)?
+        assert first.generated
+        assert first.token.len() == 64
+
+        // Second call reuses persisted token.
+        let second = load_or_create_bridge_token("", wa_path)?
+        assert !second.generated
+        assert second.token == first.token
+
+        // Read-only loader finds it.
+        assert load_bridge_token_readonly("", wa_path) == .Some(first.token)
+
+        // Explicit env token wins.
+        let from_env = load_or_create_bridge_token("my-explicit-secret-token-1234", wa_path)?
+        assert !from_env.generated
+        assert from_env.token == "my-explicit-secret-token-1234"
+
+        // Short env token fails closed.
+        let bad = try load_or_create_bridge_token("short", wa_path)
+        assert bad is .Err(ConfigError.TooShort)
+    }
+}
+
+test "migrates legacy lharries schema preserving rows and adding columns and indexes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_leg_")?
+        defer dir.close_quiet()
+        let db_path = dir.join("messages.db")?
+        let res = try {
+            setup_legacy_lharries_db(db_path)?
+
+            let s = open_and_migrate(db_path, "")?
+            defer s.close()
+
+            // Existing row preserved.
+            let ch = s.get_chat("447700900111@s.whatsapp.net", true)?
+            let .Some(c) = ch else { assert false; return }
+            assert c.name == .Some("Alice legacy")
+            assert c.last_message == .Some("Hello from legacy")
+            assert c.unread
+
+            // New columns present and writable.
+            s.update_chat_last_read("447700900111@s.whatsapp.net", "2026-10-01 09:05:00+00:00")?
+            let ch2 = s.get_chat("447700900111@s.whatsapp.net", true)?
+            let .Some(c2) = ch2 else { assert false; return }
+            assert !c2.unread
+
+            let edited = s.update_message_edit("L1", "447700900111@s.whatsapp.net", "Hello edited", "2026-10-01 09:01:00+00:00", false, "447700900111")?
+            assert edited
+            let msgs = s.list_messages(ListMessagesParams { chat_jid: .Some("447700900111@s.whatsapp.net") })?
+            assert msgs.len() == 1
+            assert msgs[0].content == "Hello edited"
+            assert msgs[0].original_content == .Some("Hello from legacy")
+
+            // Performance indexes created.
+            assert index_exists(db_path, "idx_messages_chat_ts")?
+            assert index_exists(db_path, "idx_messages_timestamp")?
+            assert index_exists(db_path, "idx_receipts_msg")?
+        }
+        if res is .Err(e) { dbg(e); assert false }
+    }
+}
+
+test "migrates verygoodplugins schema and reads receipts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_vgp_")?
+        defer dir.close_quiet()
+        let db_path = dir.join("messages.db")?
+        let res = try {
+            setup_verygoodplugins_db(db_path)?
+
+            let s = open_and_migrate(db_path, "")?
+            defer s.close()
+
+            let ch = s.get_chat("447700900222@s.whatsapp.net", true)?
+            let .Some(c) = ch else { assert false; return }
+            assert c.name == .Some("Bob VGP")
+            assert c.last_message == .Some("Second msg")
+            assert !c.unread
+
+            let receipts = s.get_message_receipts("V1", "447700900222@s.whatsapp.net")?
+            assert receipts.len() == 1
+            assert receipts[0].status == "read"
+            assert receipts[0].delivered_at == .Some("2026-10-02 09:59:05+00:00")
+            assert receipts[0].read_at == .Some("2026-10-02 09:59:10+00:00")
+            assert receipts[0].played_at is .None
+
+            assert index_exists(db_path, "idx_messages_chat_ts")?
+            assert index_exists(db_path, "idx_receipts_msg")?
+        }
+        if res is .Err(e) { dbg(e); assert false }
+    }
+}
+
+test "open_readonly reads legacy schema without migrating" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.test.TempDir.with_prefix("wa_ro_")?
+        defer dir.close_quiet()
+        let db_path = dir.join("messages.db")?
+        setup_legacy_lharries_db(db_path)?
+
+        let s = open_readonly(db_path, "")?
+        defer s.close()
+
+        let msgs = s.list_messages(ListMessagesParams {})?
+        assert msgs.len() == 1
+        assert msgs[0].content == "Hello from legacy"
+        assert msgs[0].edited_at is .None
+        assert s.get_message_receipts("L1", "")?.is_empty()
+    }
+}
+
+test "all 10 read queries, write ops, unicode search, and LID resolution" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_full_")?
+        defer dir.close_quiet()
+        let db_path = dir.join("messages.db")?
+        let wa_path = dir.join("whatsapp.db")?
+        let res = try {
+            setup_wa_db(wa_path)?
+
+            let s = open_and_migrate(db_path, wa_path)?
+            defer s.close()
+
+            // Populate chats (note Chloé stored with placeholder phone name to verify whatsmeow resolution).
+            s.store_chat("447700900333@s.whatsapp.net", "447700900333", "2026-10-10 10:00:00+00:00")?
+            // Empty name must not clobber existing name; older timestamp must not move backwards.
+            s.store_chat("447700900333@s.whatsapp.net", "", "2026-10-01 00:00:00+00:00")?
+            s.store_chat("120363000000@g.us", "Coffee Club", "2026-10-10 12:00:00+00:00")?
+            // Stored self-name bug should resolve via whatsmeow.
+            s.store_chat("447700900444@s.whatsapp.net", "447700900000", "2026-10-09 08:00:00+00:00")?
+
+            // Empty message ignored.
+            s.store_message(StoreMessageInput {
+                id: "EMPTY",
+                chat_jid: "447700900333@s.whatsapp.net",
+                sender: "447700900333",
+                content: "",
+                timestamp: "2026-10-10 09:00:00+00:00",
+                is_from_me: false,
+            })?
+
+            // Messages with phone AND LID senders + Unicode content + media info.
+            s.store_message(StoreMessageInput {
+                id: "M1",
+                chat_jid: "447700900333@s.whatsapp.net",
+                sender: "184125298348272",
+                content: "Meet at the café at 10?",
+                timestamp: "2026-10-10 09:50:00+00:00",
+                is_from_me: false,
+            })?
+            s.store_message(StoreMessageInput {
+                id: "M2",
+                chat_jid: "447700900333@s.whatsapp.net",
+                sender: "me",
+                content: "On my way to the CAFÉ!",
+                timestamp: "2026-10-10 09:55:00+00:00",
+                is_from_me: true,
+                quoted_message_id: "M1",
+                media_type: "image",
+                filename: "pic.jpg",
+                url: "https://mmg.whatsapp.net/pic",
+                media_key: [1u8, 2u8, 3u8],
+                file_sha256: [4u8, 5u8],
+                file_enc_sha256: [6u8, 7u8],
+                file_length: 1234,
+            })?
+            s.store_message(StoreMessageInput {
+                id: "M3",
+                chat_jid: "447700900333@s.whatsapp.net",
+                sender: "447700900333",
+                content: "See you soon",
+                timestamp: "2026-10-10 10:00:00+00:00",
+                is_from_me: false,
+            })?
+            s.store_message(StoreMessageInput {
+                id: "G1",
+                chat_jid: "120363000000@g.us",
+                sender: "184125298348272@lid",
+                content: "Who wants coffee?",
+                timestamp: "2026-10-10 12:00:00+00:00",
+                is_from_me: false,
+            })?
+
+            // 1. search_contacts (Unicode + whatsmeow_contacts)
+            let found_cafe = s.search_contacts("café")?
+            assert found_cafe.len() == 1
+            assert found_cafe[0].jid == "447700900333@s.whatsapp.net"
+            assert found_cafe[0].name == .Some("Chloé Café")
+
+            // 2. get_contact (phone, JID, @lid, bare numeric LID)
+            let ct_lid = s.get_contact("184125298348272@lid")?
+            let .Some(cl) = ct_lid else { assert false; return }
+            assert cl.phone_number == "447700900333"
+            assert cl.lid == .Some("184125298348272")
+            assert cl.name == .Some("Chloé Café")
+            assert cl.resolved
+
+            let ct_bare_lid = s.get_contact("184125298348272")?
+            let .Some(cbl) = ct_bare_lid else { assert false; return }
+            assert cbl.phone_number == "447700900333"
+            assert cbl.name == .Some("Chloé Café")
+
+            // 3. list_messages (Unicode case-insensitive + sender LID alias + date bounds + pagination)
+            let cafe_msgs = s.list_messages(ListMessagesParams { query: .Some("café"), sort_by: "oldest" })?
+            assert cafe_msgs.len() == 2
+            assert cafe_msgs[0].id == "M1"
+            assert cafe_msgs[1].id == "M2"
+
+            let by_sender = s.list_messages(ListMessagesParams { sender_phone_number: .Some("447700900333") })?
+            assert by_sender.len() == 3
+            assert by_sender[0].id == "G1"
+
+            let windowed = s.list_messages(ListMessagesParams {
+                after: .Some("2026-10-10 09:51:00+00:00"),
+                before: .Some("2026-10-10 10:05:00+00:00"),
+                chat_jid: .Some("447700900333@s.whatsapp.net"),
+            })?
+            assert windowed.len() == 2
+
+            let page1 = s.list_messages(ListMessagesParams { chat_jid: .Some("447700900333@s.whatsapp.net"), limit: 2, page: 1 })?
+            assert page1.len() == 1
+            assert page1[0].id == "M1"
+
+            // 4. list_chats (Unicode search + resolved display names + self-name fix)
+            let all_chats = s.list_chats(ListChatsParams { limit: 10, include_last_message: true })?
+            assert all_chats.len() == 3
+            assert all_chats[0].jid == "120363000000@g.us"
+            assert all_chats[0].is_group
+            assert all_chats[1].name == .Some("Chloé Café")
+            assert all_chats[2].name == .Some("Dave Push")
+
+            let no_last = s.list_chats(ListChatsParams { limit: 1, include_last_message: false })?
+            assert no_last[0].last_message is .None
+
+            let q_chats = s.list_chats(ListChatsParams { query: .Some("café") })?
+            assert q_chats.len() == 1
+            assert q_chats[0].jid == "447700900333@s.whatsapp.net"
+
+            // 5. get_chat
+            let ch_missing = s.get_chat("missing@s.whatsapp.net", true)?
+            assert ch_missing is .None
+
+            // 6. get_direct_chat_by_contact (phone & LID)
+            let dm_by_phone = s.get_direct_chat_by_contact("447700900333")?
+            let .Some(dp) = dm_by_phone else { assert false; return }
+            assert dp.jid == "447700900333@s.whatsapp.net"
+            let dm_by_lid = s.get_direct_chat_by_contact("184125298348272")?
+            let .Some(dl) = dm_by_lid else { assert false; return }
+            assert dl.jid == "447700900333@s.whatsapp.net"
+
+            // 7. get_contact_chats
+            let c_chats = s.get_contact_chats("447700900333@s.whatsapp.net", 20, 0)?
+            assert c_chats.len() == 2
+
+            // 8. get_last_interaction
+            let last_ix = s.get_last_interaction("447700900333@s.whatsapp.net")?
+            let .Some(li) = last_ix else { assert false; return }
+            assert li.id == "G1"
+
+            // 9. get_message_context
+            let ctx_opt = s.get_message_context("M2", 1, 1)?
+            let .Some(ctx) = ctx_opt else { assert false; return }
+            assert ctx.message.id == "M2"
+            assert ctx.before.len() == 1 && ctx.before[0].id == "M1"
+            assert ctx.after.len() == 1 && ctx.after[0].id == "M3"
+            assert (s.get_message_context("NOPE", 1, 1)?) is .None
+
+            // 10. store_receipt + get_message_receipts
+            s.store_receipt("447700900333@s.whatsapp.net", "447700900333", "delivered", "M2", "2026-10-10 09:55:02+00:00")?
+            s.store_receipt("447700900333@s.whatsapp.net", "447700900333", "delivered", "M2", "2026-10-10 09:55:09+00:00")?
+            s.store_receipt("447700900333@s.whatsapp.net", "447700900333", "played", "M2", "2026-10-10 09:56:00+00:00")?
+            let rcpts = s.get_message_receipts("M2", "447700900333@s.whatsapp.net")?
+            assert rcpts.len() == 1
+            assert rcpts[0].status == "played"
+            assert rcpts[0].delivered_at == .Some("2026-10-10 09:55:02+00:00")
+            assert rcpts[0].played_at == .Some("2026-10-10 09:56:00+00:00")
+
+            // update_message_edit guardrails
+            assert !s.update_message_edit("M3", "447700900333@s.whatsapp.net", "spoof", "2026-10-10 10:01:00+00:00", false, "999")?
+            assert s.update_message_edit("M3", "447700900333@s.whatsapp.net", "Edit 1", "2026-10-10 10:01:00+00:00", false, "447700900333")?
+            assert s.update_message_edit("M3", "447700900333@s.whatsapp.net", "Edit 2", "2026-10-10 10:02:00+00:00", false, "447700900333")?
+            assert !s.update_message_edit("M3", "447700900333@s.whatsapp.net", "Stale", "2026-10-10 10:01:30+00:00", false, "447700900333")?
+
+            // mark_message_revoked (first-revoke-wins, content preserved)
+            s.mark_message_revoked("M3", "447700900333@s.whatsapp.net", "2026-10-10 10:05:00+00:00")?
+            s.mark_message_revoked("M3", "447700900333@s.whatsapp.net", "2026-10-10 10:09:00+00:00")?
+            let m3_list = s.list_messages(ListMessagesParams { chat_jid: .Some("447700900333@s.whatsapp.net"), limit: 1 })?
+            assert m3_list[0].content == "Edit 2"
+            assert m3_list[0].original_content == .Some("See you soon")
+            assert m3_list[0].deleted_at == .Some("2026-10-10 10:05:00+00:00")
+
+            // get_message_media_info
+            let mi_opt = s.get_message_media_info("M2", "447700900333@s.whatsapp.net")?
+            let .Some(mi) = mi_opt else { assert false; return }
+            assert mi.media_type == "image"
+            assert mi.filename == "pic.jpg"
+            assert mi.file_length == 1234
+            assert mi.media_key.len() == 3 && mi.media_key[0] == 1u8
+
+            // oldest_stored_message
+            let old_opt = s.oldest_stored_message("447700900333@s.whatsapp.net")?
+            let .Some(old) = old_opt else { assert false; return }
+            assert old.id == "M1"
+            assert !old.is_from_me
+
+            // JSON encode smoke test
+            let json_ctx = std.json.encode(ctx)
+            assert json_ctx.contains("\"M2\"")
+        }
+        if res is .Err(e) { dbg(e); assert false }
+    }
+}
