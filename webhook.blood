@@ -1,9 +1,5 @@
 namespace whatsapp_mcp_blood
 
-/// Default local webhook endpoint when `WEBHOOK_URL` is unset or empty.
-/// Matches `whatsapp-bridge/webhook.go`.
-pub const DEFAULT_WEBHOOK_URL: str = "http://localhost:8769/whatsapp/webhook"
-
 /// Maximum file size (10 MB) that will be base64-encoded into `mediaBase64`.
 pub const MAX_MEDIA_BASE64_BYTES: u64 = 10_485_760u64
 
@@ -74,24 +70,15 @@ pub struct WebhookConfig {
     pub auth_token: str = "",
 }
 
-priv fn parse_env_bool(raw: Option<str>, fallback: bool) -> bool {
-    let .Some(v) = raw else { return fallback }
-    let t = std.text.ascii_lower_str(v.trim())
-    if t == "1" || t == "true" || t == "yes" || t == "on" {
-        return true
-    }
-    if t == "0" || t == "false" || t == "no" || t == "off" {
-        return false
-    }
-    fallback
-}
-
 /// Loads `WEBHOOK_ENABLED` and `WEBHOOK_URL` from `std.sys.Env`.
 ///
 /// Mirrors `webhook.go`: `explicit_url` is true only when `WEBHOOK_URL` is non-empty,
 /// and `X-Bridge-Token` is attached only when `explicit_url` is true.
 pub fn WebhookConfig.from_env(auth_token: str) -> WebhookConfig needs { std.sys.Env } {
-    let enabled = parse_env_bool(std.sys.Env.var("WEBHOOK_ENABLED"), true)
+    let enabled = match std.sys.Env.var("WEBHOOK_ENABLED") {
+        .Some(v) => parse_env_bool(v, true)
+        .None => true
+    }
     let raw_url = std.sys.Env.var("WEBHOOK_URL") ?? ""
     let trimmed = raw_url.trim()
     let explicit_url = !trimmed.is_empty()

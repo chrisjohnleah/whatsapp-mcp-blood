@@ -122,6 +122,29 @@ pub struct OldestMessage {
     pub timestamp: str,
 }
 
+pub struct MessageRowMeta {
+    pub id: str,
+    pub sender: str,
+    pub content: str,
+    pub timestamp: str,
+    pub is_from_me: bool,
+    pub media_type: str,
+    pub deleted_at: Option<str>,
+}
+
+pub struct StoreCallInput {
+    pub call_id: str,
+    pub chat_jid: str,
+    pub from_jid: str,
+    pub timestamp: str,
+    pub is_from_me: bool,
+    pub call_type: str,
+    pub is_group: bool,
+    pub result: str,
+    pub ended_at: str = "",
+    pub reason: str = "",
+}
+
 pub struct StoreMessageInput {
     pub id: str,
     pub chat_jid: str,
@@ -290,10 +313,6 @@ priv fn extract_digits(s: str) -> str {
         }
     }
     out.to_str() catch { std.Malformed { .. } => "" }
-}
-
-priv fn is_group_jid(jid: str) -> bool {
-    jid.ends_with("@g.us")
 }
 
 priv fn is_placeholder_chat_name(jid: str, name: Option<str>) -> bool {
@@ -2037,4 +2056,67 @@ pub fn Store.oldest_stored_message(mut s: Store, chat_jid: str) -> Option<Oldest
         is_from_me: cell_bool(rs, 0, 1),
         timestamp: cell_str(rs, 0, 2),
     })
+}
+
+pub fn Store.get_message_row_meta(mut s: Store, message_id: str, chat_jid: str) -> Option<MessageRowMeta> needs { std.sys.Fs } fails { StoreError } {
+    let del_col = if s.flags.has_deleted_at { "deleted_at" } else { "NULL" }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(message_id),
+        bsqlite.OwnedVal.text(chat_jid),
+    ]
+    let rs = s.db.query_params(
+        """
+        SELECT id, sender, content, timestamp, is_from_me, media_type, $del_col
+        FROM messages WHERE id = ? AND chat_jid = ? LIMIT 1
+        """,
+        params.view_of(),
+    ) catch {
+        e => fail db_err("get_message_row_meta", e)
+    }
+    if rs.len() == 0 {
+        return .None
+    }
+    .Some(MessageRowMeta {
+        id: cell_str(rs, 0, 0),
+        sender: cell_str(rs, 0, 1),
+        content: cell_str(rs, 0, 2),
+        timestamp: cell_str(rs, 0, 3),
+        is_from_me: cell_bool(rs, 0, 4),
+        media_type: cell_str(rs, 0, 5),
+        deleted_at: cell_opt_str(rs, 0, 6),
+    })
+}
+
+pub fn Store.store_call(mut s: Store, call: StoreCallInput) needs { std.sys.Fs } fails { StoreError } {
+    if !s.flags.has_calls {
+        return
+    }
+    let ended = if call.ended_at == "" { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(call.ended_at) }
+    let reason = if call.reason == "" { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(call.reason) }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(call.call_id),
+        bsqlite.OwnedVal.text(call.chat_jid),
+        bsqlite.OwnedVal.text(call.from_jid),
+        bsqlite.OwnedVal.text(call.timestamp),
+        bsqlite.OwnedVal.bool(call.is_from_me),
+        bsqlite.OwnedVal.text(call.call_type),
+        bsqlite.OwnedVal.bool(call.is_group),
+        bsqlite.OwnedVal.text(call.result),
+        move ended,
+        move reason,
+    ]
+    let _ = s.db.exec_params(
+        """
+        INSERT INTO calls
+        (call_id, chat_jid, from_jid, timestamp, is_from_me, call_type, is_group, result, ended_at, reason)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(call_id, chat_jid) DO UPDATE SET
+            result = CASE WHEN excluded.result = '' THEN calls.result ELSE excluded.result END,
+            ended_at = COALESCE(excluded.ended_at, calls.ended_at),
+            reason = COALESCE(excluded.reason, calls.reason)
+        """,
+        params.view_of(),
+    ) catch {
+        e => fail db_err("store_call", e)
+    }
 }

@@ -52,7 +52,7 @@ pub struct ConnectionSnapshot {
 ///
 /// Integration wires the Go `c-archive` FFI layer (`libwa_engine.a`) to this service;
 /// tests and offline benchmark mode provide `MockEngine`.
-pub service EngineBackend {
+pub shareable service EngineBackend {
     fn status() -> EngineResponse
     fn call(action: str, payload_json: str) -> EngineResponse
     fn poll_event(timeout_ms: i32) -> Option<str>

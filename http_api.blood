@@ -407,10 +407,6 @@ priv fn plain_error(status: u16, msg: str) -> http.Response {
     http.Response.text(status, msg.clone())
 }
 
-priv fn is_group_jid(jid: str) -> bool {
-    jid.ends_with("@g.us") && jid.len() > 5
-}
-
 priv fn is_valid_jid(jid: str) -> bool {
     let idx = jid.find("@") catch { NotFound => return false }
     idx > 0 && idx + 1 < jid.len()

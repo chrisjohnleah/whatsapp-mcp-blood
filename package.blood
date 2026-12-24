@@ -11,4 +11,20 @@ Package {
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
+    ffi: Ffi {
+        symbols: [
+            "wa_engine_init",
+            "wa_engine_start",
+            "wa_engine_stop",
+            "wa_engine_status",
+            "wa_engine_call",
+            "wa_engine_poll_event",
+            "wa_engine_free",
+        ]
+        macos: Link {
+            libs: ["wa_engine"]
+            lib_dirs: ["native/wa_engine"]
+            frameworks: ["CoreFoundation", "Security"]
+        }
+    }
 }

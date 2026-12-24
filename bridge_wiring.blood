@@ -1,0 +1,911 @@
+namespace whatsapp_mcp_blood
+
+// ============================================================
+// LiveStore: StoreBackend layer backed by store.blood's Store
+// ============================================================
+
+priv fn parse_list_messages_params(params_json: str) -> ListMessagesParams {
+    let trimmed = params_json.trim()
+    if trimmed.is_empty() || trimmed == "{}" {
+        return ListMessagesParams {}
+    }
+    std.json.decode<ListMessagesParams>(trimmed) catch {
+        std.json.Bad { .. } => ListMessagesParams {},
+    }
+}
+
+priv fn parse_list_chats_params(params_json: str) -> ListChatsParams {
+    let trimmed = params_json.trim()
+    if trimmed.is_empty() || trimmed == "{}" {
+        return ListChatsParams {}
+    }
+    std.json.decode<ListChatsParams>(trimmed) catch {
+        std.json.Bad { .. } => ListChatsParams {},
+    }
+}
+
+priv fn parse_str_array(json_str: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let trimmed = json_str.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    let c = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return out,
+    }
+    if kind != .Array {
+        return out
+    }
+    loop {
+        let next = c.next_elem() catch {
+            std.json.Bad { .. } => break,
+        }
+        let .Some(elem) = next else { break }
+        if (try elem.as_str()) is .Ok(s) {
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn store_err_json(e: StoreError) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", std.text.show(e))
+    w.end_object()
+    w.finish()
+}
+
+priv fn sender_matches(stored_sender: str, expected_sender: str) -> bool {
+    if expected_sender.is_empty() {
+        return true
+    }
+    let s_user = strip_device_suffix(jid_user(stored_sender.trim()))
+    let e_user = strip_device_suffix(jid_user(expected_sender.trim()))
+    !s_user.is_empty() && s_user == e_user
+}
+
+/// `StoreBackend` layer wrapping a pooled, mutex-protected `bsqlite` `Store`.
+pub layer LiveStore(
+    store: std.sync.Shared<std.sync.Mutex<Store>>,
+): StoreBackend needs { std.sys.Fs } {
+    fn search_contacts_json(query: str) -> str {
+        let res = store.with_mutex { mut s =>
+            try s.search_contacts(query)
+        }
+        match res {
+            .Ok(items) => std.json.encode(items),
+            .Err(e) => store_err_json(e),
+        }
+    }
+
+    fn get_contact_json(identifier: str) -> str {
+        let res = store.with_mutex { mut s =>
+            try s.get_contact(identifier)
+        }
+        match res {
+            .Ok(opt) => std.json.encode(opt),
+            .Err(e) => store_err_json(e),
+        }
+    }
+
+    fn list_messages_json(params_json: str) -> str {
+        let params = parse_list_messages_params(params_json)
+        let res = store.with_mutex { mut s =>
+            try s.list_messages(params)
+        }
+        match res {
+            .Ok(items) => std.json.encode(items),
+            .Err(e) => store_err_json(e),
+        }
+    }
+
+    fn list_chats_json(params_json: str) -> str {
+        let params = parse_list_chats_params(params_json)
+        let res = store.with_mutex { mut s =>
+            try s.list_chats(params)
+        }
+        match res {
+            .Ok(items) => std.json.encode(items),
+            .Err(e) => store_err_json(e),
+        }
+    }
+
+    fn get_chat_json(chat_jid: str, include_last_message: bool) -> str {
+        let res = store.with_mutex { mut s =>
+            try s.get_chat(chat_jid, include_last_message)
+        }
+        match res {
+            .Ok(opt) => std.json.encode(opt),
+            .Err(e) => store_err_json(e),
+        }
+    }
+
+    fn get_direct_chat_by_contact_json(phone: str) -> str {
+        let res = store.with_mutex { mut s =>
+            try s.get_direct_chat_by_contact(phone)
+        }
+        match res {
+            .Ok(opt) => std.json.encode(opt),
+            .Err(e) => store_err_json(e),
+        }
+    }
+
+    fn get_contact_chats_json(jid: str, limit: u64, page: u64) -> str {
+        let res = store.with_mutex { mut s =>
+            try s.get_contact_chats(jid, limit, page)
+        }
+        match res {
+            .Ok(items) => std.json.encode(items),
+            .Err(e) => store_err_json(e),
+        }
+    }
+
+    fn get_last_interaction_json(jid: str) -> str {
+        let res = store.with_mutex { mut s =>
+            try s.get_last_interaction(jid)
+        }
+        match res {
+            .Ok(opt) => std.json.encode(opt),
+            .Err(e) => store_err_json(e),
+        }
+    }
+
+    fn get_message_context_json(message_id: str, before: u64, after: u64) -> str {
+        let res = store.with_mutex { mut s =>
+            try s.get_message_context(message_id, before, after)
+        }
+        match res {
+            .Ok(opt) => std.json.encode(opt),
+            .Err(e) => store_err_json(e),
+        }
+    }
+
+    fn get_message_receipts_json(message_id: str, chat_jid: str) -> str {
+        let res = store.with_mutex { mut s =>
+            try s.get_message_receipts(message_id, chat_jid)
+        }
+        match res {
+            .Ok(items) => std.json.encode(items),
+            .Err(e) => store_err_json(e),
+        }
+    }
+
+    fn validate_mark_read(chat_jid: str, sender_jid: str, message_ids_json: str) -> Option<str> {
+        let ids = parse_str_array(message_ids_json)
+        if ids.is_empty() {
+            return Option.Some("message_ids must not be empty")
+        }
+        store.with_mutex { mut s =>
+            for msg_id in ids {
+                let res = try s.get_message_row_meta(msg_id, chat_jid)
+                let meta_opt = match res {
+                    .Ok(m) => m,
+                    .Err(e) => return Option.Some(std.text.show(e)),
+                }
+                let .Some(meta) = meta_opt else {
+                    return Option.Some("Message $msg_id not found in chat $chat_jid")
+                }
+                if meta.is_from_me {
+                    return Option.Some("Cannot mark own message $msg_id as read")
+                }
+                if !sender_jid.is_empty() && !sender_matches(meta.sender, sender_jid) {
+                    return Option.Some("Message $msg_id sender does not match sender_jid")
+                }
+            }
+            Option.None
+        }
+    }
+
+    fn mark_chat_read(chat_jid: str, timestamp: str) {
+        let _ = store.with_mutex { mut s =>
+            try s.update_chat_last_read(chat_jid, timestamp)
+        }
+    }
+
+    fn get_own_message_json(message_id: str, chat_jid: str) -> Option<str> {
+        let res = store.with_mutex { mut s =>
+            try s.get_message_row_meta(message_id, chat_jid)
+        }
+        let .Ok(.Some(meta)) = res else { return Option.None }
+        if !meta.is_from_me {
+            return Option.None
+        }
+        if meta.deleted_at is .Some(d) && !d.is_empty() {
+            return Option.None
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("content", meta.content)
+        w.field_str("media_type", meta.media_type)
+        w.field_str("timestamp", meta.timestamp)
+        w.end_object()
+        Option.Some(w.finish())
+    }
+
+    fn mark_message_edited(message_id: str, chat_jid: str, new_text: str, edited_at: str) {
+        let _ = store.with_mutex { mut s =>
+            try s.update_message_edit(message_id, chat_jid, new_text, edited_at, true, "")
+        }
+    }
+
+    fn mark_message_revoked(message_id: str, chat_jid: str, deleted_at: str) {
+        let _ = store.with_mutex { mut s =>
+            try s.mark_message_revoked(message_id, chat_jid, deleted_at)
+        }
+    }
+
+    fn get_message_media_json(message_id: str, chat_jid: str) -> Option<str> {
+        let res = store.with_mutex { mut s =>
+            let m_res = try s.get_message_media_info(message_id, chat_jid)
+            let m = match m_res {
+                .Ok(v) => v,
+                .Err(e) => return Result<(Option<MediaInfo>, Option<MessageRowMeta>), StoreError>.Err(e),
+            }
+            let r_res = try s.get_message_row_meta(message_id, chat_jid)
+            let row = match r_res {
+                .Ok(v) => v,
+                .Err(e) => return Result<(Option<MediaInfo>, Option<MessageRowMeta>), StoreError>.Err(e),
+            }
+            Result<(Option<MediaInfo>, Option<MessageRowMeta>), StoreError>.Ok((m, row))
+        }
+        let .Ok((.Some(info), row_opt)) = res else { return Option.None }
+        if info.media_type.is_empty() {
+            return Option.None
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("message_id", message_id)
+        w.field_str("chat_jid", chat_jid)
+        w.field_str("media_type", info.media_type)
+        w.field_str("filename", info.filename)
+        w.field_str("url", info.url)
+        w.field_str("media_key", std.enc.base64_str(info.media_key.view_of(), std.enc.Base64.Standard))
+        w.field_str("file_sha256", std.enc.base64_str(info.file_sha256.view_of(), std.enc.Base64.Standard))
+        w.field_str("file_enc_sha256", std.enc.base64_str(info.file_enc_sha256.view_of(), std.enc.Base64.Standard))
+        w.field_u64("file_length", info.file_length)
+        if row_opt is .Some(row) {
+            w.field_str("timestamp", row.timestamp)
+            w.field_str("sender", row.sender)
+            w.field_bool("is_from_me", row.is_from_me)
+        }
+        w.end_object()
+        Option.Some(w.finish())
+    }
+
+    fn get_oldest_message_json(chat_jid: str) -> Option<str> {
+        let res = store.with_mutex { mut s =>
+            try s.oldest_stored_message(chat_jid)
+        }
+        let .Ok(.Some(oldest)) = res else { return Option.None }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("id", oldest.id)
+        w.field_bool("is_from_me", oldest.is_from_me)
+        w.field_str("timestamp", oldest.timestamp)
+        w.end_object()
+        Option.Some(w.finish())
+    }
+
+    fn get_message_sender_json(chat_jid: str, message_id: str) -> Option<str> {
+        let res = store.with_mutex { mut s =>
+            try s.get_message_row_meta(message_id, chat_jid)
+        }
+        let .Ok(.Some(meta)) = res else { return Option.None }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("sender", meta.sender)
+        w.field_bool("is_from_me", meta.is_from_me)
+        w.end_object()
+        Option.Some(w.finish())
+    }
+}
+
+// ============================================================
+// HttpBridgeEngine: EngineBackend layer for standalone mcp mode
+// ============================================================
+
+priv fn trim_trailing_slash(url: str) -> str {
+    let t = url.trim()
+    if t.ends_with("/") && t.len() > 1 {
+        t[0..t.len() - 1].clone()
+    } else {
+        t
+    }
+}
+
+priv fn bridge_route_for_action(action: str) -> Option<str> {
+    match action {
+        "reconnect" => .Some("/connection/reconnect"),
+        "send" => .Some("/send"),
+        "mark_read" => .Some("/mark-read"),
+        "react" => .Some("/react"),
+        "download" => .Some("/download"),
+        "typing" => .Some("/typing"),
+        "history" => .Some("/history"),
+        "edit" => .Some("/edit"),
+        "revoke" => .Some("/revoke"),
+        "group_profile" => .Some("/group-profile"),
+        "group_create" => .Some("/group/create"),
+        "group_participants" => .Some("/group/participants"),
+        "group_name" => .Some("/group/name"),
+        _ => .None,
+    }
+}
+
+priv fn http_bridge_request(
+    method: http.Method,
+    url: str,
+    token: str,
+    body_json: str,
+) -> Result<http.ClientResponse, http.ClientError> needs { http.Client } {
+    let base_req = match method {
+        .Get => http.ClientRequest.get(url),
+        _ => http.ClientRequest.post(url).with_json_body(body_json),
+    }
+    let req = base_req.with_timeout(http.ClientTimeout {
+        connect_ms: 10_000u64,
+        headers_ms: 30_000u64,
+        total_ms: 60_000u64,
+        idle_ms: 30_000u64,
+    })
+    let authed = if !token.is_empty() {
+        let fallback = req.clone()
+        req.with_header("Authorization", "Bearer $token") catch {
+            _ => fallback,
+        }
+    } else {
+        req
+    }
+    try http.Client.execute(authed)
+}
+
+/// `EngineBackend` layer forwarding actions to a running bridge over localhost HTTP.
+pub layer HttpBridgeEngine(
+    api_url: str,
+    token: str,
+): EngineBackend needs { http.Client } {
+    fn status() -> EngineResponse {
+        let base = trim_trailing_slash(api_url)
+        let res = http_bridge_request(.Get, "$base/connection", token, "")
+        match res {
+            .Ok(resp) => {
+                let body = std.text.from_utf8_slice(resp.body.view_of()) catch {
+                    std.Malformed { .. } => return EngineResponse.error("invalid UTF-8 from bridge"),
+                }
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    EngineResponse.success(body)
+                } else {
+                    EngineResponse { ok: false, body }
+                }
+            },
+            .Err(e) => EngineResponse.error("bridge request failed: ${e.describe()}"),
+        }
+    }
+
+    fn call(action: str, payload_json: str) -> EngineResponse {
+        let .Some(route) = bridge_route_for_action(action) else {
+            return EngineResponse.error("unsupported action in remote bridge mode: $action")
+        }
+        let base = trim_trailing_slash(api_url)
+        let res = http_bridge_request(.Post, "$base$route", token, payload_json)
+        match res {
+            .Ok(resp) => {
+                let body = std.text.from_utf8_slice(resp.body.view_of()) catch {
+                    std.Malformed { .. } => return EngineResponse.error("invalid UTF-8 from bridge"),
+                }
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    parse_engine_response(body)
+                } else if !body.is_empty() {
+                    EngineResponse { ok: false, body }
+                } else {
+                    EngineResponse.error("bridge returned HTTP ${resp.status}")
+                }
+            },
+            .Err(e) => EngineResponse.error("bridge request failed: ${e.describe()}"),
+        }
+    }
+
+    fn poll_event(_timeout_ms: i32) -> Option<str> {
+        Option.None
+    }
+
+    fn is_connected() -> bool {
+        let base = trim_trailing_slash(api_url)
+        match http_bridge_request(.Get, "$base/health", token, "") {
+            .Ok(resp) => resp.status == 200u16,
+            .Err(_) => false,
+        }
+    }
+
+    fn is_paired() -> bool {
+        let base = trim_trailing_slash(api_url)
+        let .Ok(resp) = http_bridge_request(.Get, "$base/connection", token, "") else {
+            return false
+        }
+        if resp.status != 200u16 {
+            return false
+        }
+        let body = std.text.from_utf8_slice(resp.body.view_of()) catch {
+            std.Malformed { .. } => return false,
+        }
+        let c = std.json.Cursor.new(std.bytes.of_str(body))
+        c.bool_or("paired", false) catch {
+            std.json.Bad { .. } => false,
+        }
+    }
+}
+
+// ============================================================
+// NativeWaEngine: Go c-archive FFI wrapper (libwa_engine.a)
+// ============================================================
+
+pub shareable extern service WaEngineC {
+    fn init(config_json: std.ffi.CStr) -> Option<std.ffi.CStr> = "wa_engine_init"
+    fn start() -> Option<std.ffi.CStr> = "wa_engine_start"
+    fn stop() -> Option<std.ffi.CStr> = "wa_engine_stop"
+    fn status() -> Option<std.ffi.CStr> = "wa_engine_status"
+    fn call(action: std.ffi.CStr, payload_json: std.ffi.CStr) -> Option<std.ffi.CStr> = "wa_engine_call"
+    fn poll_event(timeout_ms: i32) -> Option<std.ffi.CStr> = "wa_engine_poll_event"
+    fn free_str(ptr: std.ffi.CStr) = "wa_engine_free"
+}
+
+priv fn read_and_free_cstr(opt: Option<std.ffi.CStr>) -> Option<str> needs { WaEngineC } {
+    let .Some(c) = opt else { return Option.None }
+    let text_res = try c.to_str()
+    WaEngineC.free_str(c)
+    match text_res {
+        .Ok(text) => Option.Some(text),
+        .Err(_) => Option.None,
+    }
+}
+
+pub fn native_engine_init(cfg: EngineInitConfig) -> EngineResponse needs { WaEngineC } {
+    let cfg_json = encode_engine_init_config(cfg)
+    let raw_opt = provide { std.mem.Arena } {
+        let c_cfg = std.ffi.CStr.from_str(cfg_json) catch {
+            std.Malformed { .. } => return EngineResponse.error("config JSON contains NUL byte"),
+        }
+        read_and_free_cstr(WaEngineC.init(c_cfg))
+    }
+    match raw_opt {
+        .Some(raw) => parse_engine_response(raw),
+        .None => EngineResponse.error("wa_engine_init returned NULL"),
+    }
+}
+
+pub fn native_engine_start() -> EngineResponse needs { WaEngineC } {
+    match read_and_free_cstr(WaEngineC.start()) {
+        .Some(raw) => parse_engine_response(raw),
+        .None => EngineResponse.error("wa_engine_start returned NULL"),
+    }
+}
+
+pub fn native_engine_stop() -> EngineResponse needs { WaEngineC } {
+    match read_and_free_cstr(WaEngineC.stop()) {
+        .Some(raw) => parse_engine_response(raw),
+        .None => EngineResponse.error("wa_engine_stop returned NULL"),
+    }
+}
+
+pub fn native_engine_status() -> EngineResponse needs { WaEngineC } {
+    match read_and_free_cstr(WaEngineC.status()) {
+        .Some(raw) => parse_engine_response(raw),
+        .None => EngineResponse.error("wa_engine_status returned NULL"),
+    }
+}
+
+pub fn native_engine_call(action: str, payload_json: str) -> EngineResponse needs { WaEngineC } {
+    let raw_opt = provide { std.mem.Arena } {
+        let c_action = std.ffi.CStr.from_str(action) catch {
+            std.Malformed { .. } => return EngineResponse.error("action contains NUL byte"),
+        }
+        let c_payload = std.ffi.CStr.from_str(payload_json) catch {
+            std.Malformed { .. } => return EngineResponse.error("payload contains NUL byte"),
+        }
+        read_and_free_cstr(WaEngineC.call(c_action, c_payload))
+    }
+    match raw_opt {
+        .Some(raw) => parse_engine_response(raw),
+        .None => EngineResponse.error("wa_engine_call returned NULL"),
+    }
+}
+
+pub fn native_engine_poll_event(timeout_ms: i32) -> Option<str> needs { WaEngineC } {
+    read_and_free_cstr(WaEngineC.poll_event(timeout_ms))
+}
+
+/// `EngineBackend` layer backed by `native/wa_engine/libwa_engine.a`.
+pub layer NativeWaEngine: EngineBackend needs { WaEngineC } {
+    fn status() -> EngineResponse {
+        native_engine_status()
+    }
+
+    fn call(action: str, payload_json: str) -> EngineResponse {
+        native_engine_call(action, payload_json)
+    }
+
+    fn poll_event(timeout_ms: i32) -> Option<str> {
+        native_engine_poll_event(timeout_ms)
+    }
+
+    fn is_connected() -> bool {
+        let resp = native_engine_status()
+        if !resp.ok {
+            return false
+        }
+        let c = std.json.Cursor.new(std.bytes.of_str(resp.body))
+        c.bool_or("connected", false) catch {
+            std.json.Bad { .. } => false,
+        }
+    }
+
+    fn is_paired() -> bool {
+        let resp = native_engine_status()
+        if !resp.ok {
+            return false
+        }
+        let c = std.json.Cursor.new(std.bytes.of_str(resp.body))
+        c.bool_or("paired", false) catch {
+            std.json.Bad { .. } => false,
+        }
+    }
+}
+
+// ============================================================
+// Normalized event ingestion -> Store + TypingStore + Webhooks
+// ============================================================
+
+priv fn decode_b64_field(c: std.json.Cursor, key: str) -> Vec<u8> {
+    let raw = c.str_or(key, "") catch {
+        std.json.Bad { .. } => return [],
+    }
+    if raw.is_empty() {
+        return []
+    }
+    std.enc.base64_decode_vec(std.bytes.of_str(raw), std.enc.Base64.Standard) catch {
+        std.Malformed { .. } => [],
+    }
+}
+
+priv fn cursor_str_array(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let field_opt = c.opt_field(key) catch {
+        std.json.Bad { .. } => return out,
+    }
+    let .Some(arr) = field_opt else { return out }
+    let kind = arr.kind() catch {
+        std.json.Bad { .. } => return out,
+    }
+    if kind != .Array {
+        return out
+    }
+    loop {
+        let next = arr.next_elem() catch {
+            std.json.Bad { .. } => break,
+        }
+        let .Some(elem) = next else { break }
+        if (try elem.as_str()) is .Ok(s) {
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn build_msg_input_from_cursor(c: std.json.Cursor) -> StoreMessageInput {
+    let id = c.str_or("id", "") catch { std.json.Bad { .. } => "" }
+    let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
+    let sender = c.str_or("sender", "") catch { std.json.Bad { .. } => "" }
+    let content = c.str_or("content", "") catch { std.json.Bad { .. } => "" }
+    let ts = c.str_or("timestamp", "") catch { std.json.Bad { .. } => "" }
+    let is_from_me = c.bool_or("is_from_me", false) catch { std.json.Bad { .. } => false }
+    let media_type = c.str_or("media_type", "") catch { std.json.Bad { .. } => "" }
+    let filename = c.str_or("filename", "") catch { std.json.Bad { .. } => "" }
+    let url = c.str_or("url", "") catch { std.json.Bad { .. } => "" }
+    let media_key = decode_b64_field(c, "media_key")
+    let file_sha256 = decode_b64_field(c, "file_sha256")
+    let file_enc_sha256 = decode_b64_field(c, "file_enc_sha256")
+    let file_length = c.u64_or("file_length", 0u64) catch { std.json.Bad { .. } => 0u64 }
+    let quoted_message_id = c.str_or("quoted_message_id", "") catch { std.json.Bad { .. } => "" }
+    StoreMessageInput {
+        id,
+        chat_jid,
+        sender,
+        content,
+        timestamp: ts,
+        is_from_me,
+        media_type,
+        filename,
+        url,
+        media_key,
+        file_sha256,
+        file_enc_sha256,
+        file_length,
+        quoted_message_id,
+    }
+}
+
+priv fn ingest_message_event(
+    c: std.json.Cursor,
+    store: std.sync.Shared<std.sync.Mutex<Store>>,
+    wh_cfg: WebhookConfig,
+    forward_self: bool,
+) needs { std.sys.Fs, http.Client } {
+    let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
+    let msg_id = c.str_or("id", "") catch { std.json.Bad { .. } => "" }
+    let ts = c.str_or("timestamp", "") catch { std.json.Bad { .. } => "" }
+    let sender = c.str_or("sender", "") catch { std.json.Bad { .. } => "" }
+    let is_from_me = c.bool_or("is_from_me", false) catch { std.json.Bad { .. } => false }
+    if chat_jid.is_empty() {
+        return
+    }
+
+    let is_revoke = c.bool_or("is_revoke", false) catch { std.json.Bad { .. } => false }
+    if is_revoke {
+        let target_id = c.str_or("revoke_target_id", "") catch { std.json.Bad { .. } => "" }
+        if !target_id.is_empty() {
+            let _ = store.with_mutex { mut s =>
+                try s.mark_message_revoked(target_id, chat_jid, ts)
+            }
+        }
+        return
+    }
+
+    let is_edit = c.bool_or("is_edit", false) catch { std.json.Bad { .. } => false }
+    if is_edit {
+        let target_id = c.str_or("edit_target_id", "") catch { std.json.Bad { .. } => "" }
+        let edit_text = c.str_or("edit_text", "") catch { std.json.Bad { .. } => "" }
+        if !target_id.is_empty() {
+            let _ = store.with_mutex { mut s =>
+                try s.update_message_edit(target_id, chat_jid, edit_text, ts, is_from_me, sender)
+            }
+        }
+        return
+    }
+
+    let is_reaction = c.bool_or("is_reaction", false) catch { std.json.Bad { .. } => false }
+    if is_reaction {
+        if !forward_self && is_from_me {
+            return
+        }
+        let target_id = c.str_or("reaction_target_id", "") catch { std.json.Bad { .. } => "" }
+        let emoji = c.str_or("reaction_emoji", "") catch { std.json.Bad { .. } => "" }
+        let payload = build_reaction_webhook(sender, chat_jid, is_from_me, msg_id, target_id, emoji)
+        let _ = dispatch_message_webhook(wh_cfg, payload)
+        return
+    }
+
+    let push_name = c.str_or("push_name", "") catch { std.json.Bad { .. } => "" }
+    let chat_name = if !is_group_jid(chat_jid) && !is_from_me { push_name } else { "" }
+    let input = build_msg_input_from_cursor(c)
+    let content = input.content.clone()
+    let media_type = input.media_type.clone()
+    let filename = input.filename.clone()
+    let quoted_id = input.quoted_message_id.clone()
+    let _ = store.with_mutex { mut s =>
+        let _ = try s.store_chat(chat_jid, chat_name, ts)
+        try s.store_message(input)
+    }
+
+    if !forward_self && is_from_me {
+        return
+    }
+    if content.is_empty() && media_type.is_empty() {
+        return
+    }
+    let quoted_sender = c.str_or("quoted_sender_jid", "") catch { std.json.Bad { .. } => "" }
+    let quoted_content = c.str_or("quoted_content", "") catch { std.json.Bad { .. } => "" }
+    let mentions = cursor_str_array(c, "mentions")
+    let payload = if !media_type.is_empty() {
+        build_media_webhook(
+            sender,
+            content,
+            chat_jid,
+            is_from_me,
+            quoted_id,
+            quoted_sender,
+            quoted_content,
+            Option.None,
+            mentions,
+            msg_id,
+            media_type,
+            "",
+            filename,
+            "",
+        )
+    } else {
+        build_message_webhook(
+            sender,
+            content,
+            chat_jid,
+            is_from_me,
+            quoted_id,
+            quoted_sender,
+            quoted_content,
+            Option.None,
+            mentions,
+            msg_id,
+        )
+    }
+    let _ = dispatch_message_webhook(wh_cfg, payload)
+}
+
+priv fn ingest_history_sync_event(
+    c: std.json.Cursor,
+    store: std.sync.Shared<std.sync.Mutex<Store>>,
+) needs { std.sys.Fs } {
+    let _ = store.with_mutex { mut s =>
+        if (c.opt_field("chats") catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(chats) {
+            if (chats.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+                loop {
+                    let next = chats.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(ch) = next else { break }
+                    let jid = ch.str_or("jid", "") catch { std.json.Bad { .. } => "" }
+                    let name = ch.str_or("name", "") catch { std.json.Bad { .. } => "" }
+                    if !jid.is_empty() {
+                        let _ = try s.store_chat(jid, name, "")
+                    }
+                }
+            }
+        }
+        if (c.opt_field("messages") catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(msgs) {
+            if (msgs.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+                loop {
+                    let next = msgs.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(mc) = next else { break }
+                    let input = build_msg_input_from_cursor(mc)
+                    if !input.chat_jid.is_empty() && !input.id.is_empty() {
+                        let _ = try s.store_chat(input.chat_jid, "", input.timestamp)
+                        let _ = try s.store_message(input)
+                    }
+                }
+            }
+        }
+        Result<(), StoreError>.Ok(())
+    }
+}
+
+priv fn ingest_receipt_event(
+    c: std.json.Cursor,
+    store: std.sync.Shared<std.sync.Mutex<Store>>,
+) needs { std.sys.Fs } {
+    let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
+    let sender = c.str_or("sender", "") catch { std.json.Bad { .. } => "" }
+    let kind = c.str_or("receipt_type", "") catch { std.json.Bad { .. } => "" }
+    let ts = c.str_or("timestamp", "") catch { std.json.Bad { .. } => "" }
+    let is_self_read = c.bool_or("is_self_read", false) catch { std.json.Bad { .. } => false }
+    let ids = cursor_str_array(c, "message_ids")
+    if chat_jid.is_empty() {
+        return
+    }
+    let _ = store.with_mutex { mut s =>
+        for id in ids {
+            let _ = try s.store_receipt(chat_jid, sender, kind, id, ts)
+        }
+        if is_self_read && !ts.is_empty() {
+            let _ = try s.update_chat_last_read(chat_jid, ts)
+        }
+        Result<(), StoreError>.Ok(())
+    }
+}
+
+priv fn ingest_typing_event(
+    c: std.json.Cursor,
+    typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
+    wh_cfg: WebhookConfig,
+    now_ns: i64,
+) needs { http.Client } {
+    let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
+    let sender_jid = c.str_or("sender_jid", "") catch { std.json.Bad { .. } => "" }
+    let is_typing = c.bool_or("is_typing", false) catch { std.json.Bad { .. } => false }
+    let media = c.str_or("media", "") catch { std.json.Bad { .. } => "" }
+    if chat_jid.is_empty() || sender_jid.is_empty() {
+        return
+    }
+    let changed = typing.with_mutex { mut ts =>
+        ts.cleanup(now_ns)
+        ts.update(chat_jid, sender_jid, is_typing, media, now_ns)
+    }
+    if changed {
+        let payload = build_typing_webhook(chat_jid, sender_jid, is_typing, media, now_ns / 1_000_000_000)
+        let _ = dispatch_typing_webhook(wh_cfg, payload)
+    }
+}
+
+priv fn ingest_call_event(
+    c: std.json.Cursor,
+    store: std.sync.Shared<std.sync.Mutex<Store>>,
+) needs { std.sys.Fs } {
+    let call_id = c.str_or("call_id", "") catch { std.json.Bad { .. } => "" }
+    let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
+    if call_id.is_empty() || chat_jid.is_empty() {
+        return
+    }
+    let from_jid = c.str_or("from_jid", "") catch { std.json.Bad { .. } => "" }
+    let ts = c.str_or("timestamp", "") catch { std.json.Bad { .. } => "" }
+    let ev = c.str_or("event", "") catch { std.json.Bad { .. } => "" }
+    let call_type = c.str_or("call_type", "voice") catch { std.json.Bad { .. } => "voice" }
+    let is_group = c.bool_or("is_group", false) catch { std.json.Bad { .. } => false }
+    let reason = c.str_or("reason", "") catch { std.json.Bad { .. } => "" }
+    let (result, ended_at) = match ev {
+        "accept" => ("answered", ""),
+        "reject" => ("rejected", ts.clone()),
+        "terminate" => ("terminated", ts.clone()),
+        _ => ("missed", ""),
+    }
+    let _ = store.with_mutex { mut s =>
+        try s.store_call(StoreCallInput {
+            call_id,
+            chat_jid,
+            from_jid,
+            timestamp: ts,
+            is_from_me: false,
+            call_type,
+            is_group,
+            result,
+            ended_at,
+            reason,
+        })
+    }
+}
+
+priv fn ingest_group_info_event(
+    c: std.json.Cursor,
+    store: std.sync.Shared<std.sync.Mutex<Store>>,
+) needs { std.sys.Fs } {
+    let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
+    let name = c.str_or("name", "") catch { std.json.Bad { .. } => "" }
+    let ts = c.str_or("timestamp", "") catch { std.json.Bad { .. } => "" }
+    if !chat_jid.is_empty() && !name.is_empty() {
+        let _ = store.with_mutex { mut s =>
+            try s.store_chat(chat_jid, name, ts)
+        }
+    }
+}
+
+/// Processes a single normalized JSON event from `wa_engine_poll_event`.
+pub fn ingest_engine_event(
+    event_json: str,
+    store: std.sync.Shared<std.sync.Mutex<Store>>,
+    typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
+    wh_cfg: WebhookConfig,
+    forward_self: bool,
+    now_ns: i64,
+) needs { std.sys.Fs, http.Client } {
+    if event_json.trim().is_empty() {
+        return
+    }
+    let c = std.json.Cursor.new(std.bytes.of_str(event_json))
+    let ev_type = c.str_or("type", "") catch {
+        std.json.Bad { .. } => return,
+    }
+    match ev_type {
+        "message" => ingest_message_event(c, store, wh_cfg, forward_self),
+        "history_sync" => ingest_history_sync_event(c, store),
+        "receipt" => ingest_receipt_event(c, store),
+        "typing" => ingest_typing_event(c, typing, wh_cfg, now_ns),
+        "call" => ingest_call_event(c, store),
+        "group_info" => ingest_group_info_event(c, store),
+        _ => (),
+    }
+}
+
+/// Continuously polls `EngineBackend.poll_event` and ingests events until `stop` becomes true.
+pub fn run_event_loop(
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    store: std.sync.Shared<std.sync.Mutex<Store>>,
+    typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
+    wh_cfg: WebhookConfig,
+    forward_self: bool,
+) needs { EngineBackend, std.sys.Fs, std.sys.Clock, http.Client } {
+    loop {
+        if (stop.with { a => a.load(std.sync.Ordering.Acquire) }) {
+            break
+        }
+        if EngineBackend.poll_event(250) is .Some(ev) {
+            let now_ns = std.sys.Clock.wall().ns
+            ingest_engine_event(ev, store, typing, wh_cfg, forward_self, now_ns)
+        }
+    }
+}

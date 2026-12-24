@@ -1,0 +1,132 @@
+namespace whatsapp_mcp_blood
+
+test "live store and event ingestion end to end" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_live_store_")?
+        defer dir.close_quiet()
+        let db_path = dir.join("messages.db")?
+        let wa_path = dir.join("whatsapp.db")?
+
+        let st = open_and_migrate(db_path, wa_path)?
+        let store = std.sync.Shared.new_mutex(move st)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        let wh_disabled = WebhookConfig { enabled: false }
+
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            // Message event (with base64 media_key)
+            ingest_engine_event(
+                r#"{"type":"message","id":"M1","chat_jid":"447700900111@s.whatsapp.net","sender":"447700900111","push_name":"Alice","content":"Hello world","timestamp":"2026-12-24T10:00:00Z","is_from_me":false,"media_type":"image","filename":"pic.jpg","url":"https://example.invalid/pic.jpg","media_key":"AQID","file_sha256":"BAUG","file_enc_sha256":"BwgJ","file_length":123}"#,
+                store,
+                typing,
+                wh_disabled,
+                true,
+                1_766_570_400_000_000_000,
+            )
+            // Own message for edit/revoke verification
+            ingest_engine_event(
+                r#"{"type":"message","id":"M2","chat_jid":"447700900111@s.whatsapp.net","sender":"me","content":"Draft","timestamp":"2026-12-24T10:01:00Z","is_from_me":true}"#,
+                store,
+                typing,
+                wh_disabled,
+                true,
+                1_766_570_460_000_000_000,
+            )
+            // Receipt event
+            ingest_engine_event(
+                r#"{"type":"receipt","chat_jid":"447700900111@s.whatsapp.net","sender":"447700900111","receipt_type":"read","message_ids":["M2"],"timestamp":"2026-12-24T10:02:00Z","is_self_read":false}"#,
+                store,
+                typing,
+                wh_disabled,
+                true,
+                1_766_570_520_000_000_000,
+            )
+            // Typing event
+            ingest_engine_event(
+                r#"{"type":"typing","chat_jid":"447700900111@s.whatsapp.net","sender_jid":"447700900111@s.whatsapp.net","is_typing":true,"media":"text"}"#,
+                store,
+                typing,
+                wh_disabled,
+                true,
+                1_766_570_520_000_000_000,
+            )
+            // Call event
+            ingest_engine_event(
+                r#"{"type":"call","event":"offer","call_id":"C1","chat_jid":"447700900111@s.whatsapp.net","from_jid":"447700900111@s.whatsapp.net","timestamp":"2026-12-24T10:03:00Z","call_type":"voice","is_group":false}"#,
+                store,
+                typing,
+                wh_disabled,
+                true,
+                1_766_570_580_000_000_000,
+            )
+            // History sync event
+            ingest_engine_event(
+                r#"{"type":"history_sync","chats":[{"jid":"447700900222@s.whatsapp.net","name":"Bob"}],"messages":[{"id":"H1","chat_jid":"447700900222@s.whatsapp.net","sender":"447700900222","content":"Old msg","timestamp":"2026-12-23T09:00:00Z","is_from_me":false}]}"#,
+                store,
+                typing,
+                wh_disabled,
+                true,
+                1_766_570_600_000_000_000,
+            )
+        }
+
+        let active_typing = typing.with_mutex { ts => ts.get_for_chat("447700900111@s.whatsapp.net", 1_766_570_525_000_000_000) }
+        assert active_typing.len() == 1
+        assert active_typing[0].is_typing
+
+        let s_ref = store.share()
+        provide { LiveStore(s_ref), MockEngineConnected } {
+            let chats_json = StoreBackend.list_chats_json("{}")
+            assert chats_json.contains("Alice")
+            assert chats_json.contains("Bob")
+
+            let msgs_json = StoreBackend.list_messages_json(r#"{"chat_jid":"447700900111@s.whatsapp.net","limit":10}"#)
+            assert msgs_json.contains("Hello world")
+            assert msgs_json.contains("Draft")
+
+            assert StoreBackend.validate_mark_read("447700900111@s.whatsapp.net", "", r#"["M1"]"#).is_none()
+            assert StoreBackend.validate_mark_read("447700900111@s.whatsapp.net", "", r#"["M2"]"#).is_some()
+            assert StoreBackend.validate_mark_read("447700900111@s.whatsapp.net", "", r#"["MISSING"]"#).is_some()
+
+            let own = StoreBackend.get_own_message_json("M2", "447700900111@s.whatsapp.net")
+            assert own.is_some()
+            assert StoreBackend.get_own_message_json("M1", "447700900111@s.whatsapp.net").is_none()
+
+            StoreBackend.mark_message_edited("M2", "447700900111@s.whatsapp.net", "Edited", "2026-12-24T10:04:00Z")
+            let edited = StoreBackend.get_own_message_json("M2", "447700900111@s.whatsapp.net") ?? ""
+            assert edited.contains("Edited")
+
+            let media = StoreBackend.get_message_media_json("M1", "447700900111@s.whatsapp.net") ?? ""
+            assert media.contains("\"media_key\":\"AQID\"")
+
+            let oldest = StoreBackend.get_oldest_message_json("447700900111@s.whatsapp.net") ?? ""
+            assert oldest.contains("\"id\":\"M1\"")
+
+            let sender = StoreBackend.get_message_sender_json("447700900111@s.whatsapp.net", "M1") ?? ""
+            assert sender.contains("447700900111")
+
+            let receipts = StoreBackend.get_message_receipts_json("M2", "447700900111@s.whatsapp.net")
+            assert receipts.contains("read")
+
+            StoreBackend.mark_message_revoked("M2", "447700900111@s.whatsapp.net", "2026-12-24T10:05:00Z")
+            assert StoreBackend.get_own_message_json("M2", "447700900111@s.whatsapp.net").is_none()
+
+            let mcp_reply = handle_mcp_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_chats","arguments":{}}}"#, McpConfig {}) ?? ""
+            assert mcp_reply.contains("Alice")
+        }
+
+        release_store(move s_ref)
+        std.sync.Shared.release_mutex(move typing)
+        release_store(move store)
+    }
+}
+
+test "bridge route mapping covers core actions" {
+    assert bridge_route_for_action("send") == .Some("/send")
+    assert bridge_route_for_action("mark_read") == .Some("/mark-read")
+    assert bridge_route_for_action("react") == .Some("/react")
+    assert bridge_route_for_action("download") == .Some("/download")
+    assert bridge_route_for_action("group_create") == .Some("/group/create")
+    assert bridge_route_for_action("group_participants") == .Some("/group/participants")
+    assert bridge_route_for_action("group_name") == .Some("/group/name")
+    assert bridge_route_for_action("unknown_op") == .None
+}
