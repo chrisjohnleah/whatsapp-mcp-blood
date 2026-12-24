@@ -110,7 +110,9 @@ test "live store and event ingestion end to end" {
             StoreBackend.mark_message_revoked("M2", "447700900111@s.whatsapp.net", "2026-12-24T10:05:00Z")
             assert StoreBackend.get_own_message_json("M2", "447700900111@s.whatsapp.net").is_none()
 
-            let mcp_reply = handle_mcp_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_chats","arguments":{}}}"#, McpConfig {}) ?? ""
+            let mcp_reply = provide { std.sys.SystemProcess } {
+                handle_mcp_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_chats","arguments":{}}}"#, McpConfig {}) ?? ""
+            }
             assert mcp_reply.contains("Alice")
         }
 

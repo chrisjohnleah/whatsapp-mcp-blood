@@ -23,7 +23,7 @@ priv fn response_error_code(json: str) -> i64 {
 
 test "mcp initialize negotiates protocol version and returns serverInfo" {
     let cfg = McpConfig.default()
-    provide { MockEngineConnected, MockStore } {
+    provide { MockEngineConnected, MockStore, std.sys.SystemProcess } {
         let r24 = handle_mcp_line(
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
             cfg,
@@ -65,7 +65,7 @@ test "mcp initialize negotiates protocol version and returns serverInfo" {
 }
 
 test "mcp tools/list returns 22 default tools and 24 with opt-in" {
-    provide { MockEngineConnected, MockStore } {
+    provide { MockEngineConnected, MockStore, std.sys.SystemProcess } {
         let r22 = handle_mcp_line(
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}",
             McpConfig { allow_own_message_changes: false },
@@ -97,7 +97,7 @@ test "mcp tools/call dispatches read, write, and opt-in tools" {
     let engine_state = std.sync.Shared.new_mutex(MockEngineState.new())
     let check_state = std.sync.Shared.share(engine_state)
 
-    provide { MockEngine(engine_state), MockStore } {
+    provide { MockEngine(engine_state), MockStore, std.sys.SystemProcess } {
         let r_search = handle_mcp_line(
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search_contacts\",\"arguments\":{\"query\":\"Ali\"}}}",
             cfg,
@@ -167,7 +167,7 @@ test "mcp tools/call dispatches read, write, and opt-in tools" {
 
 test "mcp returns proper JSON-RPC error codes" {
     let cfg = McpConfig.default()
-    provide { MockEngineConnected, MockStore } {
+    provide { MockEngineConnected, MockStore, std.sys.SystemProcess } {
         let bad_json = handle_mcp_line("{not json", cfg)
         let .Some(bj) = bad_json else {
             assert false
@@ -203,7 +203,7 @@ test "mcp returns proper JSON-RPC error codes" {
 
 test "serve_mcp_stdio streams newline-delimited requests with zero stray stdout" {
     let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n"
-    provide { std.sys.Stdio.Capture, MockEngineConnected, MockStore } {
+    provide { std.sys.Stdio.Capture, MockEngineConnected, MockStore, std.sys.SystemProcess } {
         std.sys.Stdio.Capture.feed_text(input)
         serve_mcp_stdio(McpConfig.default()) catch {
             std.sys.IoError { .. } => {
@@ -219,5 +219,23 @@ test "serve_mcp_stdio streams newline-delimited requests with zero stray stdout"
         assert lines[0].contains("\"id\":1")
         assert lines[1].contains("\"id\":2")
         assert count_tools_in_response(lines[1]) == 22u64
+    }
+}
+
+test "mcp send_disabled blocks outbound writes but allows reads" {
+    let cfg = McpConfig { send_disabled: true }
+    provide { MockEngineConnected, MockStore, std.sys.SystemProcess } {
+        let r_send = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"send_message\",\"arguments\":{\"recipient\":\"12025551234\",\"message\":\"hi\"}}}",
+            cfg,
+        ) ?? ""
+        assert r_send.contains("WA_SEND_DISABLED")
+        assert r_send.contains("\"isError\":true")
+
+        let r_read = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_messages\",\"arguments\":{\"limit\":5}}}",
+            cfg,
+        ) ?? ""
+        assert r_read.contains("MSG1")
     }
 }
