@@ -2,7 +2,7 @@
 
 Single-binary drop-in replacement for [`whatsapp-mcp`](https://github.com/verygoodplugins/whatsapp-mcp) written in [Blood](https://blood-lang.org) `0.0.20` with a thin Go `whatsmeow` `c-archive` engine for WhatsApp's Signal E2EE and Noise/WebSocket transport.
 
-Replaces both the Go bridge (`whatsapp-bridge`) and the Python MCP server (`whatsapp-mcp-server` + `uv` + `.venv`) with one `24.44 MiB` binary. Keeps the existing `messages.db` and `whatsapp.db` files, so migrating from `lharries/whatsapp-mcp` or `verygoodplugins/whatsapp-mcp` requires no QR re-scan.
+Replaces both the Go bridge (`whatsapp-bridge`) and the Python MCP server (`whatsapp-mcp-server` + `uv` + `.venv`) with one `24.51 MiB` binary. Keeps the existing `messages.db` and `whatsapp.db` files, so migrating from `lharries/whatsapp-mcp` or `verygoodplugins/whatsapp-mcp` requires no QR re-scan.
 
 ## Benchmarks
 
@@ -12,9 +12,9 @@ Measured on `darwin/arm64` (Apple Silicon) using `python3 bench/run_bench.py` (`
 
 | Metric | `whatsapp-mcp-blood` | Baseline (`whatsapp-mcp`) | Delta |
 |---|---:|---:|---:|
-| Runtime disk footprint | **24.44 MiB** (single binary) | 89.67 MiB (Go 24.31 + Python `.venv` 65.36) | **3.67× smaller** |
-| MCP cold start (`initialize` + `tools/list`, 5-run p50) | **15.18 ms** (`serve --offline`) / **16.20 ms** (`mcp --offline`) | 410.95 ms (`.venv/bin/python`) / 349.12 ms (`uv run`) | **21.6–27.1× faster** |
-| Cold-start peak RSS | **19.20 MiB** (`mcp`) / **20.20 MiB** (`serve`) | 66.56 MiB (`.venv`) / 66.59 MiB (`uv run`) | **3.3–3.5× lower** |
+| Runtime disk footprint | **24.51 MiB** (single binary) | 89.67 MiB (Go 24.31 + Python `.venv` 65.36) | **3.66× smaller** |
+| MCP cold start (`initialize` + `tools/list`, 5-run p50) | **18.01 ms** (`serve --offline`) / **34.40 ms** (`mcp --offline`) | 262.47 ms (`.venv/bin/python`) / 383.01 ms (`uv run`) | **7.6–21.3× faster** |
+| Cold-start peak RSS | **19.05 MiB** (`mcp`) / **20.09 MiB** (`serve`) | 65.97 MiB (`.venv`) / 66.50 MiB (`uv run`) | **3.3–3.5× lower** |
 
 ### Warm MCP Stdio Tool Latency (30 trials, p50 / p95 / p99 in ms)
 
@@ -22,37 +22,37 @@ Measured on `darwin/arm64` (Apple Silicon) using `python3 bench/run_bench.py` (`
 
 | Tool | Blood (ms) | Python (ms) | Speedup |
 |---|---:|---:|---:|
-| `list_chats(limit=50)` | 1.84 / 2.00 / 2.03 | 3.73 / 7.49 / 14.53 | **2.0×** |
-| `list_messages(limit=50, include_context=False)` | 6.65 / 7.21 / 7.49 | 22.56 / 60.10 / 67.30 | **3.4×** |
-| `list_messages(query="invoice")` | 5.04 / 5.50 / 5.64 | 48.64 / 85.59 / 95.25 | **9.6×** |
-| `list_messages(query="café")`* | 8.95 / 9.50 / 9.58 | 14.20 / 21.57 / 27.87 | **1.6×** |
-| `search_contacts("Alice")` | 0.09 / 0.17 / 0.19 | 3.37 / 10.95 / 15.81 | **35.7×** |
-| `get_message_context(MSG005000, 5, 5)` | 5.42 / 5.76 / 5.82 | 10.66 / 38.35 / 50.05 | **2.0×** |
-| Loaded RSS | **38.47 MiB** | 71.91 MiB | **1.9× lower** |
+| `list_chats(limit=50)` | **0.32 / 0.45 / 0.46** | 4.66 / 48.22 / 76.49 | **14.6×** |
+| `list_messages(limit=50, include_context=False)` | **0.40 / 0.55 / 0.64** | 62.97 / 126.59 / 171.67 | **157.8×** |
+| `list_messages(query="invoice")` | **1.66 / 1.94 / 2.07** | 214.46 / 717.59 / 2011.40 | **128.8×** |
+| `list_messages(query="café")`* | **3.41 / 3.86 / 4.01** | 17.87 / 49.36 / 124.59 | **5.2×** |
+| `search_contacts("Alice")` | **0.18 / 0.48 / 0.70** | 5.48 / 69.01 / 153.90 | **30.1×** |
+| `get_message_context(MSG005000, 5, 5)` | **0.21 / 0.31 / 0.46** | 17.99 / 213.20 / 274.55 | **87.7×** |
+| Loaded RSS | **24.56 MiB** | 72.36 MiB | **2.9× lower** |
 
 #### 100,000 messages (`31.31 MiB` DB)
 
 | Tool | Blood (ms) | Python (ms) | Speedup |
 |---|---:|---:|---:|
-| `list_chats(limit=50)` | 17.68 / 19.30 / 20.77 | 4.01 / 33.57 / 106.71 | 0.2× |
-| `list_messages(limit=50, include_context=False)` | 66.42 / 69.56 / 69.64 | 86.29 / 125.37 / 129.47 | **1.3×** |
-| `list_messages(query="invoice")` | 47.59 / 50.52 / 57.69 | 76.98 / 130.49 / 140.60 | **1.6×** |
-| `list_messages(query="café")`* | 92.01 / 94.82 / 95.32 | 42.46 / 52.53 / 57.88 | 0.5× |
-| `search_contacts("Alice")` | 0.13 / 0.23 / 0.25 | 5.21 / 19.02 / 31.60 | **40.8×** |
-| `get_message_context(MSG050000, 5, 5)` | 66.63 / 70.25 / 70.76 | 16.38 / 63.14 / 117.13 | 0.2× |
-| Loaded RSS | 516.11 MiB | **72.14 MiB** | 0.1× |
+| `list_chats(limit=50)` | **0.31 / 0.42 / 0.46** | 4.73 / 70.44 / 178.87 | **15.0×** |
+| `list_messages(limit=50, include_context=False)` | **0.34 / 0.42 / 0.43** | 134.23 / 396.98 / 1365.73 | **390.3×** |
+| `list_messages(query="invoice")` | **2.28 / 2.67 / 2.74** | 92.79 / 279.57 / 457.90 | **40.7×** |
+| `list_messages(query="café")`* | **3.93 / 4.38 / 4.57** | 49.52 / 112.88 / 1237.32 | **12.6×** |
+| `search_contacts("Alice")` | **0.15 / 0.36 / 0.40** | 3.96 / 35.29 / 110.54 | **25.8×** |
+| `get_message_context(MSG050000, 5, 5)` | **0.17 / 0.23 / 0.28** | 14.37 / 241.85 / 302.31 | **84.6×** |
+| Loaded RSS | **26.84 MiB** | 72.58 MiB | **2.7× lower** |
 
 \* `list_messages(query="café")` uses full Unicode case folding in Blood (matching both `café` and `CAFÉ`), whereas Python relies on SQLite `LIKE`, which only folds ASCII.
 
-> **Known 100k scaling note:** Blood's pure-Blood `bsqlite` queries currently scale linearly with row count on `ORDER BY` joins and unindexed lookups (10k → 100k is ~10×), and loaded RSS grows to 516 MiB during repeated 100k-row scans (especially the unbounded Unicode query path). For databases under ~10k–30k rows, Blood is faster across every tool and uses roughly half the RAM; optimizing `bsqlite` index scans and streaming Unicode filtering is the main follow-up for large histories.
+> **100k scaling:** Indexed reads (`list_chats`, `list_messages`, `get_message_context`) stay flat at `0.17–0.34 ms` from 10k to 100k rows via single-table `bsqlite` trimmed index scans (`idx_messages_timestamp`, `idx_messages_chat_ts`, PK `id`), prepared per-chat lookups, and bounded keyset-batched streaming text search—keeping loaded RSS flat at `26.84 MiB` on 100k rows.
 
 ### HTTP Loopback Keep-Alive (c=1, 10k DB)
 
 | Endpoint | Blood `bridge --offline` | Go `whatsapp-bridge` (nodial ref)* |
 |---|---:|---:|
-| `GET /api/health` | 9,680 req/s (p50 92.3 µs, p95 185.6 µs, p99 233.6 µs) | 18,477 req/s (p50 48.3 µs, p99 127.0 µs) |
-| `GET /api/messages?limit=50` | 135 req/s (p50 7.32 ms, p95 8.18 ms, p99 8.52 ms) | 3,329 req/s (p50 279.5 µs, p99 579.0 µs) |
-| Idle / loaded RSS | 23.38 MiB | 20.50 MiB |
+| `GET /api/health` | 8,930 req/s (p50 100.3 µs, p95 203.7 µs, p99 338.2 µs) | 18,477 req/s (p50 48.3 µs, p99 127.0 µs) |
+| `GET /api/messages?limit=50` | **4,251 req/s** (p50 **203.3 µs**, p95 390.0 µs, p99 **485.3 µs**) | 3,329 req/s (p50 279.5 µs, p99 579.0 µs) |
+| Idle / loaded RSS | 21.34 MiB | 20.50 MiB |
 
 \* The shipped Go bridge binary always dials WhatsApp and opens `./store/*.db`, so Go HTTP numbers are reference figures measured earlier on the same machine against a nodial copy of `whatsapp-bridge` on a synthetic 10k-row WAL DB.
 

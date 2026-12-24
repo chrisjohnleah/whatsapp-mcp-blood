@@ -54,14 +54,46 @@ pub fn build_allowed_hosts(port: u16) -> Vec<str> {
     ]
 }
 
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+@inline
+priv fn ascii_eq_ci_trimmed(a: [u8], b: [u8]) -> bool {
+    let as_i: u64 = 0u64
+    let ae_i: u64 = a.len
+    while as_i < ae_i && is_ascii_ws(a[as_i]) { as_i += 1u64 }
+    while ae_i > as_i && is_ascii_ws(a[ae_i - 1u64]) { ae_i -= 1u64 }
+    let bs_i: u64 = 0u64
+    let be_i: u64 = b.len
+    while bs_i < be_i && is_ascii_ws(b[bs_i]) { bs_i += 1u64 }
+    while be_i > bs_i && is_ascii_ws(b[be_i - 1u64]) { be_i -= 1u64 }
+    let alen = ae_i - as_i
+    if alen == 0u64 || alen != be_i - bs_i {
+        return false
+    }
+    for i in 0..alen {
+        let ca = a[as_i + i]
+        let cb = b[bs_i + i]
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
 /// Exact, case-insensitive, trimmed Host header match against `allowed`.
 pub fn host_allowed(host: str, allowed: [str]) -> bool {
-    let h = std.text.ascii_lower_str(host.trim())
-    if h.is_empty() {
+    let hb: [u8] = host
+    if hb.len == 0u64 {
         return false
     }
     for entry in allowed {
-        if h == std.text.ascii_lower_str(entry.trim()) {
+        let eb: [u8] = entry
+        if ascii_eq_ci_trimmed(hb, eb) {
             return true
         }
     }
@@ -70,20 +102,27 @@ pub fn host_allowed(host: str, allowed: [str]) -> bool {
 
 /// Constant-time Bearer token check matching `whatsapp-bridge/auth.go`.
 pub fn check_bearer_token(auth_header: str, expected: str) -> bool {
-    if expected.is_empty() {
+    let exp_bytes: [u8] = expected
+    if exp_bytes.len == 0u64 {
         return false
     }
-    let prefix = "Bearer "
-    if !auth_header.starts_with(prefix) {
+    let ab: [u8] = auth_header
+    // "Bearer " = 7 bytes
+    if ab.len < 7u64
+        || ab[0] != 66u8 || ab[1] != 101u8 || ab[2] != 97u8
+        || ab[3] != 114u8 || ab[4] != 101u8 || ab[5] != 114u8 || ab[6] != 32u8
+    {
         return false
     }
-    let got = auth_header[prefix.len()..auth_header.len()].trim()
-    let got_bytes = std.bytes.of_str(got)
-    let exp_bytes = std.bytes.of_str(expected)
-    if got_bytes.len() != exp_bytes.len() {
+    let start: u64 = 7u64
+    let end: u64 = ab.len
+    while start < end && is_ascii_ws(ab[start]) { start += 1u64 }
+    while end > start && is_ascii_ws(ab[end - 1u64]) { end -= 1u64 }
+    let got_bytes = ab[start..end]
+    if got_bytes.len != exp_bytes.len {
         return false
     }
-    std.crypto.ct_eq(got_bytes.view_of(), exp_bytes.view_of())
+    std.crypto.ct_eq(got_bytes, exp_bytes)
 }
 
 /// Validates Host allow-list and Bearer auth header.
@@ -484,10 +523,17 @@ pub fn query_param(query: str, key: str) -> Option<str> {
 }
 
 priv fn handle_health(now_ns: i64) -> http.Response needs { EngineBackend } {
-    let connected = EngineBackend.is_connected()
-    let paired = EngineBackend.is_paired()
     let status_resp = EngineBackend.status()
-    let c = std.json.Cursor.new(std.bytes.of_str(status_resp.body))
+    let sb: [u8] = status_resp.body
+    let c = std.json.Cursor.new(sb)
+    let connected = match (c.opt_bool("connected") catch { std.json.Bad { .. } => Option<bool>.None }) {
+        .Some(v) => v,
+        .None => EngineBackend.is_connected(),
+    }
+    let paired = match (c.opt_bool("paired") catch { std.json.Bad { .. } => Option<bool>.None }) {
+        .Some(v) => v,
+        .None => EngineBackend.is_paired(),
+    }
     let state = c.str_or("state", if connected { "connected" } else { "disconnected" }) catch {
         std.json.Bad { .. } => if connected { "connected" } else { "disconnected" },
     }
@@ -1034,17 +1080,70 @@ pub layer RestExchange(
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let host = req.header("host") ?? ""
         let auth = req.header("authorization") ?? ""
-        let method = req.method()
-        let path = route_path_for_id(req.route_id())
-        let query = std.text.from_utf8_slice(req.query()) catch {
-            std.Malformed { .. } => "",
+        let auth_status = auth_check(host, auth, cfg.token, cfg.allowed_hosts.view_of())
+        if auth_status == 403u16 {
+            return http.Outcome.Reply(plain_error(403u16, "Forbidden: host not allowed"))
         }
-        let body = std.text.from_utf8_slice(req.body_bytes()) catch {
-            std.Malformed { .. } => "",
+        if auth_status == 401u16 {
+            return http.Outcome.Reply(
+                http.Response.text(401u16, "Unauthorized")
+                    .with_header("WWW-Authenticate", "Bearer realm=\"whatsapp-bridge\""),
+            )
         }
+        let route_id = req.route_id()
         let now_ns = std.sys.Clock.wall().ns
-        let res = typing.with_mutex { ts =>
-            handle_http_request(method, path, query, host, auth, body, now_ns, cfg, ts)
+        // Fast path for non-typing routes avoids locking the TypingStore mutex and
+        // avoids allocating query/body strings when empty.
+        if route_id == ROUTE_HEALTH {
+            return http.Outcome.Reply(handle_health(now_ns))
+        }
+        if route_id == ROUTE_CONNECTION {
+            return http.Outcome.Reply(handle_connection())
+        }
+        if route_id == ROUTE_MESSAGES {
+            let qbytes = req.query()
+            let query = if qbytes.len == 0u64 {
+                ""
+            } else {
+                std.text.from_utf8_slice(qbytes) catch { std.Malformed { .. } => "" }
+            }
+            return http.Outcome.Reply(handle_messages_get(query))
+        }
+        let method = req.method()
+        let path = route_path_for_id(route_id)
+        let qbytes = req.query()
+        let query = if qbytes.len == 0u64 {
+            ""
+        } else {
+            std.text.from_utf8_slice(qbytes) catch { std.Malformed { .. } => "" }
+        }
+        let bbytes = req.body_bytes()
+        let body = if bbytes.len == 0u64 {
+            ""
+        } else {
+            std.text.from_utf8_slice(bbytes) catch { std.Malformed { .. } => "" }
+        }
+        let res = if route_id == ROUTE_TYPING_GET {
+            typing.with_mutex { ts =>
+                handle_typing_get(query, now_ns, ts)
+            }
+        } else {
+            match (path, method) {
+                ("/api/connection/reconnect", .Post) => handle_connection_reconnect(),
+                ("/api/send", .Post) => handle_send(body),
+                ("/api/mark-read", .Post) => handle_mark_read(body, now_ns),
+                ("/api/react", .Post) => handle_react(body),
+                ("/api/download", .Post) => handle_download(body),
+                ("/api/typing", .Post) => handle_typing_post(body),
+                ("/api/history", .Post) => handle_history(body),
+                ("/api/edit", .Post) => handle_own_message(body, false, now_ns),
+                ("/api/revoke", .Post) => handle_own_message(body, true, now_ns),
+                ("/api/group-profile", .Post) => handle_group_profile(body),
+                ("/api/group/create", .Post) => handle_group_create(body),
+                ("/api/group/participants", .Post) => handle_group_participants(body),
+                ("/api/group/name", .Post) => handle_group_name(body),
+                _ => plain_error(404u16, "Not found"),
+            }
         }
         http.Outcome.Reply(move res)
     }

@@ -317,11 +317,13 @@ pub layer MockEngine(
     }
 }
 
+priv const MOCK_CONNECTED_STATUS_JSON: str = "{\"state\":\"connected\",\"connected\":true,\"paired\":true,\"message\":\"Connected to WhatsApp\",\"qrCode\":\"\",\"qrExpiresAt\":\"\",\"updatedAt\":\"2026-12-24T12:00:00Z\",\"lastError\":\"\"}"
+priv const MOCK_DISCONNECTED_STATUS_JSON: str = "{\"state\":\"disconnected\",\"connected\":false,\"paired\":true,\"message\":\"Disconnected from WhatsApp\",\"qrCode\":\"\",\"qrExpiresAt\":\"\",\"updatedAt\":\"2026-12-24T12:00:00Z\",\"lastError\":\"network offline\"}"
+
 /// Stateless connected mock `EngineBackend` for quick tests that don't inspect calls.
 pub layer MockEngineConnected: EngineBackend {
     fn status() -> EngineResponse {
-        let st = MockEngineState.new()
-        EngineResponse.success(st.snapshot_json())
+        EngineResponse { ok: true, body: MOCK_CONNECTED_STATUS_JSON.clone() }
     }
 
     fn call(action: str, _payload_json: str) -> EngineResponse {
@@ -344,8 +346,7 @@ pub layer MockEngineConnected: EngineBackend {
 /// Stateless disconnected mock `EngineBackend` for 503 health/offline tests.
 pub layer MockEngineDisconnected: EngineBackend {
     fn status() -> EngineResponse {
-        let st = MockEngineState.disconnected()
-        EngineResponse.success(st.snapshot_json())
+        EngineResponse { ok: true, body: MOCK_DISCONNECTED_STATUS_JSON.clone() }
     }
 
     fn call(action: str, _payload_json: str) -> EngineResponse {
