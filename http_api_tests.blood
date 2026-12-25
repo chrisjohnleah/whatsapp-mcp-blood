@@ -536,3 +536,30 @@ test "one refused group member is reported per person, not as a failed request" 
     }
     std.sync.Shared.release_mutex(move engine_state)
 }
+
+test "a send takes nulls, refuses a file as 403 and keeps media keys out of its reply" {
+    let cfg = test_cfg()
+    let auth = "Bearer secret-test-token-1234567890"
+    let typing = TypingStore.new()
+    let engine_state = std.sync.Shared.new_mutex(MockEngineState.new())
+    engine_state.with_mutex { mut st =>
+        st.canned.insert("send", parse_engine_response("{\"success\":true,\"message\":\"Sent\",\"id\":\"S1\",\"chat_jid\":\"440000000001@s.whatsapp.net\",\"media_type\":\"image\",\"media_key\":\"c2VjcmV0\",\"url\":\"https://example.invalid/f\"}"))
+    }
+    provide { MockEngine(engine_state), MockStore } {
+        let body = "{\"recipient\":\"440000000001\",\"message\":\"hi\",\"quoted_message_id\":null,\"media_path\":null}"
+        let r = handle_http_request(.Post, "/api/send", "", "127.0.0.1:8080", auth, body, test_now_ns(), cfg, typing)
+        assert r.status == 200u16
+        assert res_body(r).contains("\"id\":\"S1\"")
+        assert !res_body(r).contains("c2VjcmV0") && !res_body(r).contains("example.invalid")
+    }
+    engine_state.with_mutex { mut st =>
+        st.canned.insert("send", parse_engine_response("{\"success\":false,\"message\":\"outside the allowed folders\",\"blocked\":true}"))
+    }
+    provide { MockEngine(engine_state), MockStore } {
+        let body = "{\"recipient\":\"440000000001\",\"media_path\":\"/etc/hosts\"}"
+        let r = handle_http_request(.Post, "/api/send", "", "127.0.0.1:8080", auth, body, test_now_ns(), cfg, typing)
+        assert r.status == 403u16
+        assert res_body(r).contains("media_path rejected: outside the allowed folders")
+    }
+    std.sync.Shared.release_mutex(move engine_state)
+}

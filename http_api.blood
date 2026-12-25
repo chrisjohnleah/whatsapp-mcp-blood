@@ -609,8 +609,40 @@ pub fn fill_media_quote(mut req: SendMessageRequest) needs { StoreBackend } {
     }
 }
 
+/// Go read a `null` member as not given; this decoder refuses one, so drop them first.
+priv fn without_nulls(body: str) -> str {
+    let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => return body.clone() }
+    let .Object { keys, values } = v else { return body.clone() }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for i in 0..keys.len() {
+        if !std.json.Value.is_null(values[i].clone()) {
+            // The value was just parsed, so it cannot be refused here.
+            w.field_raw(keys[i], std.json.Value.encode(values[i].clone())) catch { std.json.Bad { .. } => return body.clone() }
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// The reply to a send, without the media link and keys: callers print replies to their logs.
+priv fn send_reply(engine_body: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(engine_body))
+    if (c.str_or("media_type", "") catch { std.json.Bad { .. } => "" }).is_empty() {
+        return engine_body.clone()
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("success", true)
+    for key in ["message", "id", "chat_jid", "sender", "timestamp"] {
+        w.field_str(key, c.str_or(key, "") catch { std.json.Bad { .. } => "" })
+    }
+    w.end_object()
+    w.finish()
+}
+
 priv fn handle_send(body: str) -> http.Response needs { EngineBackend, StoreBackend } {
-    let req = std.json.decode<SendMessageRequest>(body) catch {
+    let req = std.json.decode<SendMessageRequest>(without_nulls(body)) catch {
         std.json.Bad { .. } => return plain_error(400u16, "Invalid request format"),
     }
     if req.recipient.trim().is_empty() {
@@ -626,11 +658,15 @@ priv fn handle_send(body: str) -> http.Response needs { EngineBackend, StoreBack
     let resp = EngineBackend.call("send", std.json.encode(req))
     let sent = std.json.Cursor.new(std.bytes.of_str(resp.body))
     if !resp.ok || !(sent.bool_or("success", true) catch { std.json.Bad { .. } => true }) {
+        // A file outside the allowed folders is a refusal, not a fault.
+        if !req.media_path.is_empty() && (sent.bool_or("blocked", false) catch { std.json.Bad { .. } => false }) {
+            return json_status(403u16, false, "media_path rejected: ${engine_error_message(resp)}")
+        }
         return json_status(500u16, false, engine_error_message(resp))
     }
     // whatsmeow emits no event for a message this client sent itself, so it is saved here or never.
     StoreBackend.record_sent_message(resp.body, req.message, req.quoted_message_id)
-    json_response(200u16, resp.body)
+    json_response(200u16, send_reply(resp.body))
 }
 
 priv fn handle_mark_read(body: str, now_ns: i64) -> http.Response needs { EngineBackend, StoreBackend } {
