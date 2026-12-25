@@ -447,3 +447,28 @@ test "the send check refuses what the Go bridge refused, and nothing else" {
         assert !has_internal_protocol(ordinary)
     }
 }
+
+test "an action the engine refused is not reported as done" {
+    let cfg = test_cfg()
+    let auth = "Bearer secret-test-token-1234567890"
+    let typing = TypingStore.new()
+    let engine_state = std.sync.Shared.new_mutex(MockEngineState.new())
+    engine_state.with_mutex { mut st =>
+        for action in ["mark_read", "typing", "download", "react"] {
+            st.canned.insert(action.clone(), parse_engine_response("{\"success\":false,\"message\":\"refused by WhatsApp\"}"))
+        }
+    }
+    provide { MockEngine(engine_state), MockStore } {
+        for req in [
+            ("/api/mark-read", "{\"chat_jid\":\"440000000001@s.whatsapp.net\",\"message_ids\":[\"M1\"]}"),
+            ("/api/typing", "{\"recipient\":\"440000000001\",\"is_typing\":true}"),
+            ("/api/download", "{\"message_id\":\"M1\",\"chat_jid\":\"440000000001@s.whatsapp.net\"}"),
+            ("/api/react", "{\"recipient\":\"440000000001@s.whatsapp.net\",\"message_id\":\"M1\",\"emoji\":\"x\"}"),
+        ] {
+            let r = handle_http_request(.Post, req.0, "", "127.0.0.1:8080", auth, req.1, test_now_ns(), cfg, typing)
+            assert r.status == 500u16
+            assert res_body(r).contains("refused by WhatsApp")
+        }
+    }
+    std.sync.Shared.release_mutex(move engine_state)
+}

@@ -105,6 +105,13 @@ pub fn parse_engine_response(raw: str) -> EngineResponse {
     let ok_opt = c.opt_bool("ok") catch {
         std.json.Bad { .. } => return EngineResponse.error("invalid JSON from engine"),
     }
+    // Send, mark-read, download and typing report failure as "success": false.
+    let success = c.bool_or("success", true) catch {
+        std.json.Bad { .. } => true,
+    }
+    if !success {
+        return EngineResponse { ok: false, body: raw.clone() }
+    }
     match ok_opt {
         .Some(false) => EngineResponse { ok: false, body: raw.clone() },
         .Some(true) => EngineResponse { ok: true, body: raw.clone() },
