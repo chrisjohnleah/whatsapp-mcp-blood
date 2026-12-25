@@ -257,6 +257,16 @@ pub layer LiveStore(
         save_locked(store, w.finish())
     }
 
+    fn oldest_held_event() -> Option<str> {
+        let path = store.with_mutex { mut s => s.db_path.clone() }
+        oldest_held_time(path)
+    }
+
+    fn has_failed_events() -> bool {
+        let path = store.with_mutex { mut s => s.db_path.clone() }
+        has_failed_file(path)
+    }
+
     fn get_chat_timer_json(chat_jid: str) -> Option<str> {
         let res = store.with_mutex { mut s =>
             try s.chat_timer(chat_jid)

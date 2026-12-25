@@ -534,7 +534,7 @@ pub fn query_param(query: str, key: str) -> Option<str> {
     Option.None
 }
 
-priv fn handle_health(now_ns: i64) -> http.Response needs { EngineBackend } {
+priv fn handle_health(now_ns: i64) -> http.Response needs { EngineBackend, StoreBackend } {
     let status_resp = EngineBackend.status()
     let sb: [u8] = status_resp.body
     let c = std.json.Cursor.new(sb)
@@ -562,6 +562,12 @@ priv fn handle_health(now_ns: i64) -> http.Response needs { EngineBackend } {
     w.field_bool("paired", paired)
     w.field_str("message", msg)
     w.field_str("lastError", last_err)
+    // For whoever watches: a queue that has stopped moving, or events set aside. The status
+    // code still says only whether WhatsApp is connected.
+    let held_since = StoreBackend.oldest_held_event()
+    let held_ns = if held_since is .Some(t) { stored_time_ns(t) ?? now_ns } else { now_ns }
+    w.field_i64("pendingAgeSeconds", std.num.max((now_ns - held_ns) / 1_000_000_000, 0))
+    w.field_bool("failedEvents", StoreBackend.has_failed_events())
     w.end_object()
     json_response(http_status, w.finish())
 }

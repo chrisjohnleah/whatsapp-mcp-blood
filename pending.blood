@@ -156,6 +156,27 @@ pub fn merge_lid_identities_logged(mut s: Store) needs { std.sys.Fs, std.sys.Std
     }
 }
 
+/// The time on the oldest event still held, so that a queue that has stopped moving shows.
+pub fn oldest_held_time(db_path: str) -> Option<str> needs { std.sys.Fs } {
+    let path = pending_path(db_path)
+    if !file_exists(path) {
+        return .None
+    }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    for line in std.text.from_utf8_lossy(bytes.view_of()).split("\n") {
+        let c = std.json.Cursor.new(std.bytes.of_str(line))
+        let ts = c.str_or("timestamp", "") catch { std.json.Bad { .. } => "" }
+        if !ts.is_empty() {
+            return .Some(ts)
+        }
+    }
+    .None
+}
+
+pub fn has_failed_file(db_path: str) -> bool needs { std.sys.Fs } {
+    file_exists(failed_path(db_path))
+}
+
 /// `open_and_migrate`, waiting out another process's lock instead of failing start-up.
 pub fn open_store_waiting(db_path: str, whatsmeow_db_path: str) -> Store needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { StoreError } {
     let deadline = std.perf.now_ns() + OPEN_WAIT_NS

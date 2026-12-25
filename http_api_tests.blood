@@ -157,6 +157,10 @@ pub layer MockStore: StoreBackend {
 
     fn record_media_url(_message_id: str, _chat_jid: str, _url: str) {}
 
+    fn oldest_held_event() -> Option<str> { Option.None }
+
+    fn has_failed_events() -> bool { false }
+
     fn get_chat_timer_json(_chat_jid: str) -> Option<str> { Option.None }
 
     fn get_message_media_json(message_id: str, chat_jid: str) -> Option<str> {
