@@ -177,6 +177,19 @@ class Guards(unittest.TestCase):
         rows = db.execute("SELECT chat_jid, content, is_from_me FROM messages").fetchall()
         self.assertEqual(rows, [(GROUP, "text", 1)])
 
+    def test_serve_mode_fills_a_file_replys_quote(self):
+        db = sqlite3.connect(self.env["WHATSAPP_DB_PATH"])
+        self.addCleanup(db.close)
+        with db:
+            db.execute("INSERT INTO chats (jid) VALUES (?)", (GROUP,))
+            db.execute("INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me) "
+                       "VALUES ('IN1', ?, ?, 'their words', '2026-12-25 10:00:00+00:00', 0)", (GROUP, ONE[0]))
+        log = os.path.join(self.tmp, "sends.jsonl")
+        reply = {"recipient": GROUP, "media_path": "/nowhere/pic.jpg", "quoted_message_id": "IN1"}
+        self.call([("send_file", reply)], ("serve", "--offline"), WA_MOCK_SEND_LOG=log)
+        with open(log) as f:
+            self.assertEqual(json.loads(f.read())["quoted_content"], "their words")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

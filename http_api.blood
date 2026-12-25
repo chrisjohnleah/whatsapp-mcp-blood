@@ -567,6 +567,24 @@ priv fn handle_connection_reconnect() -> http.Response needs { EngineBackend } {
     json_no_store_response(200u16, resp.body)
 }
 
+/// As Go: a reply sent with a file or voice note shows the original's text, which callers seldom
+/// have, and is quoted as ours when the store says it is.
+pub fn fill_media_quote(mut req: SendMessageRequest) needs { StoreBackend } {
+    if req.media_path.is_empty() || req.quoted_message_id.is_empty() {
+        return
+    }
+    let chat = if req.recipient.contains("@") { req.recipient.clone() } else { "${req.recipient}@s.whatsapp.net" }
+    let .Some(found) = StoreBackend.get_message_sender_json(chat, req.quoted_message_id) else { return }
+    let c = std.json.Cursor.new(std.bytes.of_str(found))
+    if req.quoted_content.is_empty() {
+        req.quoted_content = c.str_or("content", "") catch { std.json.Bad { .. } => "" }
+    }
+    let sender = c.str_or("sender", "") catch { std.json.Bad { .. } => "" }
+    if req.quoted_sender_jid.is_empty() && !sender.is_empty() && (c.bool_or("is_from_me", false) catch { std.json.Bad { .. } => false }) {
+        req.quoted_sender_jid = if sender.contains("@") { sender } else { "$sender@s.whatsapp.net" }
+    }
+}
+
 priv fn handle_send(body: str) -> http.Response needs { EngineBackend, StoreBackend } {
     let req = std.json.decode<SendMessageRequest>(body) catch {
         std.json.Bad { .. } => return plain_error(400u16, "Invalid request format"),
@@ -580,6 +598,7 @@ priv fn handle_send(body: str) -> http.Response needs { EngineBackend, StoreBack
     if has_internal_protocol(req.message) {
         return json_status(403u16, false, "outbound blocked: internal protocol")
     }
+    fill_media_quote(mut req)
     let resp = EngineBackend.call("send", std.json.encode(req))
     let sent = std.json.Cursor.new(std.bytes.of_str(resp.body))
     if !resp.ok || !(sent.bool_or("success", true) catch { std.json.Bad { .. } => true }) {

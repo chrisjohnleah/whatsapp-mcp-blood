@@ -343,6 +343,7 @@ pub layer LiveStore(
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_str("sender", meta.sender)
+        w.field_str("content", meta.content)
         w.field_bool("is_from_me", meta.is_from_me)
         w.end_object()
         Option.Some(w.finish())

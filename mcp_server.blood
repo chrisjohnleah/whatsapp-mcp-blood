@@ -117,9 +117,17 @@ priv fn run_send_hook(
     }
 }
 
+priv fn quote_filled(payload: str) -> str needs { StoreBackend } {
+    let req = std.json.decode<SendMessageRequest>(payload) catch { std.json.Bad { .. } => return payload.clone() }
+    fill_media_quote(mut req)
+    std.json.encode(req)
+}
+
 /// Calls the engine and, in `serve` mode, saves what was done: whatsmeow emits no event for
 /// a change this client made itself.
-priv fn call_and_record(cfg: McpConfig, action: str, payload: str) -> EngineResponse needs { StoreBackend, EngineBackend } {
+priv fn call_and_record(cfg: McpConfig, action: str, args: str) -> EngineResponse needs { StoreBackend, EngineBackend } {
+    // The REST bridge fills a file reply's quote; in `serve` mode that falls to us.
+    let payload = if cfg.records_changes && action == "send" { quote_filled(args) } else { args }
     let resp = EngineBackend.call(action, payload)
     if !cfg.records_changes || !resp.ok {
         return resp
