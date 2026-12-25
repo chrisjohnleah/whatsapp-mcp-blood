@@ -1,0 +1,106 @@
+namespace whatsapp_mcp_blood
+
+// ============================================================
+// The engine `bridge --offline` runs against: no WhatsApp at all
+// ============================================================
+//
+// With no variables set it is `MockEngineConnected`. The variables let a test drive the
+// real bridge process: feed it events, slow its sends down and count them.
+
+@derive(Copy)
+pub struct OfflineOptions {
+    pub delay_ms: u64 = 0,
+}
+
+pub struct OfflineScript {
+    /// `WA_MOCK_EVENTS_DIR`: each file is one engine event, taken in name order and deleted.
+    pub events_dir: str = "",
+    /// `WA_MOCK_SEND_LOG`: one line per send the engine was asked to make.
+    pub send_log: str = "",
+    /// `WA_MOCK_DELAY_MS`: how long each send and download takes.
+    pub options: OfflineOptions = OfflineOptions {},
+}
+
+pub fn OfflineScript.from_env() -> OfflineScript needs { std.sys.Env } {
+    let delay = match std.sys.Env.var("WA_MOCK_DELAY_MS") {
+        .Some(v) => std.num.parse_u64(v.trim()) catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        },
+        .None => 0u64,
+    }
+    OfflineScript {
+        events_dir: std.sys.Env.var("WA_MOCK_EVENTS_DIR") ?? "",
+        send_log: std.sys.Env.var("WA_MOCK_SEND_LOG") ?? "",
+        options: OfflineOptions { delay_ms: delay },
+    }
+}
+
+priv fn offline_sent(payload_json: str) -> EngineResponse needs { std.sys.Clock } {
+    let c = std.json.Cursor.new(std.bytes.of_str(payload_json))
+    let recipient = c.str_or("recipient", "") catch { std.json.Bad { .. } => "" }
+    let now_ns = std.sys.Clock.wall().ns
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("success", true)
+    w.field_str("message", "Message sent")
+    w.field_str("id", "OFFLINE$now_ns")
+    w.field_str("chat_jid", recipient)
+    w.field_str("sender", "440000000000")
+    w.field_str("timestamp", format_ns_rfc3339(now_ns))
+    w.end_object()
+    EngineResponse.success(w.finish())
+}
+
+pub layer OfflineEngine(
+    events_dir: str,
+    send_log: str,
+    options: OfflineOptions,
+): EngineBackend needs { std.sys.Fs, std.sys.Clock } {
+    fn status() -> EngineResponse {
+        EngineResponse { ok: true, body: MOCK_CONNECTED_STATUS_JSON.clone() }
+    }
+
+    fn call(action: str, payload_json: str) -> EngineResponse {
+        if options.delay_ms > 0 && (action == "send" || action == "download") {
+            std.time.sleep(std.time.millis(options.delay_ms.to_i64()))
+        }
+        if action != "send" {
+            return default_mock_action_response(action, true)
+        }
+        if !send_log.is_empty() && !append_line(send_log, payload_json) {
+            return EngineResponse.error("cannot write the send log")
+        }
+        offline_sent(payload_json)
+    }
+
+    fn poll_event(timeout_ms: i32) -> Option<str> {
+        if !events_dir.is_empty() {
+            let entries = std.sys.Fs.list(events_dir) catch { std.sys.IoError { .. } => [] }
+            for entry in entries {
+                if !entry.name.ends_with(".json") {
+                    continue
+                }
+                let path = std.path.join(events_dir, entry.name)
+                let event = std.sys.Fs.read_text(path) catch {
+                    std.sys.IoError { .. } => continue,
+                    std.Malformed { .. } => continue,
+                }
+                let removed = try std.sys.Fs.remove_os(std.path.OsPath.from_str(path))
+                if removed.is_ok() {
+                    return Option.Some(event.trim())
+                }
+            }
+        }
+        std.time.sleep(std.time.millis(timeout_ms.to_i64()))
+        Option.None
+    }
+
+    fn is_connected() -> bool {
+        true
+    }
+
+    fn is_paired() -> bool {
+        true
+    }
+}

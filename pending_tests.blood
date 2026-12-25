@@ -1,0 +1,78 @@
+namespace whatsapp_mcp_blood
+
+priv fn message_json(id: str, content: str) -> str {
+    "{\"type\":\"message\",\"id\":\"$id\",\"chat_jid\":\"120363000000000001@g.us\",\"sender\":\"440000000001\",\"content\":\"$content\",\"timestamp\":\"2026-12-25T10:00:00Z\",\"is_from_me\":false}"
+}
+
+priv fn content_of(mut s: Store, id: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    match s.get_message_row_meta(id, "120363000000000001@g.us")? {
+        .Some(row) => row.content.clone(),
+        .None => "<no row>",
+    }
+}
+
+test "events a locked database refuses are held on disk and saved in order" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_pending_")?
+        defer dir.close_quiet()
+        let db_path = dir.join("messages.db")?
+        let wa_path = dir.join("whatsapp.db")?
+        let done: Option<bool> = try {
+            let s = open_and_migrate(db_path, wa_path)?
+            defer s.close()
+            s.set_busy_timeout_ms(20)
+
+            let other = bsqlite.Database.open_rw(db_path)?
+            defer bsqlite.Database.close(move other)
+            let _ = other.exec("BEGIN IMMEDIATE")?
+
+            save_event(mut s, message_json("A", "first"))
+            save_event(
+                mut s,
+                "{\"type\":\"message\",\"chat_jid\":\"120363000000000001@g.us\",\"sender\":\"440000000001\",\"is_edit\":true,\"edit_target_id\":\"A\",\"edit_text\":\"edited\",\"timestamp\":\"2026-12-25T10:01:00Z\"}",
+            )
+            assert std.sys.Fs.read_text(pending_path(db_path))?.contains("\"first\"")
+            // A lock is not a broken database: come straight back, keeping the file.
+            assert flush_pending(mut s)
+            assert std.sys.Fs.exists(pending_path(db_path))?
+
+            let _ = other.exec("COMMIT")?
+            assert flush_pending(mut s)
+            // The edit must follow the message it edits.
+            assert content_of(mut s, "A")? == "edited"
+            assert !std.sys.Fs.exists(pending_path(db_path))?
+            true
+        }
+        // None means something above failed rather than asserted.
+        assert done == .Some(true)
+    }
+}
+
+test "a row the database will never take is set aside and does not block the rest" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_refused_")?
+        defer dir.close_quiet()
+        let db_path = dir.join("messages.db")?
+        let wa_path = dir.join("whatsapp.db")?
+        let done: Option<bool> = try {
+            let first = open_and_migrate(db_path, wa_path)?
+            first.close()
+            let other = bsqlite.Database.open_rw(db_path)?
+            let made = try other.exec("CREATE TRIGGER no_bad BEFORE INSERT ON messages WHEN NEW.id = 'BAD' BEGIN SELECT RAISE(ABORT, 'nope'); END")
+            bsqlite.Database.close(move other)
+            let _ = made?
+
+            let s = open_and_migrate(db_path, wa_path)?
+            defer s.close()
+            save_event(mut s, message_json("BAD", "refused"))
+            save_event(mut s, message_json("GOOD", "kept"))
+            assert flush_pending(mut s)
+            assert content_of(mut s, "GOOD")? == "kept"
+            assert std.sys.Fs.read_text(failed_path(db_path))?.contains("refused")
+            assert !std.sys.Fs.exists(pending_path(db_path))?
+            true
+        }
+        // None means something above failed rather than asserted.
+        assert done == .Some(true)
+    }
+}

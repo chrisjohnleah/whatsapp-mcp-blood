@@ -24,7 +24,9 @@ import (
 	"rsc.io/qr"
 )
 
-const defaultEventQueueCap = 2048
+// Room for a long stall in the host (a slow webhook, a locked database): whatsmeow has
+// already acknowledged whatever is queued here, so a dropped entry is gone for good.
+const defaultEventQueueCap = 16384
 
 type EngineConfig struct {
 	WhatsAppDBPath    string   `json:"whatsapp_db_path"`
@@ -79,6 +81,10 @@ func (q *eventQueue) Push(item string) bool {
 		q.head = (q.head + 1) % q.cap
 		q.count--
 		q.dropped++
+		// stderr only: the host may be speaking JSON-RPC on stdout.
+		if q.dropped == 1 || q.dropped%100 == 0 {
+			fmt.Fprintf(os.Stderr, "wa_engine: event queue full, %d events LOST so far\n", q.dropped)
+		}
 	}
 	tail := (q.head + q.count) % q.cap
 	q.buf[tail] = item

@@ -199,9 +199,14 @@ pub layer LiveStore(
     }
 
     fn mark_chat_read(chat_jid: str, timestamp: str) {
-        let _ = store.with_mutex { mut s =>
-            try s.update_chat_last_read(chat_jid, timestamp)
-        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("type", "receipt")
+        w.field_str("chat_jid", chat_jid)
+        w.field_bool("is_self_read", true)
+        w.field_str("timestamp", timestamp)
+        w.end_object()
+        save_locked(store, w.finish())
     }
 
     fn get_own_message_json(message_id: str, chat_jid: str) -> Option<str> {
@@ -225,34 +230,57 @@ pub layer LiveStore(
     }
 
     fn mark_message_edited(message_id: str, chat_jid: str, new_text: str, edited_at: str) {
-        let _ = store.with_mutex { mut s =>
-            try s.update_message_edit(message_id, chat_jid, new_text, edited_at, true, "")
-        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("type", "message")
+        w.field_str("chat_jid", chat_jid)
+        w.field_bool("is_edit", true)
+        w.field_str("edit_target_id", message_id)
+        w.field_str("edit_text", new_text)
+        w.field_str("timestamp", edited_at)
+        w.field_bool("is_from_me", true)
+        w.end_object()
+        save_locked(store, w.finish())
     }
 
     fn mark_message_revoked(message_id: str, chat_jid: str, deleted_at: str) {
-        let _ = store.with_mutex { mut s =>
-            try s.mark_message_revoked(message_id, chat_jid, deleted_at)
-        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("type", "message")
+        w.field_str("chat_jid", chat_jid)
+        w.field_bool("is_revoke", true)
+        w.field_str("revoke_target_id", message_id)
+        w.field_str("timestamp", deleted_at)
+        w.end_object()
+        save_locked(store, w.finish())
     }
 
     fn record_sent_message(sent_json: str, content: str, quoted_message_id: str) {
         let c = std.json.Cursor.new(std.bytes.of_str(sent_json))
-        let input = build_msg_input_from_cursor(c)
-        if input.id.is_empty() || input.chat_jid.is_empty() {
+        let sent = build_msg_input_from_cursor(c)
+        if sent.id.is_empty() || sent.chat_jid.is_empty() {
             return
         }
-        input.content = content.clone()
-        input.quoted_message_id = quoted_message_id.clone()
-        input.is_from_me = true
-        let saved = store.with_mutex { mut s =>
-            // Empty name: keep whatever name the chat already has.
-            let _ = try s.store_chat(input.chat_jid, "", input.timestamp)
-            try s.store_message(input)
-        }
-        if saved is .Err(e) {
-            std.sys.Stdio.eprintln("whatsapp-mcp-blood: sent message ${input.id} was not saved: ${std.text.show(e)}")
-        }
+        // Written as an engine event, so a locked database holds it like any other.
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("type", "message")
+        w.field_str("id", sent.id)
+        w.field_str("chat_jid", sent.chat_jid)
+        w.field_str("sender", sent.sender)
+        w.field_str("content", content)
+        w.field_str("timestamp", sent.timestamp)
+        w.field_bool("is_from_me", true)
+        w.field_str("media_type", sent.media_type)
+        w.field_str("filename", sent.filename)
+        w.field_str("url", sent.url)
+        w.field_str("media_key", std.enc.base64_str(sent.media_key.view_of(), std.enc.Base64.Standard))
+        w.field_str("file_sha256", std.enc.base64_str(sent.file_sha256.view_of(), std.enc.Base64.Standard))
+        w.field_str("file_enc_sha256", std.enc.base64_str(sent.file_enc_sha256.view_of(), std.enc.Base64.Standard))
+        w.field_u64("file_length", sent.file_length)
+        w.field_str("quoted_message_id", quoted_message_id)
+        w.end_object()
+        save_locked(store, w.finish())
     }
 
     fn get_message_media_json(message_id: str, chat_jid: str) -> Option<str> {
@@ -645,49 +673,24 @@ priv fn build_msg_input_from_cursor(c: std.json.Cursor) -> StoreMessageInput {
     }
 }
 
-priv fn ingest_message_event(
+/// The webhook half of a message event. It fires whether or not the row could be saved.
+priv fn notify_message_event(
     c: std.json.Cursor,
-    store: std.sync.Shared<std.sync.Mutex<Store>>,
     wh_cfg: WebhookConfig,
     forward_self: bool,
-) needs { std.sys.Fs, http.Client } {
+) needs { http.Client } {
     let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
     let msg_id = c.str_or("id", "") catch { std.json.Bad { .. } => "" }
-    let ts = c.str_or("timestamp", "") catch { std.json.Bad { .. } => "" }
     let sender = c.str_or("sender", "") catch { std.json.Bad { .. } => "" }
     let is_from_me = c.bool_or("is_from_me", false) catch { std.json.Bad { .. } => false }
-    if chat_jid.is_empty() {
-        return
-    }
-
     let is_revoke = c.bool_or("is_revoke", false) catch { std.json.Bad { .. } => false }
-    if is_revoke {
-        let target_id = c.str_or("revoke_target_id", "") catch { std.json.Bad { .. } => "" }
-        if !target_id.is_empty() {
-            let _ = store.with_mutex { mut s =>
-                try s.mark_message_revoked(target_id, chat_jid, ts)
-            }
-        }
-        return
-    }
-
     let is_edit = c.bool_or("is_edit", false) catch { std.json.Bad { .. } => false }
-    if is_edit {
-        let target_id = c.str_or("edit_target_id", "") catch { std.json.Bad { .. } => "" }
-        let edit_text = c.str_or("edit_text", "") catch { std.json.Bad { .. } => "" }
-        if !target_id.is_empty() {
-            let _ = store.with_mutex { mut s =>
-                try s.update_message_edit(target_id, chat_jid, edit_text, ts, is_from_me, sender)
-            }
-        }
+    if chat_jid.is_empty() || is_revoke || is_edit || (!forward_self && is_from_me) {
         return
     }
 
     let is_reaction = c.bool_or("is_reaction", false) catch { std.json.Bad { .. } => false }
     if is_reaction {
-        if !forward_self && is_from_me {
-            return
-        }
         let target_id = c.str_or("reaction_target_id", "") catch { std.json.Bad { .. } => "" }
         let emoji = c.str_or("reaction_emoji", "") catch { std.json.Bad { .. } => "" }
         let payload = build_reaction_webhook(sender, chat_jid, is_from_me, msg_id, target_id, emoji)
@@ -695,21 +698,11 @@ priv fn ingest_message_event(
         return
     }
 
-    let push_name = c.str_or("push_name", "") catch { std.json.Bad { .. } => "" }
-    let chat_name = if !is_group_jid(chat_jid) && !is_from_me { push_name } else { "" }
     let input = build_msg_input_from_cursor(c)
     let content = input.content.clone()
     let media_type = input.media_type.clone()
     let filename = input.filename.clone()
     let quoted_id = input.quoted_message_id.clone()
-    let _ = store.with_mutex { mut s =>
-        let _ = try s.store_chat(chat_jid, chat_name, ts)
-        try s.store_message(input)
-    }
-
-    if !forward_self && is_from_me {
-        return
-    }
     if content.is_empty() && media_type.is_empty() {
         return
     }
@@ -750,45 +743,75 @@ priv fn ingest_message_event(
     let _ = dispatch_message_webhook(wh_cfg, payload)
 }
 
-priv fn ingest_history_sync_event(
-    c: std.json.Cursor,
-    store: std.sync.Shared<std.sync.Mutex<Store>>,
-) needs { std.sys.Fs } {
-    let _ = store.with_mutex { mut s =>
-        if (c.opt_field("chats") catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(chats) {
-            if (chats.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
-                loop {
-                    let next = chats.next_elem() catch { std.json.Bad { .. } => break }
-                    let .Some(ch) = next else { break }
-                    let jid = ch.str_or("jid", "") catch { std.json.Bad { .. } => "" }
-                    let name = ch.str_or("name", "") catch { std.json.Bad { .. } => "" }
-                    if !jid.is_empty() {
-                        let _ = try s.store_chat(jid, name, "")
-                    }
+priv fn apply_message(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
+    let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
+    if chat_jid.is_empty() {
+        return
+    }
+    let ts = c.str_or("timestamp", "") catch { std.json.Bad { .. } => "" }
+    let sender = c.str_or("sender", "") catch { std.json.Bad { .. } => "" }
+    let is_from_me = c.bool_or("is_from_me", false) catch { std.json.Bad { .. } => false }
+
+    let is_revoke = c.bool_or("is_revoke", false) catch { std.json.Bad { .. } => false }
+    if is_revoke {
+        let target_id = c.str_or("revoke_target_id", "") catch { std.json.Bad { .. } => "" }
+        if !target_id.is_empty() {
+            s.mark_message_revoked(target_id, chat_jid, ts)?
+        }
+        return
+    }
+
+    let is_edit = c.bool_or("is_edit", false) catch { std.json.Bad { .. } => false }
+    if is_edit {
+        let target_id = c.str_or("edit_target_id", "") catch { std.json.Bad { .. } => "" }
+        let edit_text = c.str_or("edit_text", "") catch { std.json.Bad { .. } => "" }
+        if !target_id.is_empty() {
+            let _ = s.update_message_edit(target_id, chat_jid, edit_text, ts, is_from_me, sender)?
+        }
+        return
+    }
+
+    if c.bool_or("is_reaction", false) catch { std.json.Bad { .. } => false } {
+        return
+    }
+
+    let push_name = c.str_or("push_name", "") catch { std.json.Bad { .. } => "" }
+    let chat_name = if !is_group_jid(chat_jid) && !is_from_me { push_name } else { "" }
+    let input = build_msg_input_from_cursor(c)
+    s.store_chat(chat_jid, chat_name, ts)?
+    s.store_message(input)?
+}
+
+priv fn apply_history_sync(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
+    if (c.opt_field("chats") catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(chats) {
+        if (chats.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+            loop {
+                let next = chats.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(ch) = next else { break }
+                let jid = ch.str_or("jid", "") catch { std.json.Bad { .. } => "" }
+                let name = ch.str_or("name", "") catch { std.json.Bad { .. } => "" }
+                if !jid.is_empty() {
+                    s.store_chat(jid, name, "")?
                 }
             }
         }
-        if (c.opt_field("messages") catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(msgs) {
-            if (msgs.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
-                loop {
-                    let next = msgs.next_elem() catch { std.json.Bad { .. } => break }
-                    let .Some(mc) = next else { break }
-                    let input = build_msg_input_from_cursor(mc)
-                    if !input.chat_jid.is_empty() && !input.id.is_empty() {
-                        let _ = try s.store_chat(input.chat_jid, "", input.timestamp)
-                        let _ = try s.store_message(input)
-                    }
+    }
+    if (c.opt_field("messages") catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(msgs) {
+        if (msgs.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+            loop {
+                let next = msgs.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(mc) = next else { break }
+                let input = build_msg_input_from_cursor(mc)
+                if !input.chat_jid.is_empty() && !input.id.is_empty() {
+                    s.store_chat(input.chat_jid, "", input.timestamp)?
+                    s.store_message(input)?
                 }
             }
         }
-        Result<(), StoreError>.Ok(())
     }
 }
 
-priv fn ingest_receipt_event(
-    c: std.json.Cursor,
-    store: std.sync.Shared<std.sync.Mutex<Store>>,
-) needs { std.sys.Fs } {
+priv fn apply_receipt(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
     let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
     let sender = c.str_or("sender", "") catch { std.json.Bad { .. } => "" }
     let kind = c.str_or("receipt_type", "") catch { std.json.Bad { .. } => "" }
@@ -798,14 +821,11 @@ priv fn ingest_receipt_event(
     if chat_jid.is_empty() {
         return
     }
-    let _ = store.with_mutex { mut s =>
-        for id in ids {
-            let _ = try s.store_receipt(chat_jid, sender, kind, id, ts)
-        }
-        if is_self_read && !ts.is_empty() {
-            let _ = try s.update_chat_last_read(chat_jid, ts)
-        }
-        Result<(), StoreError>.Ok(())
+    for id in ids {
+        s.store_receipt(chat_jid, sender, kind, id, ts)?
+    }
+    if is_self_read && !ts.is_empty() {
+        s.update_chat_last_read(chat_jid, ts)?
     }
 }
 
@@ -832,10 +852,7 @@ priv fn ingest_typing_event(
     }
 }
 
-priv fn ingest_call_event(
-    c: std.json.Cursor,
-    store: std.sync.Shared<std.sync.Mutex<Store>>,
-) needs { std.sys.Fs } {
+priv fn apply_call(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
     let call_id = c.str_or("call_id", "") catch { std.json.Bad { .. } => "" }
     let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
     if call_id.is_empty() || chat_jid.is_empty() {
@@ -853,34 +870,47 @@ priv fn ingest_call_event(
         "terminate" => ("terminated", ts.clone()),
         _ => ("missed", ""),
     }
-    let _ = store.with_mutex { mut s =>
-        try s.store_call(StoreCallInput {
-            call_id,
-            chat_jid,
-            from_jid,
-            timestamp: ts,
-            is_from_me: false,
-            call_type,
-            is_group,
-            result,
-            ended_at,
-            reason,
-        })
-    }
+    s.store_call(StoreCallInput {
+        call_id,
+        chat_jid,
+        from_jid,
+        timestamp: ts,
+        is_from_me: false,
+        call_type,
+        is_group,
+        result,
+        ended_at,
+        reason,
+    })?
 }
 
-priv fn ingest_group_info_event(
-    c: std.json.Cursor,
-    store: std.sync.Shared<std.sync.Mutex<Store>>,
-) needs { std.sys.Fs } {
+priv fn apply_group_info(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
     let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
     let name = c.str_or("name", "") catch { std.json.Bad { .. } => "" }
     let ts = c.str_or("timestamp", "") catch { std.json.Bad { .. } => "" }
     if !chat_jid.is_empty() && !name.is_empty() {
-        let _ = store.with_mutex { mut s =>
-            try s.store_chat(chat_jid, name, ts)
-        }
+        s.store_chat(chat_jid, name, ts)?
     }
+}
+
+/// The database half of one engine event. Safe to run twice on the same event.
+pub fn apply_event(mut s: Store, event_json: str) needs { std.sys.Fs } fails { StoreError } {
+    let c = std.json.Cursor.new(std.bytes.of_str(event_json))
+    let ev_type = c.str_or("type", "") catch {
+        std.json.Bad { .. } => return,
+    }
+    match ev_type {
+        "message" => apply_message(mut s, c)?,
+        "history_sync" => apply_history_sync(mut s, c)?,
+        "receipt" => apply_receipt(mut s, c)?,
+        "call" => apply_call(mut s, c)?,
+        "group_info" => apply_group_info(mut s, c)?,
+        _ => (),
+    }
+}
+
+priv fn save_locked(store: std.sync.Shared<std.sync.Mutex<Store>>, event_json: str) needs { std.sys.Fs, std.sys.Stdio } {
+    store.with_mutex { mut s => save_event(mut s, event_json) }
 }
 
 /// Processes a single normalized JSON event from `wa_engine_poll_event`.
@@ -891,7 +921,7 @@ pub fn ingest_engine_event(
     wh_cfg: WebhookConfig,
     forward_self: bool,
     now_ns: i64,
-) needs { std.sys.Fs, http.Client } {
+) needs { std.sys.Fs, std.sys.Stdio, http.Client } {
     if event_json.trim().is_empty() {
         return
     }
@@ -900,12 +930,12 @@ pub fn ingest_engine_event(
         std.json.Bad { .. } => return,
     }
     match ev_type {
-        "message" => ingest_message_event(c, store, wh_cfg, forward_self),
-        "history_sync" => ingest_history_sync_event(c, store),
-        "receipt" => ingest_receipt_event(c, store),
+        "message" => {
+            save_locked(store, event_json)
+            notify_message_event(c, wh_cfg, forward_self)
+        },
+        "history_sync" | "receipt" | "call" | "group_info" => save_locked(store, event_json),
         "typing" => ingest_typing_event(c, typing, wh_cfg, now_ns),
-        "call" => ingest_call_event(c, store),
-        "group_info" => ingest_group_info_event(c, store),
         _ => (),
     }
 }
@@ -917,10 +947,16 @@ pub fn run_event_loop(
     typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
     wh_cfg: WebhookConfig,
     forward_self: bool,
-) needs { EngineBackend, std.sys.Fs, std.sys.Clock, http.Client } {
+) needs { EngineBackend, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
+    // Zero, so events held by an earlier run are saved straight away.
+    let next_flush: u64 = 0
     loop {
         if (stop.with { a => a.load(std.sync.Ordering.Acquire) }) {
             break
+        }
+        if std.perf.now_ns() >= next_flush {
+            let healthy = store.with_mutex { mut s => flush_pending(mut s) }
+            next_flush = std.perf.now_ns() + if healthy { 1_000_000_000 } else { 5_000_000_000 }
         }
         if EngineBackend.poll_event(250) is .Some(ev) {
             let now_ns = std.sys.Clock.wall().ns

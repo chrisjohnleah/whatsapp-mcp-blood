@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -156,6 +158,32 @@ func TestSendRejectsOutsideMediaAndInternalProtocolOffline(t *testing.T) {
 	_ = json.Unmarshal([]byte(raw2), &resp)
 	if resp["success"] != false || resp["blocked"] != true {
 		t.Fatalf("expected blocked internal protocol, got %v", resp)
+	}
+}
+
+func TestEventQueueOverflowIsLoggedAndHoldsALongStall(t *testing.T) {
+	old := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	q := newEventQueue(1)
+	q.Push("a")
+	q.Push("b")
+	os.Stderr = old
+	_ = w.Close()
+	logged, _ := io.ReadAll(r)
+	if !strings.Contains(string(logged), "event queue full, 1 events LOST") {
+		t.Fatalf("a drop was silent: %q", logged)
+	}
+
+	big := newEventQueue(0)
+	for i := 0; i < 10000; i++ {
+		big.Push("x")
+	}
+	if big.Dropped() != 0 {
+		t.Fatalf("10000 queued events dropped %d", big.Dropped())
 	}
 }
 

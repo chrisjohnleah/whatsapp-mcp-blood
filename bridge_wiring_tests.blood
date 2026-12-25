@@ -1,7 +1,7 @@
 namespace whatsapp_mcp_blood
 
 test "live store and event ingestion end to end" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("wa_live_store_")?
         defer dir.close_quiet()
         let db_path = dir.join("messages.db")?

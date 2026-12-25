@@ -1,0 +1,130 @@
+namespace whatsapp_mcp_blood
+
+// ============================================================
+// Writes messages.db will not take yet
+// ============================================================
+//
+// WhatsApp has already been told we have an event, so a failed write must not lose it.
+// The event is held on disk, one JSON line each, and saved in order later. While any are
+// held, new ones join the queue, so an edit can never overtake the message it edits.
+
+/// How long start-up waits for another process's lock before giving up.
+pub const OPEN_WAIT_NS: u64 = 60_000_000_000
+
+/// Events waiting to be saved.
+pub fn pending_path(db_path: str) -> str {
+    "$db_path.pending"
+}
+
+/// Events the database refused for a reason other than a lock. Nothing deletes this file.
+pub fn failed_path(db_path: str) -> str {
+    "$db_path.failed"
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+/// Appends one line to a file only its owner can read.
+priv fn append_line(path: str, line: str) -> bool needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    // The leading newline walls off a half-written line left by a crash.
+    buf.push_str("\n")
+    buf.push_str(line)
+    buf.push_str("\n")
+    let done = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+        let written = try std.sys.Fs.write_all(fd, buf.view_of())
+        std.sys.Fs.close_quiet(move fd)
+        written?
+    }
+    done.is_ok()
+}
+
+/// Saves one engine event, or holds it when the database will not take it. Call with the
+/// store lock held, so that events are saved in the order they came.
+pub fn save_event(mut s: Store, event_json: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let path = pending_path(s.db_path)
+    if !file_exists(path) {
+        let .Err(e) = try apply_event(mut s, event_json) else { return }
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: event not saved (${std.text.show(e)}); holding events in $path")
+    }
+    if !append_line(path, event_json) {
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: EVENT LOST: the database refused it and $path cannot be written")
+    }
+}
+
+/// Saving an event twice is harmless, so a replay that stops half way simply starts over.
+/// Stops at the first error that another try might get past, and returns it.
+priv fn replay_events(mut s: Store, text: str) -> Option<StoreError> needs { std.sys.Fs, std.sys.Stdio } {
+    let saved: u64 = 0
+    for line in text.split("\n") {
+        if line.is_empty() {
+            continue
+        }
+        let .Err(e) = try apply_event(mut s, line) else {
+            saved += 1
+            continue
+        }
+        if !(e is .Rejected) {
+            return .Some(e)
+        }
+        // Waiting will not fix this one: set it aside so it cannot block the rest.
+        let kept = append_line(failed_path(s.db_path), line)
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: held event refused (${std.text.show(e)}); set aside: $kept")
+        if !kept {
+            return .Some(e)
+        }
+    }
+    std.sys.Stdio.eprintln("whatsapp-mcp-blood: saved $saved held events")
+    .None
+}
+
+/// Saves the held events, oldest first; cheap when there are none. `false` means the database
+/// is broken rather than locked, so there is no point coming straight back.
+pub fn flush_pending(mut s: Store) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let path = pending_path(s.db_path)
+    if !file_exists(path) {
+        return true
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("whatsapp-mcp-blood: cannot read held events in $path")
+            return false
+        },
+    }
+    // The caller comes back shortly, so do not sit on the store lock waiting.
+    s.set_busy_timeout_ms(250)
+    let stopped = replay_events(mut s, std.text.from_utf8_lossy(bytes.view_of()))
+    s.set_busy_timeout_ms(STORE_BUSY_TIMEOUT_MS)
+    if stopped is .Some(e) {
+        if e is .Busy {
+            return true
+        }
+        let reopened = try s.reopen()
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: still holding events (${std.text.show(e)}); reopened the database: ${reopened.is_ok()}")
+        return false
+    }
+    let removed = try std.sys.Fs.remove_os(std.path.OsPath.from_str(path))
+    if removed.is_err() {
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: saved the held events but cannot remove $path")
+    }
+    true
+}
+
+/// `open_and_migrate`, waiting out another process's lock instead of failing start-up.
+pub fn open_store_waiting(db_path: str, whatsmeow_db_path: str) -> Store needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { StoreError } {
+    let deadline = std.perf.now_ns() + OPEN_WAIT_NS
+    loop {
+        match move (try open_and_migrate(db_path, whatsmeow_db_path)) {
+            .Ok(st) => return move st,
+            .Err(e) => {
+                if !(e is .Busy) || std.perf.now_ns() >= deadline {
+                    fail e
+                }
+                std.sys.Stdio.eprintln("whatsapp-mcp-blood: database busy at start-up, retrying (${std.text.show(e)})")
+                std.time.sleep(std.time.millis(500))
+            },
+        }
+    }
+}

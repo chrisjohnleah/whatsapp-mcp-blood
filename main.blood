@@ -76,7 +76,7 @@ priv fn run_bridge_mode(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, 
             return 1u8
         },
     }
-    let st = open_and_migrate(cfg.db_path, cfg.whatsmeow_db_path) catch {
+    let st = open_store_waiting(cfg.db_path, cfg.whatsmeow_db_path) catch {
         e => {
             std.sys.Stdio.eprintln("whatsapp-mcp-blood: failed to open store: ${std.text.show(e)}")
             return 1u8
@@ -86,19 +86,86 @@ priv fn run_bridge_mode(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, 
     let typing = std.sync.Shared.new_mutex(TypingStore.new())
     let api_cfg = ApiConfig.new(token_res.token, cfg.bridge_port)
     let wh_cfg = WebhookConfig {
-        enabled: cfg.webhook_enabled,
+        // Offline, only a webhook the caller named gets anything: never the live default.
+        enabled: cfg.webhook_enabled && (!offline || cfg.webhook_url_explicit),
         url: cfg.webhook_url.clone(),
         explicit_url: cfg.webhook_url_explicit,
         auth_token: token_res.token.clone(),
     }
 
-    if offline {
-        std.sys.Stdio.eprintln("whatsapp-mcp-blood bridge: listening on 127.0.0.1:${cfg.bridge_port} (offline mock)")
-        let s_api = store.share()
-        let t_api = typing.share()
-        let res: Result<(), str> = provide {
+    let note = if offline { " (offline mock)" } else { "" }
+    if !offline {
+        let init_resp = native_engine_init(make_engine_init_config(cfg))
+        if !init_resp.ok {
+            std.sys.Stdio.eprintln("whatsapp-mcp-blood: wa_engine_init failed: ${engine_error_message(init_resp)}")
+            std.sync.Shared.release_mutex(move typing)
+            release_store(move store)
+            return 1u8
+        }
+        let start_resp = native_engine_start()
+        if !start_resp.ok {
+            std.sys.Stdio.eprintln("whatsapp-mcp-blood: wa_engine_start failed: ${engine_error_message(start_resp)}")
+            let _ = native_engine_stop()
+            std.sync.Shared.release_mutex(move typing)
+            release_store(move store)
+            return 1u8
+        }
+    }
+
+    std.sys.Stdio.eprintln("whatsapp-mcp-blood bridge: listening on 127.0.0.1:${cfg.bridge_port}$note")
+    let client_cfg = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+    let api_res = provide { http.ClientFetch(client_cfg) } {
+        let s_run = store.share()
+        let t_run = typing.share()
+        if offline {
+            let script = OfflineScript.from_env()
+            provide { OfflineEngine(script.events_dir.clone(), script.send_log.clone(), script.options) } {
+                serve_bridge(api_cfg, wh_cfg, cfg.forward_self, move s_run, move t_run)
+            }
+        } else {
+            provide { NativeWaEngine } {
+                serve_bridge(api_cfg, wh_cfg, cfg.forward_self, move s_run, move t_run)
+            }
+        }
+    }
+
+    if !offline {
+        let _ = native_engine_stop()
+    }
+    std.sync.Shared.release_mutex(move typing)
+    release_store(move store)
+    match api_res {
+        .Ok(()) => 0u8,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("whatsapp-mcp-blood bridge error: $e")
+            1u8
+        },
+    }
+}
+
+/// Runs the event loop beside the REST server, whichever engine is wired.
+priv fn serve_bridge(
+    api_cfg: ApiConfig,
+    wh_cfg: WebhookConfig,
+    forward_self: bool,
+    move store: std.sync.Shared<std.sync.Mutex<Store>>,
+    move typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
+) -> Result<(), str> needs { EngineBackend, std.sys.Host, std.tasks.Tasks, http.Client } {
+    let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+    let s_loop = store.share()
+    let t_loop = typing.share()
+    let stop_loop = stop_flag.share()
+    let s_api = store.share()
+    let t_api = typing.share()
+    let res = scope {
+        let ev_task = fork {
+            run_event_loop(stop_loop, s_loop, t_loop, wh_cfg, forward_self)
+        }
+        let srv: Result<(), str> = provide {
             LiveStore(s_api),
-            MockEngineConnected,
             http.Ticker.None,
             http.SseHub.None,
             http.WorkerLane.None,
@@ -112,93 +179,19 @@ priv fn run_bridge_mode(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, 
                 _ => Result<(), str>.Err("route conflict"),
             }
         }
+        stop_flag.with { a => a.store(true, std.sync.Ordering.Release) }
+        ev_task.join_ok()
         std.sync.Shared.release_mutex(move t_api)
         release_store(move s_api)
-        std.sync.Shared.release_mutex(move typing)
-        release_store(move store)
-        return match res {
-            .Ok(()) => 0u8,
-            .Err(e) => {
-                std.sys.Stdio.eprintln("whatsapp-mcp-blood bridge error: $e")
-                1u8
-            },
-        }
+        srv
     }
-
-    let init_resp = native_engine_init(make_engine_init_config(cfg))
-    if !init_resp.ok {
-        std.sys.Stdio.eprintln("whatsapp-mcp-blood: wa_engine_init failed: ${engine_error_message(init_resp)}")
-        std.sync.Shared.release_mutex(move typing)
-        release_store(move store)
-        return 1u8
-    }
-    let start_resp = native_engine_start()
-    if !start_resp.ok {
-        std.sys.Stdio.eprintln("whatsapp-mcp-blood: wa_engine_start failed: ${engine_error_message(start_resp)}")
-        let _ = native_engine_stop()
-        std.sync.Shared.release_mutex(move typing)
-        release_store(move store)
-        return 1u8
-    }
-
-    std.sys.Stdio.eprintln("whatsapp-mcp-blood bridge: listening on 127.0.0.1:${cfg.bridge_port}")
-    let stop_flag = std.sync.Shared.new_atomic<bool>(false)
-    let client_cfg = http.ClientFetchConfig {
-        allow_http: true,
-        allow_private_ips: true,
-    }
-    let api_res = provide {
-        http.ClientFetch(client_cfg),
-        NativeWaEngine,
-    } {
-        let s_loop = store.share()
-        let t_loop = typing.share()
-        let stop_loop = stop_flag.share()
-        let s_api = store.share()
-        let t_api = typing.share()
-        let forward_self = cfg.forward_self
-        let r = scope {
-            let ev_task = fork {
-                run_event_loop(stop_loop, s_loop, t_loop, wh_cfg, forward_self)
-            }
-            let srv: Result<(), str> = provide {
-                LiveStore(s_api),
-                http.Ticker.None,
-                http.SseHub.None,
-                http.WorkerLane.None,
-                http.PipeLane.None,
-            } {
-                try {
-                    serve_rest_api(api_cfg, t_api)?
-                    Result<(), str>.Ok(())
-                } catch {
-                    std.sys.IoError { .. } => Result<(), str>.Err("I/O error"),
-                    _ => Result<(), str>.Err("route conflict"),
-                }
-            }
-            stop_flag.with { a => a.store(true, std.sync.Ordering.Release) }
-            ev_task.join_ok()
-            std.sync.Shared.release_mutex(move t_api)
-            release_store(move s_api)
-            srv
-        }
-        std.sync.Shared.release_atomic(move stop_loop)
-        std.sync.Shared.release_mutex(move t_loop)
-        release_store(move s_loop)
-        r
-    }
-
-    let _ = native_engine_stop()
+    std.sync.Shared.release_atomic(move stop_loop)
+    std.sync.Shared.release_mutex(move t_loop)
+    release_store(move s_loop)
     std.sync.Shared.release_atomic(move stop_flag)
     std.sync.Shared.release_mutex(move typing)
     release_store(move store)
-    match api_res {
-        .Ok(()) => 0u8,
-        .Err(e) => {
-            std.sys.Stdio.eprintln("whatsapp-mcp-blood bridge error: $e")
-            1u8
-        },
-    }
+    res
 }
 
 priv fn run_mcp_mode(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, http.HostLookup } {
@@ -246,7 +239,7 @@ priv fn run_mcp_mode(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, htt
 }
 
 priv fn run_serve_mode(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, WaEngineC } {
-    let st = open_and_migrate(cfg.db_path, cfg.whatsmeow_db_path) catch {
+    let st = open_store_waiting(cfg.db_path, cfg.whatsmeow_db_path) catch {
         e => {
             std.sys.Stdio.eprintln("whatsapp-mcp-blood serve: failed to open store: ${std.text.show(e)}")
             return 1u8

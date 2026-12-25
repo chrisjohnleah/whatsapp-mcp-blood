@@ -3,6 +3,10 @@ namespace whatsapp_mcp_blood
 @derive(std.Eq, std.Show)
 pub enum StoreError {
     Db { detail: str },
+    /// Another process holds the lock: worth trying again.
+    Busy { detail: str },
+    /// The database will never take this row: trying again cannot help.
+    Rejected { detail: str },
     Io { detail: str },
     NotFound { detail: str },
     InvalidInput { detail: str },
@@ -190,8 +194,16 @@ pub linear struct Store {
 }
 
 priv fn db_err(op: str, e: bsqlite.Error) -> StoreError {
-    StoreError.Db { detail: "$op: ${bsqlite.error_text(e)}" }
+    let detail = "$op: ${bsqlite.error_text(e)}"
+    match e {
+        .Busy => StoreError.Busy { detail },
+        .Constraint | .Mismatch | .IntegerOverflow | .ResourceLimit | .Usage => StoreError.Rejected { detail },
+        _ => StoreError.Db { detail },
+    }
 }
+
+/// How long a statement waits for another process's lock. bsqlite's default is 0; Go's driver waited 5s.
+pub const STORE_BUSY_TIMEOUT_MS: i64 = 5_000
 
 priv fn val_opt_str(v: view bsqlite.OwnedVal) -> Option<str> {
     match v {
@@ -677,6 +689,7 @@ priv fn open_wa_db_vec(path: str) -> Vec<bsqlite.Database> needs { std.sys.Fs } 
     }
     match move (try bsqlite.Database.open(p)) {
         .Ok(db) => {
+            db.set_busy_timeout(std.time.millis(STORE_BUSY_TIMEOUT_MS))
             out.push_linear(move db)
             out
         }
@@ -771,16 +784,7 @@ priv fn probe_wa_flags_and_own_users(mut wa_db: bsqlite.Database) -> (bool, bool
 }
 
 pub fn open_and_migrate(db_path: str, whatsmeow_db_path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
-    let db = bsqlite.Database.open_rw(db_path) catch {
-        e => fail db_err("open_rw($db_path)", e)
-    }
-    db.set_clock_wall_ns(std.time.wall_ns())
-    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;") catch {
-        e => {
-            bsqlite.Database.close(move db)
-            fail db_err("pragmas", e)
-        }
-    }
+    let db = open_connection(db_path)?
 
     let ok_create = try create_core_schema(mut db)
     if ok_create is .Err(e) {
@@ -876,6 +880,7 @@ pub fn open_readonly(db_path: str, whatsmeow_db_path: str) -> Store needs { std.
     let db = bsqlite.Database.open(db_path) catch {
         e => fail db_err("open($db_path)", e)
     }
+    db.set_busy_timeout(std.time.millis(STORE_BUSY_TIMEOUT_MS))
 
     let chat_cols = match (try table_columns(mut db, "chats")) {
         .Ok(v) => v
@@ -937,6 +942,33 @@ pub fn open_readonly(db_path: str, whatsmeow_db_path: str) -> Store needs { std.
         own_users,
         name_cache: Map.new(),
     }
+}
+
+pub fn Store.set_busy_timeout_ms(mut s: Store, ms: i64) {
+    s.db.set_busy_timeout(std.time.millis(ms))
+}
+
+priv fn open_connection(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let db = bsqlite.Database.open_rw(db_path) catch {
+        e => fail db_err("open_rw($db_path)", e)
+    }
+    db.set_clock_wall_ns(std.time.wall_ns())
+    db.set_busy_timeout(std.time.millis(STORE_BUSY_TIMEOUT_MS))
+    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;") catch {
+        e => {
+            bsqlite.Database.close(move db)
+            fail db_err("pragmas", e)
+        }
+    }
+    db
+}
+
+/// A fresh connection in place of one that keeps failing. bsqlite does not recover every
+/// connection by itself: some answer "i/o error" to every write until they are reopened.
+pub fn Store.reopen(mut s: Store) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let db = open_connection(s.db_path)?
+    std.mem.swap(mut s.db, mut db)
+    bsqlite.Database.close(move db)
 }
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {

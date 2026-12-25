@@ -3,7 +3,7 @@ BINARY := whatsapp-mcp-blood
 ENGINE_DIR := native/wa_engine
 ENGINE_LIB := $(ENGINE_DIR)/libwa_engine.a
 
-.PHONY: all engine build test check lint bench upstream-check clean
+.PHONY: all engine build test process-test check lint bench upstream-check clean
 
 all: engine build
 
@@ -18,6 +18,11 @@ build: $(ENGINE_LIB)
 
 test:
 	$(BLOOD) test
+
+# Real processes against `bridge --offline`, built aside so a running bridge's binary is left alone.
+process-test: $(ENGINE_LIB)
+	$(BLOOD) build whatsapp_mcp_blood.main -o .blood/bridge-test
+	WA_SEND_DISABLED=1 python3 tests/multiprocess_test.py
 
 check:
 	$(BLOOD) check

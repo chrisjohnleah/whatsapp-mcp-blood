@@ -115,7 +115,8 @@ No QR re-scan is needed because `whatsmeow` reads your existing `whatsapp.db` se
 
 ```bash
 make build   # builds native/wa_engine/libwa_engine.a + whatsapp-mcp-blood
-make test    # runs blood test (20/20 tests)
+make test    # runs blood test
+make process-test   # real processes against `bridge --offline`: locked database, slow sends
 make check   # type/effect check
 ```
 
@@ -177,9 +178,17 @@ To run separate bridge and MCP processes instead, start `whatsapp-mcp-blood brid
 | `FORWARD_SELF` | `true` | Forward self-sent messages to webhooks |
 | `WA_ALLOW_OWN_MESSAGE_CHANGES` | `false` | Set to `1` to expose `edit_message` and `delete_message` (24 tools vs 22 default) |
 | `WA_OFFLINE_MOCK` | `false` | Same as `--offline`: use mock connected engine instead of `whatsmeow` |
+| `WA_MOCK_EVENTS_DIR`, `WA_MOCK_SEND_LOG`, `WA_MOCK_DELAY_MS` | unset | `bridge --offline` only: feed engine events from files, log sends, slow sends and downloads (tests) |
 | `WHATSAPP_MCP_TRANSPORT` | `stdio` | Parsed for compatibility; current binary serves `stdio` |
 | `WHATSAPP_MCP_HOST` | `127.0.0.1` | Parsed for compatibility |
 | `WHATSAPP_MCP_PORT` | `8000` | Parsed for compatibility |
+
+### Events the database will not take
+
+A write that fails (usually another process holding the lock) is held in `<WHATSAPP_DB_PATH>.pending`
+and saved, in order, once the database takes it. Rows the database can never take go to
+`<WHATSAPP_DB_PATH>.failed`, which nothing deletes. Both hold message data and are created `0600`.
+The webhook does not wait for any of this.
 
 ## MCP Tools (24 Total: 22 Default + 2 Opt-In)
 
