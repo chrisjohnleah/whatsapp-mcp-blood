@@ -862,6 +862,9 @@ priv fn apply_message(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fai
 }
 
 priv fn apply_history_sync(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
+    // One refused message must not lose the ones after it: carry on, and report it at the end,
+    // which sets the event aside. Anything a retry might get past (a lock) stops here.
+    let refused: Option<StoreError> = .None
     if (c.opt_field("chats") catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(chats) {
         if (chats.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
             loop {
@@ -895,11 +898,22 @@ priv fn apply_history_sync(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs 
                 let .Some(mc) = next else { break }
                 let input = build_msg_input_from_cursor(mc)
                 if !input.chat_jid.is_empty() && !input.id.is_empty() && !(input.content.is_empty() && input.media_type.is_empty()) {
-                    s.store_chat(input.chat_jid, "", input.timestamp)?
-                    s.store_message(input)?
+                    let saved = try {
+                        s.store_chat(input.chat_jid, "", input.timestamp)?
+                        s.store_message(input)?
+                    }
+                    if saved is .Err(e) {
+                        if !(e is .Rejected) {
+                            fail e
+                        }
+                        refused = .Some(e)
+                    }
                 }
             }
         }
+    }
+    if refused is .Some(e) {
+        fail e
     }
 }
 

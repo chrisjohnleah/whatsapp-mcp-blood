@@ -539,3 +539,32 @@ test "message times are stored as the Go bridge wrote them" {
         release_store(move std.sync.Shared.new_mutex(move st))
     }
 }
+
+priv fn refusal_row(id: str, text: str) -> str {
+    "{\"id\":\"$id\",\"chat_jid\":\"440000000001@s.whatsapp.net\",\"sender\":\"440000000001\",\"content\":\"$text\",\"timestamp\":\"2026-12-25T10:00:00Z\"}"
+}
+
+test "a refused history message does not lose the ones after it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_refused_")?
+        defer dir.close_quiet()
+        // A table that will not take one particular message.
+        let db = bsqlite.Database.open_rw(dir.join("messages.db")?)?
+        let made = try db.exec("CREATE TABLE messages (id TEXT, chat_jid TEXT, sender TEXT, content TEXT CHECK (content != 'NO'), timestamp TIMESTAMP, is_from_me BOOLEAN, media_type TEXT, filename TEXT, url TEXT, media_key BLOB, file_sha256 BLOB, file_enc_sha256 BLOB, file_length INTEGER, quoted_message_id TEXT, PRIMARY KEY (id, chat_jid))")
+        bsqlite.Database.close(move db)
+        assert made is .Ok(_)
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let event = "{\"type\":\"history_sync\",\"messages\":[${refusal_row("A", "one")},${refusal_row("B", "NO")},${refusal_row("C", "three")}]}"
+        let outcome = try apply_event(mut st, event)
+        assert outcome is .Err(_)
+        let store = std.sync.Shared.new_mutex(move st)
+        let s_ref = store.share()
+        provide { LiveStore(s_ref) } {
+            assert StoreBackend.get_message_sender_json("440000000001@s.whatsapp.net", "A") is .Some(_)
+            assert StoreBackend.get_message_sender_json("440000000001@s.whatsapp.net", "C") is .Some(_)
+            assert StoreBackend.get_message_sender_json("440000000001@s.whatsapp.net", "B") is .None
+        }
+        release_store(move s_ref)
+        release_store(move store)
+    }
+}
