@@ -774,7 +774,6 @@ func (e *Engine) emitHistorySyncEvent(client *whatsmeow.Client, hs *events.Histo
 			chatEntry["unread_count"] = conv.GetUnreadCount()
 			chatEntry["marked_as_unread"] = conv.GetMarkedAsUnread()
 		}
-		chats = append(chats, chatEntry)
 		var newest int64
 
 		for _, m := range conv.Messages {
@@ -831,6 +830,10 @@ func (e *Engine) emitHistorySyncEvent(client *whatsmeow.Client, hs *events.Histo
 				entry["file_length"] = fileLength
 			}
 			msgs = append(msgs, entry)
+		}
+		// As Go: a conversation with nothing to keep does not become a chat.
+		if newest > 0 {
+			chats = append(chats, chatEntry)
 		}
 		// Only when WhatsApp says so: a partial sync leaves the count out, which reads as zero.
 		if newest > 0 && conv.UnreadCount != nil && conv.GetUnreadCount() == 0 && !conv.GetMarkedAsUnread() {

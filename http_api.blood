@@ -1160,7 +1160,7 @@ priv fn rest_reply(
     mut req: http.Request,
     cfg: ApiConfig,
     typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
-) -> http.Response needs { EngineBackend, StoreBackend, std.sys.Clock } {
+) -> http.Response needs { EngineBackend, StoreBackend, std.sys.Clock, std.sys.Stdio } {
     let host = req.header("host") ?? ""
     let auth = req.header("authorization") ?? ""
     let auth_status = auth_check(host, auth, cfg.token, cfg.allowed_hosts.view_of())
@@ -1211,7 +1211,11 @@ priv fn rest_reply(
     } else {
         match (path, method) {
             ("/api/connection/reconnect", .Post) => handle_connection_reconnect(),
-            ("/api/send", .Post) => handle_send(body),
+            ("/api/send", .Post) => {
+                // Who asked, for working out later where a message came from.
+                std.sys.Stdio.eprintln("whatsapp-mcp-blood: /api/send user_agent=${req.header("user-agent") ?? ""}")
+                handle_send(body)
+            }
             ("/api/mark-read", .Post) => handle_mark_read(body, now_ns),
             ("/api/react", .Post) => handle_react(body),
             ("/api/download", .Post) => handle_download(body),
@@ -1233,7 +1237,7 @@ priv fn rest_reply(
 pub layer RestExchange(
     cfg: ApiConfig,
     typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
-): http.Exchange needs { EngineBackend, StoreBackend, std.sys.Clock } {
+): http.Exchange needs { EngineBackend, StoreBackend, std.sys.Clock, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_rest_routes(mut b)?
     }
@@ -1247,7 +1251,7 @@ pub layer RestExchange(
 pub layer RestWorker(
     cfg: ApiConfig,
     typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
-): http.WorkerHandler needs { EngineBackend, StoreBackend, std.sys.Clock } {
+): http.WorkerHandler needs { EngineBackend, StoreBackend, std.sys.Clock, std.sys.Stdio } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         http.Outcome.Reply(rest_reply(mut req, cfg, typing))
     }
@@ -1272,6 +1276,7 @@ pub fn serve_rest_api(
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
+    std.sys.Stdio,
     std.tasks.Tasks,
 } {
     try {

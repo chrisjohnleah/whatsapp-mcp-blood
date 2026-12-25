@@ -356,7 +356,7 @@ test "RestExchange works through pkg/http TestServer" {
     let typing_release = std.sync.Shared.share(typing)
     let ok = false
     let body = ""
-    provide { MockEngineConnected, MockStore, std.sys.Clock.Fixed, RestExchange(cfg, typing) } {
+    provide { MockEngineConnected, MockStore, std.sys.Clock.Fixed, std.sys.SystemStdio, RestExchange(cfg, typing) } {
         let srv_opt = try {
             Option.Some(http.TestServer.new()?)
         } catch {

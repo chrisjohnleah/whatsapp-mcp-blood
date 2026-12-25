@@ -553,8 +553,13 @@ func TestHistoryKeepsTheGroupAuthorAndWhatWasRead(t *testing.T) {
 			MessageTimestamp: proto.Uint64(1766570400),
 			Message:          &waE2E.Message{Conversation: proto.String("x")},
 		}}},
+	}, {
+		ID: proto.String("440000000002@s.whatsapp.net"), // nothing in it
 	}}}})
 	raw, _ := eng.events.Poll(0)
+	if strings.Contains(raw, "440000000002") {
+		t.Fatalf("an empty conversation must not become a chat: %s", raw)
+	}
 	for _, want := range []string{`"sender":"440000000001"`, `"read_up_to":"2025-12-24T10:00:00Z"`} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("missing %s in %s", want, raw)
