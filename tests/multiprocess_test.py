@@ -424,5 +424,13 @@ class Stopping(Base):
             pass
 
 
+class Build(unittest.TestCase):
+    def test_a_changed_engine_source_rebuilds_the_archive(self):
+        for source in ("native/wa_engine/handlers.go", "native/wa_engine/go.mod"):
+            plan = subprocess.run(["make", "-n", "-W", source, "build"], cwd=REPO,
+                                  capture_output=True, text=True, check=True).stdout
+            self.assertIn("build.sh", plan, source)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

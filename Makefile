@@ -10,7 +10,8 @@ all: engine build
 engine:
 	cd $(ENGINE_DIR) && bash build.sh
 
-$(ENGINE_LIB):
+# Without these prerequisites `make build` relinks an old archive and leaves engine changes out.
+$(ENGINE_LIB): $(wildcard $(ENGINE_DIR)/*.go) $(ENGINE_DIR)/go.mod $(ENGINE_DIR)/go.sum $(ENGINE_DIR)/build.sh
 	cd $(ENGINE_DIR) && bash build.sh
 
 build: $(ENGINE_LIB)
