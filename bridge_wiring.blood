@@ -815,7 +815,11 @@ priv fn apply_message(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fai
     }
 
     let push_name = c.str_or("push_name", "") catch { std.json.Bad { .. } => "" }
-    let chat_name = if !is_group_jid(chat_jid) && !is_from_me { push_name } else { "" }
+    let chat_name = if is_group_jid(chat_jid) {
+        ""
+    } else {
+        s.dm_name_to_store(chat_jid, if is_from_me { "" } else { push_name })?
+    }
 
     // As Go: a reaction is kept as its own row, the emoji as content ("" means removed) and the
     // message it is on in `filename`. It names the chat without moving it: not a new message.
@@ -853,7 +857,15 @@ priv fn apply_history_sync(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs 
                 let jid = ch.str_or("jid", "") catch { std.json.Bad { .. } => "" }
                 let name = ch.str_or("name", "") catch { std.json.Bad { .. } => "" }
                 if !jid.is_empty() {
-                    s.store_chat(jid, name, "")?
+                    // A name already chosen or in the address book wins over the conversation's.
+                    let kept = if !is_group_jid(jid) {
+                        s.dm_name_to_store(jid, name)?
+                    } else if s.chat_needs_name(jid)? {
+                        name
+                    } else {
+                        ""
+                    }
+                    s.store_chat(jid, kept, "")?
                 }
             }
         }

@@ -146,49 +146,58 @@ priv fn starts_with_ci(line: str, prefix: str) -> bool {
     std.text.ascii_lower_str(line).starts_with(std.text.ascii_lower_str(prefix))
 }
 
-priv fn line_has_label(trimmed_lower: str, label: str) -> bool {
-    if !trimmed_lower.starts_with(label) {
-        return false
-    }
-    let rest = trimmed_lower[label.len()..trimmed_lower.len()].trim()
-    rest.starts_with(":")
+/// `name`, then any blank space (Go's `\s*`, so it may run onto the next line), then `next`.
+priv fn follows(text: str, name: str, next: str) -> bool {
+    text.starts_with(name) && std.text.trim_start_view(text[name.len()..text.len()]).starts_with(next)
 }
 
-/// Blocks staff-wake footers and fake MCP tool call text matching `internalProtocolRe`.
+priv fn starts_with_word(text: str, word: str) -> bool {
+    if !text.starts_with(word) {
+        return false
+    }
+    if text.len() == word.len() {
+        return true
+    }
+    let b = text.byte(word.len())
+    !((b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8)
+}
+
+/// A staff-wake footer label at the very start of a line. "SENT:" needs a whole yes or no, so
+/// "Sent: November invoice" is an ordinary message.
+priv fn starts_wake_footer(line: str) -> bool {
+    if follows(line, "wake_result", ":")
+        || follows(line, "verified", ":")
+        || follows(line, "open_items", ":")
+        || follows(line, "artifacts", ":")
+        || follows(line, "objective", ":")
+        || follows(line, "evidence", ":")
+    {
+        return true
+    }
+    if !follows(line, "sent", ":") {
+        return false
+    }
+    let colon = std.text.trim_start_view(line[4..line.len()])
+    let value = std.text.trim_start_view(colon[1..colon.len()])
+    starts_with_word(value, "yes") || starts_with_word(value, "no")
+}
+
+/// Blocks staff-wake footers and fake MCP tool call text, as Go's `internalProtocolRe`.
 pub fn has_internal_protocol(message: str) -> bool {
     let lower = std.text.ascii_lower_str(message)
-    if lower.contains("whatsapp-business__") {
+    if lower.contains("whatsapp-business__") || lower.contains("whatsapp__send") {
         return true
     }
-    if lower.contains("whatsapp__send") {
-        return true
-    }
-    if lower.contains("send_message(") {
-        return true
-    }
-    if lower.contains("quoted_message_id=") {
-        return true
-    }
-    let lines = lower.lines()
-    for raw_line in lines {
-        let line = raw_line.trim()
-        if line_has_label(line, "wake_result")
-            || line_has_label(line, "verified")
-            || line_has_label(line, "open_items")
-            || line_has_label(line, "artifacts")
-            || line_has_label(line, "objective")
-            || line_has_label(line, "evidence")
-        {
+    for i in 0..lower.len() {
+        // A line start, or an ASCII first letter, is always a safe place to cut the text.
+        if (i == 0 || lower.byte(i - 1) == 10u8) && starts_wake_footer(lower[i..lower.len()]) {
             return true
         }
-        if line_has_label(line, "sent") {
-            let after_colon = line[line.find(":") catch { NotFound => line.len() }..line.len()]
-            if after_colon.len() > 1 {
-                let val = after_colon[1..after_colon.len()].trim()
-                if val.starts_with("yes") || val.starts_with("no") {
-                    return true
-                }
-            }
+        if lower.byte(i) == 115u8 && follows(lower[i..lower.len()], "send_message", "(") {
+            return true
+        }
+        if lower.byte(i) == 113u8 && follows(lower[i..lower.len()], "quoted_message_id", "=") {
+            return true
         }
     }
     false

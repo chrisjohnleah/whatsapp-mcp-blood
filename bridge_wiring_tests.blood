@@ -380,3 +380,51 @@ test "a new group takes the name its message carries, and keeps it" {
         release_store(move store)
     }
 }
+
+priv fn contacts_db(path: str) needs { std.sys.Fs } fails { StoreError } {
+    let db = bsqlite.Database.open_rw(path) catch {
+        e => fail db_err("open contacts", e)
+    }
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("""
+        CREATE TABLE whatsmeow_contacts (our_jid TEXT, their_jid TEXT, first_name TEXT, full_name TEXT, push_name TEXT, business_name TEXT);
+        INSERT INTO whatsmeow_contacts VALUES ('440000000009@s.whatsapp.net', '440000000002@s.whatsapp.net', 'Book', 'Book Name', 'Own Choice', '');
+    """) catch {
+        e => fail db_err("fill contacts", e)
+    }
+}
+
+test "a sender's profile name never replaces a saved or address-book name" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_names_")?
+        defer dir.close_quiet()
+        let wa_path = dir.join("whatsapp.db")?
+        contacts_db(wa_path)?
+        let st = open_and_migrate(dir.join("messages.db")?, wa_path)?
+        let store = std.sync.Shared.new_mutex(move st)
+        assert store.with_mutex { mut s => (try s.store_chat("440000000001@s.whatsapp.net", "Saved Client", "")) is .Ok(_) }
+        assert store.with_mutex { mut s => (try s.store_chat("120363000000000001@g.us", "Current Group", "")) is .Ok(_) }
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        let off = WebhookConfig { enabled: false }
+        let s_ref = store.share()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            for n in ["1", "2", "3"] {
+                ingest_engine_event(r#"{"type":"message","id":"ID","chat_jid":"44000000000N@s.whatsapp.net","sender":"44000000000N","push_name":"Self Chosen N","content":"x","timestamp":"2026-12-25T10:00:00Z"}"#.replace("ID", n).replace("N@", "$n@").replace("\"44000000000N\"", "\"44000000000$n\"").replace("Chosen N", "Chosen $n"), store, typing, off, true, 0)
+            }
+            ingest_engine_event(r#"{"type":"message","id":"4","chat_jid":"440000000004@s.whatsapp.net","sender":"440000000009","content":"x","is_from_me":true,"timestamp":"2026-12-25T10:00:00Z"}"#, store, typing, off, true, 0)
+            ingest_engine_event(r#"{"type":"message","id":"5","chat_jid":"120363000000000001@g.us","sender":"440000000001","push_name":"Chosen 1","content":"x","timestamp":"2026-12-25T10:00:00Z"}"#, store, typing, off, true, 0)
+            ingest_engine_event(r#"{"type":"history_sync","chats":[{"jid":"440000000001@s.whatsapp.net","name":"Conv Name"},{"jid":"440000000002@s.whatsapp.net","name":"Conv Name"},{"jid":"120363000000000001@g.us","name":"Old Group"}],"messages":[]}"#, store, typing, off, true, 0)
+        }
+        provide { LiveStore(s_ref) } {
+            let chats = StoreBackend.list_chats_json("{}")
+            assert chats.contains("\"Saved Client\"") && chats.contains("\"Book Name\"") && chats.contains("\"Current Group\"")
+            assert chats.contains("\"Self Chosen 3\"")
+            assert chats.contains("\"name\":\"440000000004\"")
+            assert !chats.contains("Chosen 1") && !chats.contains("Chosen 2")
+            assert !chats.contains("Conv Name") && !chats.contains("Old Group")
+        }
+        release_store(move s_ref)
+        std.sync.Shared.release_mutex(move typing)
+        release_store(move store)
+    }
+}

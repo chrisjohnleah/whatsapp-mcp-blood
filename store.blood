@@ -3075,6 +3075,29 @@ pub fn Store.name_group_if_unnamed(mut s: Store, jid: str, name: str) needs { st
     }
 }
 
+/// True when the chat has no name someone chose: none, its number, "Group <id>" or our own number.
+pub fn Store.chat_needs_name(mut s: Store, jid: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(jid)]
+    let rs = s.db.query_params("SELECT name FROM chats WHERE jid = ? LIMIT 1", params.view_of()) catch {
+        e => fail db_err("chat_needs_name", e)
+    }
+    let stored: Option<str> = if rs.len() == 0 { .None } else { cell_opt_str(rs, 0, 0) }
+    is_placeholder_chat_name(jid, stored) || s.is_stored_self_name(jid, stored)
+}
+
+/// The name to write on a one-to-one chat, in the Go bridge's order: a real name already stored,
+/// then the address book, then the sender's own profile name, then the number. "" keeps what is
+/// there.
+pub fn Store.dm_name_to_store(mut s: Store, jid: str, profile_name: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    if !s.chat_needs_name(jid)? {
+        return ""
+    }
+    match s.resolve_name_from_whatsmeow(jid) {
+        .Some(known) => known
+        .None => if profile_name.is_empty() { jid_user(jid) } else { profile_name.clone() }
+    }
+}
+
 pub fn Store.store_message(mut s: Store, msg: StoreMessageInput) needs { std.sys.Fs } fails { StoreError } {
     if msg.content == "" && msg.media_type == "" {
         return
