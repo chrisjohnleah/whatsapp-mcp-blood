@@ -52,6 +52,24 @@ pub fn save_event(mut s: Store, event_json: str) needs { std.sys.Fs, std.sys.Std
     if !append_line(path, event_json) {
         std.sys.Stdio.eprintln("whatsapp-mcp-blood: EVENT LOST: the database refused it and $path cannot be written")
     }
+    sync_held(s.db_path)
+}
+
+/// Forces the held events to disk, so a power cut cannot lose what WhatsApp will not send again.
+pub fn sync_held(db_path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let path = pending_path(db_path)
+    if !file_exists(path) {
+        return
+    }
+    let done = try {
+        let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .Append)?
+        let synced = try std.sys.Fs.sync(fd, .Stable)
+        std.sys.Fs.close_quiet(move fd)
+        synced?
+    }
+    if done is .Err(_) {
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: cannot force $path to disk")
+    }
 }
 
 /// Holds an event without trying the database first: quicker, for a bridge that must stop now.
@@ -67,6 +85,12 @@ priv fn replay_events(mut s: Store, text: str) -> Option<StoreError> needs { std
     let saved: u64 = 0
     for line in text.split("\n") {
         if line.is_empty() {
+            continue
+        }
+        // Half a line, left by a crash, would be saved with whatever fields it lacks blank.
+        if (try std.json.Value.parse(line)) is .Err(_) {
+            let kept = append_line(failed_path(s.db_path), line)
+            std.sys.Stdio.eprintln("whatsapp-mcp-blood: held event is cut short; set aside: $kept")
             continue
         }
         let .Err(e) = try apply_event(mut s, line) else {

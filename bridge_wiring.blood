@@ -1037,7 +1037,9 @@ priv fn apply_group_info(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } 
     let name = c.str_or("name", "") catch { std.json.Bad { .. } => "" }
     let ts = c.str_or("timestamp", "") catch { std.json.Bad { .. } => "" }
     if !chat_jid.is_empty() && !name.is_empty() {
-        s.store_chat(chat_jid, name, ts)?
+        // The row, without moving the chat up: a rename is not a message.
+        s.store_chat(chat_jid, "", "")?
+        s.rename_group(chat_jid, name, ts)?
     }
     keep_timer(mut s, chat_jid, c)?
 }
@@ -1316,6 +1318,7 @@ pub fn run_event_loop(
                 store.with_mutex { mut s => hold_event(mut s, ev) }
             }
         }
+        store.with_mutex { mut s => sync_held(s.db_path) }
         std.sys.Stdio.eprintln("whatsapp-mcp-blood: saved $saved queued events")
         queued.close()
         poster.join_ok()

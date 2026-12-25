@@ -3161,6 +3161,23 @@ pub fn Store.store_chat(mut s: Store, jid: str, name: str, last_message_time: st
     }
 }
 
+/// A rename. One replayed long after, when newer messages are already saved, does not bring an
+/// old name back over the current one.
+pub fn Store.rename_group(mut s: Store, jid: str, name: str, renamed_at: str) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(jid), bsqlite.OwnedVal.text(renamed_at)]
+    let _ = s.db.exec_params(
+        """
+        UPDATE chats SET name = ? WHERE jid = ?
+          AND (COALESCE(name, '') = '' OR last_message_time IS NULL
+               OR julianday(last_message_time) <= julianday(?) + 1.0 / 1440)
+        """,
+        params.view_of(),
+    ) catch {
+        e => fail db_err("rename_group", e)
+    }
+    let _ = s.name_cache.remove(jid)
+}
+
 /// Names a group that has no real name yet. A name already there wins, so a replayed event
 /// cannot bring back an old one; renames arrive as their own event.
 pub fn Store.name_group_if_unnamed(mut s: Store, jid: str, name: str) needs { std.sys.Fs } fails { StoreError } {

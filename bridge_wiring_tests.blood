@@ -640,3 +640,34 @@ test "hidden identity chats and senders move to their phone numbers at start-up"
 priv fn lid_row(id: str, chat: str) -> str {
     "{\"id\":\"$id\",\"chat_jid\":\"$chat\",\"sender\":\"990000000001\",\"content\":\"x\",\"timestamp\":\"2026-12-25T10:00:00Z\"}"
 }
+
+test "a half-written held line is set aside, and a stale rename does not undo a newer name" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_torn_")?
+        defer dir.close_quiet()
+        let db_path = dir.join("messages.db")?
+        let st = open_and_migrate(db_path, dir.join("whatsapp.db")?)?
+        let torn = "{\"type\":\"message\",\"id\":\"CUT\",\"chat_jid\":\"120363000000000001@g.us\",\"content\":\"half\""
+        let whole = "{\"type\":\"message\",\"id\":\"NEW\",\"chat_jid\":\"120363000000000001@g.us\",\"sender\":\"440000000001\",\"content\":\"x\",\"timestamp\":\"2026-12-25T12:00:00Z\"}"
+        let renamed = "{\"type\":\"group_info\",\"chat_jid\":\"120363000000000001@g.us\",\"name\":\"Current\",\"timestamp\":\"2026-12-25T12:00:00Z\"}"
+        let stale = "{\"type\":\"group_info\",\"chat_jid\":\"120363000000000001@g.us\",\"name\":\"Old\",\"timestamp\":\"2026-12-01T12:00:00Z\"}"
+        let written = try std.sys.Fs.write(pending_path(db_path), std.bytes.of_str("\n$renamed\n$torn\n$whole\n$stale\n"))
+        assert written is .Ok(_)
+        assert flush_pending(mut st)
+        let set_aside = std.sys.Fs.read_text(failed_path(db_path)) catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        assert set_aside.contains("CUT")
+        let store = std.sync.Shared.new_mutex(move st)
+        let s_ref = store.share()
+        provide { LiveStore(s_ref) } {
+            let chats = StoreBackend.list_chats_json("{}")
+            assert chats.contains("Current") && !chats.contains("\"Old\"")
+            assert StoreBackend.get_message_sender_json("120363000000000001@g.us", "CUT") is .None
+            assert StoreBackend.get_message_sender_json("120363000000000001@g.us", "NEW") is .Some(_)
+        }
+        release_store(move s_ref)
+        release_store(move store)
+    }
+}
