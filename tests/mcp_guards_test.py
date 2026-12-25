@@ -49,6 +49,13 @@ BROKEN = {
     "refuses": 'echo \'{"allow":false,"reason":"no"}\'',
     "prints a torn reply": "echo '{\"allow\":'",
     "prints noise before refusing": 'echo warning\necho \'{"allow":false}\'',
+    "says nothing": "exit 0",
+    "answers no in text": 'echo \'{"allow":"false"}\'',
+    "answers yes in text": 'echo \'{"allow":"true"}\'',
+    "answers yes as a number": 'echo \'{"allow":1}\'',
+    "answers null": 'echo \'{"allow":null}\'',
+    "gives no answer to the question": 'echo \'{"message":"changed"}\'',
+    "rewrites with something that is not text": 'echo \'{"allow":true,"message":7}\'',
 }
 
 
@@ -202,6 +209,15 @@ class Guards(unittest.TestCase):
             found = db.execute(f"SELECT 1 FROM messages WHERE id = 'OWN1' AND {query}").fetchall()
             db.close()
             self.assertEqual(found, [(1,)], tool)
+
+    def test_serve_mode_sends_into_a_disappearing_chat_with_its_timer(self):
+        with sqlite3.connect(self.env["WHATSAPP_DB_PATH"]) as db:
+            db.execute("UPDATE chats SET ephemeral_expiration = 86400 WHERE jid = ?", (GROUP,))
+        db.close()
+        log = os.path.join(self.tmp, "sends.jsonl")
+        self.call(CHANGES[:1], ("serve", "--offline"), WA_MOCK_SEND_LOG=log)
+        with open(log) as f:
+            self.assertIn('"ephemeral_expiration":86400', f.read())
 
     def test_serve_mode_fills_a_file_replys_quote(self):
         db = sqlite3.connect(self.env["WHATSAPP_DB_PATH"])

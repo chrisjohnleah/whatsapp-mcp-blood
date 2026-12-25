@@ -147,7 +147,8 @@ priv fn space_at(data: [u8], at: u64) -> u64 {
     }
     let c = data[at + 1u64]
     let d = data[at + 2u64]
-    let wide = (b == 226u8 && c == 128u8 && (d <= 138u8 || d == 168u8 || d == 169u8 || d == 175u8))
+    let wide = (b == 225u8 && c == 154u8 && d == 128u8)
+        || (b == 226u8 && c == 128u8 && (d <= 138u8 || d == 168u8 || d == 169u8 || d == 175u8))
         || (b == 226u8 && c == 129u8 && d == 159u8)
         || (b == 227u8 && c == 128u8 && d == 128u8)
     if wide { 3u64 } else { 0u64 }
@@ -159,6 +160,28 @@ priv fn past_space(data: [u8], from: u64) -> u64 {
         at += space_at(data, at)
     }
     at
+}
+
+/// Python's `str.strip()`: `trim` leaves some of the spaces Python takes off.
+priv fn py_strip(text: str) -> str {
+    let data = std.bytes.of_str(text)
+    let from = past_space(data, 0u64)
+    let end = from
+    let at = from
+    while at < data.len() {
+        let skip = space_at(data, at)
+        if skip > 0u64 {
+            at += skip
+        } else {
+            at += 1u64
+            end = at
+        }
+    }
+    let kept = std.bytes.Bytes.new()
+    for i in from..end {
+        kept.push_byte(data[i])
+    }
+    kept.to_str() catch { std.Malformed { .. } => "" }
 }
 
 priv fn starts_at(data: [u8], at: u64, word: str) -> bool {
@@ -254,15 +277,15 @@ priv fn outgoing_text(
 }
 
 /// A quoted id must be a message of that chat; an unreadable store refuses it too.
-priv fn quote_block(cfg: McpConfig, recipient: str, qid: str) -> Option<str> needs { std.sys.Fs } {
-    if !qid.is_empty() && !cfg.store_problem.is_empty() && !std.text.upper(qid.trim()).starts_with("MSG-") {
+priv fn quote_block(cfg: McpConfig, recipient: str, qid: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if !qid.is_empty() && !cfg.store_problem.is_empty() && !std.text.upper(py_strip(qid)).starts_with("MSG-") {
         return .Some("quoted-id check failed: ${cfg.store_problem}")
     }
     quoted_refusal(cfg.messages_db, recipient, qid)
 }
 
 priv fn send_message_result(args: std.json.Cursor, cfg: McpConfig) -> str
-    needs { StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs }
+    needs { StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs, std.sys.Clock }
 {
     let recipient = str_arg(args, "recipient")
     if recipient.is_empty() {
@@ -328,7 +351,7 @@ priv fn media_refusal(recipient: str, media_path: str) -> Option<str> needs { st
 }
 
 priv fn send_file_result(args: std.json.Cursor, cfg: McpConfig) -> str
-    needs { StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs }
+    needs { StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs, std.sys.Clock }
 {
     let recipient = str_arg(args, "recipient")
     let media_path = str_arg(args, "media_path")
@@ -460,7 +483,7 @@ priv fn change_own_message(
     }
     match a.status {
         200i64 => tool_status_json(true, if action == "edit" { "Message edited" } else { "Message deleted for everyone" }),
-        400i64 | 403i64 | 404i64 | 409i64 => refused("refused: ${a.text.trim()}"),
+        400i64 | 403i64 | 404i64 | 409i64 => refused("refused: ${py_strip(a.text)}"),
         _ => refused("Error: HTTP ${a.status} - ${a.text}"),
     }
 }
@@ -470,7 +493,7 @@ priv fn edit_message_result(args: std.json.Cursor, cfg: McpConfig) -> str
 {
     let chat_jid = str_arg(args, "chat_jid")
     let raw_text = str_arg(args, "new_text")
-    if raw_text.trim().is_empty() {
+    if py_strip(raw_text).is_empty() {
         return refused("new_text must be provided")
     }
     let new_text = match outgoing_text(cfg, "edit_message", chat_jid, raw_text, "") {
@@ -489,7 +512,7 @@ priv fn edit_message_result(args: std.json.Cursor, cfg: McpConfig) -> str
 priv fn group_members(participants: [str]) -> Result<Vec<str>, str> {
     let members: Vec<str> = []
     for raw in participants {
-        let entry = raw.trim()
+        let entry = py_strip(raw)
         if !entry.contains("@") {
             let data = std.bytes.of_str(entry)
             let kept = std.bytes.Bytes.new()
@@ -537,7 +560,7 @@ priv fn group_post(action: str, payload: str) -> Result<str, str> needs { Engine
     if a.status == 200i64 {
         return Result<str, str>.Ok(data)
     }
-    let detail = (if falsy(member(data, "error")) { a.text.clone() } else { member_text(data, "error") }).trim()
+    let detail = py_strip(if falsy(member(data, "error")) { a.text.clone() } else { member_text(data, "error") })
     match a.status {
         400i64 | 403i64 | 404i64 | 409i64 => Result<str, str>.Err("refused: $detail"),
         _ => Result<str, str>.Err("Error: HTTP ${a.status} - $detail"),
@@ -575,7 +598,7 @@ priv fn create_group_result(args: std.json.Cursor, cfg: McpConfig) -> str needs 
     if cfg.send_disabled {
         return read_only_seat()
     }
-    let name = str_arg(args, "name").trim()
+    let name = py_strip(str_arg(args, "name"))
     if name.is_empty() {
         return refused("name must be provided")
     }
@@ -609,11 +632,11 @@ priv fn update_participants_result(args: std.json.Cursor, cfg: McpConfig) -> str
     if cfg.send_disabled {
         return read_only_seat()
     }
-    let group_jid = str_arg(args, "group_jid").trim()
+    let group_jid = py_strip(str_arg(args, "group_jid"))
     if !group_jid.ends_with("@g.us") {
         return refused("group_jid must be a group JID ending in @g.us")
     }
-    let action = std.text.ascii_lower_str(str_arg(args, "action").trim())
+    let action = std.text.ascii_lower_str(py_strip(str_arg(args, "action")))
     if action != "add" && action != "remove" && action != "promote" && action != "demote" {
         return refused("action must be one of: add, remove, promote, demote")
     }
@@ -654,11 +677,11 @@ priv fn set_group_name_result(args: std.json.Cursor, cfg: McpConfig) -> str need
     if cfg.send_disabled {
         return read_only_seat()
     }
-    let group_jid = str_arg(args, "group_jid").trim()
+    let group_jid = py_strip(str_arg(args, "group_jid"))
     if !group_jid.ends_with("@g.us") {
         return refused("group_jid must be a group JID ending in @g.us")
     }
-    let name = str_arg(args, "name").trim()
+    let name = py_strip(str_arg(args, "name"))
     if name.is_empty() {
         return refused("name must be provided")
     }
@@ -696,7 +719,7 @@ priv fn mark_as_read_result(args: std.json.Cursor, cfg: McpConfig) -> str needs 
     wanted.push(str_arg(args, "message_id"))
     let ids: Vec<str> = []
     for raw in wanted {
-        let one = raw.trim()
+        let one = py_strip(raw)
         if !one.is_empty() && !ids.contains(one) {
             ids.push(one)
         }

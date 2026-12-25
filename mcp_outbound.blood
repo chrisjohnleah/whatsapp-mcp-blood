@@ -18,16 +18,18 @@ priv fn first_chars(s: str, n: u64) -> str {
 
 /// Why `quoted_message_id` may not be quoted in `recipient`'s chat, if it may not.
 /// A quote-reply must name a real message in that chat; fails closed.
-priv fn quoted_refusal(messages_db: str, recipient: str, quoted_message_id: str) -> Option<str> needs { std.sys.Fs } {
+priv fn quoted_refusal(messages_db: str, recipient: str, quoted_message_id: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock }
+{
     if quoted_message_id.is_empty() {
         return .None
     }
-    let qid = quoted_message_id.trim()
+    let qid = py_strip(quoted_message_id)
     let shown = first_chars(qid, 40u64)
     if std.text.upper(qid).starts_with("MSG-") {
         return .Some("fixture quoted id $shown")
     }
-    let bare = recipient.trim()
+    let bare = py_strip(recipient)
     let chat = if !bare.is_empty() && !bare.contains("@") { "$bare@s.whatsapp.net" } else { bare.clone() }
     match message_in_chat(messages_db, qid, chat) {
         .Ok(true) => .None,

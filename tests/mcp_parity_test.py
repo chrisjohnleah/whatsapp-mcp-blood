@@ -177,6 +177,22 @@ class QuotedIds(Server):
         self.assertTrue(answer["message"].startswith("outbound blocked: quoted-id check failed: "), answer)
         self.assertEqual(self.stub.seen, [])
 
+    def test_a_lock_at_the_moment_of_the_check_is_waited_out(self):
+        with sqlite3.connect(self.db) as db:  # in this mode a writer's lock shuts readers out
+            db.execute("PRAGMA journal_mode=DELETE")
+        db.close()
+        # The guard runs just before the check, so it is what takes the lock, for a second.
+        held = ("import sqlite3, sys, time; db = sqlite3.connect(sys.argv[1], isolation_level=None); "
+                "db.execute('BEGIN EXCLUSIVE'); print(flush=True); time.sleep(1); db.execute('COMMIT')")
+        guard = self.file("guard.py", (
+            "import subprocess, sys\n"
+            f"lock = subprocess.Popen([sys.executable, '-c', {held!r}, {self.db!r}], stdin=subprocess.DEVNULL,\n"
+            "                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)\n"
+            "lock.stdout.readline()\n").encode())
+        answer = self.call("send_message", {"recipient": GROUP, "message": "yes", "quoted_message_id": "IN-GROUP"},
+                           HW_OUTBOUND_GUARD=guard)
+        self.assertEqual(answer, {"success": True, "message": "done"})
+
     def test_a_real_quoted_id_is_sent(self):
         for tool, arguments in self.senders():
             for recipient, quoted in ((GROUP, "IN-GROUP"), (PERSON, "IN-PERSON")):
@@ -342,6 +358,19 @@ class Arguments(Server):
     def test_loose_types_are_converted_and_the_filter_kept(self):
         got = self.call("list_messages", {"chat_jid": GROUP, "limit": "5", "page": 0.0, "include_context": "no"})
         self.assertEqual([m["id"] for m in got], ["IN-GROUP"])
+
+    def test_text_that_is_only_spaces_is_blank_whichever_spaces_they_are(self):
+        spaces = "".join(c for c in map(chr, range(0x110000)) if c.isspace())
+        for space in [spaces, *spaces]:
+            with self.subTest(hex(ord(space[0]))):
+                for name, arguments, message in (
+                        ("edit_message", {"chat_jid": GROUP, "message_id": "IN-GROUP", "new_text": space},
+                         "new_text must be provided"),
+                        ("set_group_name", {"group_jid": space + GROUP + space, "name": space},
+                         "name must be provided")):
+                    answer = self.call(name, arguments, WA_ALLOW_OWN_MESSAGE_CHANGES="1")
+                    self.assertEqual((answer["success"], answer["message"]), (False, message), name)
+        self.assertEqual(self.stub.seen, [])
 
     def test_every_wrong_argument_is_named(self):
         failed, text = self.answer("list_chats", {"limit": "x", "include_last_message": "maybe"})

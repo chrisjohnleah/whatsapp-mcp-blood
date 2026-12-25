@@ -601,17 +601,36 @@ priv fn table_exists(mut db: bsqlite.Database, table: str) -> bool needs { std.s
 }
 
 /// Whether the message is in that chat. Reads only the two columns that say so,
-/// and reports a database it cannot read instead of answering "no".
-priv fn message_in_chat(db_path: str, message_id: str, chat_jid: str) -> Result<bool, str> needs { std.sys.Fs } {
+/// and reports a database it cannot read instead of answering "no". A lock is
+/// waited for as the other reads wait: opening can be refused as busy before
+/// there is a connection to give a busy timeout.
+priv fn message_in_chat(db_path: str, message_id: str, chat_jid: str) -> Result<bool, str>
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    let deadline = std.perf.now_ns() + READ_WAIT_NS
+    loop {
+        match look_in_chat(db_path, message_id, chat_jid) {
+            .Ok(found) => return Result<bool, str>.Ok(found),
+            .Err(e) => {
+                if !(e is .Busy) || std.perf.now_ns() >= deadline {
+                    return Result<bool, str>.Err(bsqlite.error_text(e))
+                }
+                std.time.sleep(std.time.millis(50))
+            },
+        }
+    }
+}
+
+priv fn look_in_chat(db_path: str, message_id: str, chat_jid: str) -> Result<bool, bsqlite.Error> needs { std.sys.Fs } {
     let db = bsqlite.Database.open(db_path) catch {
-        e => return Result<bool, str>.Err(bsqlite.error_text(e))
+        e => return Result<bool, bsqlite.Error>.Err(e)
     }
     db.set_busy_timeout(std.time.millis(STORE_BUSY_TIMEOUT_MS))
     let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(message_id), bsqlite.OwnedVal.text(chat_jid)]
     let found = try db.query_params("SELECT 1 FROM messages WHERE id = ? AND chat_jid = ? LIMIT 1", params.view_of())
-    let answer: Result<bool, str> = match found {
+    let answer: Result<bool, bsqlite.Error> = match found {
         .Ok(rows) => .Ok(rows.len() > 0),
-        .Err(e) => .Err(bsqlite.error_text(e)),
+        .Err(e) => .Err(e),
     }
     bsqlite.Database.close(move db)
     answer

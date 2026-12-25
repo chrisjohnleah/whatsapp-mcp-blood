@@ -21,9 +21,10 @@ pub struct McpConfig {
     pub send_disabled: bool = false,
     /// Optional executable path (`WHATSAPP_SEND_HOOK`) invoked before outbound sends.
     /// Receives `[tool, recipient, message, media_path]` as argv.
-    /// Exit 0 allows (optional JSON stdout `{"allow":true,"message":"..."}` transforms text;
-    /// `{"allow":false,"reason":"..."}` blocks). Non-zero exit, any other output, a hook that
-    /// cannot be run and one still running after 8s all block.
+    /// Only exit 0 with a JSON object whose `allow` is the boolean `true` allows; a `message`
+    /// string in it replaces the text. Anything else blocks: `allow` missing or not `true`
+    /// (with `reason`, if given), a `message` that is not text, no output, any other output,
+    /// a non-zero exit, a hook that cannot be run and one still running after 8s.
     pub send_hook: str = "",
     /// Outbound guard script (`HW_OUTBOUND_GUARD`), run as
     /// `python3 <script> --workers-live --message M --recipient R`. Exit 3 refuses the
@@ -119,21 +120,20 @@ priv fn run_send_hook(
         },
     }
     let body = out.stdout.trim()
-    if body.is_empty() {
-        return Result<str, str>.Ok(message.clone())
-    }
-    // A refusal we cannot read must not pass as consent.
+    // A refusal we cannot read, or no answer at all, must not pass as consent.
     let parsed = try std.json.Value.parse(body)
     if !body.starts_with("{") || parsed is .Err(_) {
         return Result<str, str>.Err("send hook gave unreadable output")
     }
     let root = std.json.Cursor.new(std.bytes.of_str(body))
-    let allowed = root.bool_or("allow", true) catch { std.json.Bad { .. } => true }
+    let allowed = root.bool_or("allow", false) catch { std.json.Bad { .. } => false }
     if !allowed {
         let reason = root.opt_str("reason") catch { std.json.Bad { .. } => Option<str>.None }
         return Result<str, str>.Err(reason ?? "outbound guard refused")
     }
-    let next_msg = root.opt_str("message") catch { std.json.Bad { .. } => Option<str>.None }
+    let next_msg = root.opt_str("message") catch {
+        std.json.Bad { .. } => return Result<str, str>.Err("send hook gave unreadable output")
+    }
     match next_msg {
         .Some(m) => Result<str, str>.Ok(m),
         .None => Result<str, str>.Ok(message.clone()),
@@ -149,7 +149,7 @@ priv fn quote_filled(payload: str) -> str needs { StoreBackend } {
 /// Calls the engine and, in `serve` mode, saves what was done: whatsmeow emits no event for
 /// a change this client made itself.
 priv fn call_and_record(cfg: McpConfig, action: str, args: str) -> EngineResponse needs { StoreBackend, EngineBackend } {
-    // The REST bridge fills a file reply's quote; in `serve` mode that falls to us.
+    // The REST bridge adds a disappearing chat's timer and fills a file reply's quote; in `serve` mode that falls to us.
     let payload = if cfg.records_changes && action == "send" { quote_filled(args) } else { args }
     let resp = EngineBackend.call(action, payload)
     if !cfg.records_changes || !resp.ok {
@@ -353,7 +353,7 @@ priv fn contact_reply(identifier: str, body: str) -> str {
     let fields = object_pairs(body)
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field_str("identifier", identifier.trim())
+    w.field_str("identifier", py_strip(identifier))
     for key in ["jid", "phone_number", "lid", "name", "display_name", "is_lid", "resolved"] {
         let value = "null"
         for field in fields {
@@ -428,10 +428,10 @@ priv fn dispatch_tool_call(
             let .Some(identifier) = given else {
                 return tool_failure(id_json, called_name, "Missing required argument: identifier (or phone_number / phone)")
             }
-            if identifier.trim().is_empty() {
+            if py_strip(identifier).is_empty() {
                 return tool_failure(id_json, called_name, "identifier must be non-empty")
             }
-            let found = StoreBackend.get_contact_json(identifier.trim())
+            let found = StoreBackend.get_contact_json(py_strip(identifier))
             if store_error(found) is .Some(why) {
                 return tool_failure(id_json, called_name, why)
             }
