@@ -36,7 +36,7 @@ func resolveMediaRoots(configured []string) ([]string, error) {
 				continue
 			}
 			if !filepath.IsAbs(raw) {
-				return nil, fmt.Errorf("media_roots entries must be absolute paths, got %q", raw)
+				return nil, fmt.Errorf("WHATSAPP_MEDIA_ROOTS entries must be absolute paths, got %q", raw)
 			}
 			resolved, err := canonicalizePath(raw)
 			if err != nil {
@@ -45,7 +45,7 @@ func resolveMediaRoots(configured []string) ([]string, error) {
 			roots = append(roots, resolved)
 		}
 		if len(roots) == 0 {
-			return nil, errors.New("media_roots is set but contains no valid entries")
+			return nil, errors.New("WHATSAPP_MEDIA_ROOTS is set but contains no valid entries")
 		}
 		return roots, nil
 	}

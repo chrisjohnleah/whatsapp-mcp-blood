@@ -753,7 +753,7 @@ priv fn notify_message_event(
     forward_self: bool,
     image_path: str,
     quoted_is_from_me: Option<bool>,
-) needs { http.Client, std.sys.Fs } {
+) needs { http.Client, std.sys.Fs, std.sys.Stdio } {
     let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
     let msg_id = c.str_or("id", "") catch { std.json.Bad { .. } => "" }
     let sender = c.str_or("sender", "") catch { std.json.Bad { .. } => "" }
@@ -773,7 +773,9 @@ priv fn notify_message_event(
             return
         }
         let payload = build_reaction_webhook(sender, chat_jid, is_from_me, msg_id, target_id, emoji)
-        let _ = dispatch_message_webhook(wh_cfg, payload)
+        if !dispatch_message_webhook(wh_cfg, payload) {
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: the webhook did not take message $msg_id")
+    }
         return
     }
 
@@ -820,7 +822,9 @@ priv fn notify_message_event(
             msg_id,
         )
     }
-    let _ = dispatch_message_webhook(wh_cfg, payload)
+    if !dispatch_message_webhook(wh_cfg, payload) {
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: the webhook did not take message $msg_id")
+    }
 }
 
 priv fn name_group(mut s: Store, chat_jid: str, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
@@ -1182,7 +1186,7 @@ priv fn fetch_files(files: std.sync.Channel<str>) needs { EngineBackend, StoreBa
 }
 
 /// The webhook half, for an event `keep_engine_event` answered true for.
-priv fn post_engine_event(event_json: str, wh_cfg: WebhookConfig, forward_self: bool, now_ns: i64, image_path: str) needs { StoreBackend, http.Client, std.sys.Fs } {
+priv fn post_engine_event(event_json: str, wh_cfg: WebhookConfig, forward_self: bool, now_ns: i64, image_path: str) needs { StoreBackend, http.Client, std.sys.Fs, std.sys.Stdio } {
     let c = std.json.Cursor.new(std.bytes.of_str(event_json))
     let ev_type = c.str_or("type", "") catch {
         std.json.Bad { .. } => return,

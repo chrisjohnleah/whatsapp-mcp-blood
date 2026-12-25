@@ -60,10 +60,12 @@ def message(msg_id, content, **extra):
 class Hooks(ThreadingHTTPServer):
     def __init__(self, hang=False):
         self.seen = []
+        self.auth = []
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
+                outer.auth.append(self.headers.get("Authorization"))
                 outer.seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
                 if hang:
                     time.sleep(60)  # takes the webhook and never answers
@@ -393,6 +395,21 @@ class Webhooks(Base):
         self.until(lambda: any(h.get("messageId") == "REPLY" for h in self.hooks.seen), 20, "the reply's webhook")
         self.assertEqual([h.get("messageId") for h in self.hooks.seen], ["REPLY"])
         self.assertIs(self.hooks.seen[0].get("quotedIsFromMe"), True)
+
+
+class Parity(Base):
+    def test_a_wrong_port_stops_the_bridge(self):
+        env = dict(self.env, WHATSAPP_BRIDGE_PORT="0")
+        done = subprocess.run([BIN, "bridge", "--offline"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("invalid WHATSAPP_BRIDGE_PORT", done.stderr)
+
+    def test_a_webhook_address_with_a_password_sends_basic_auth(self):
+        self.env["WEBHOOK_URL"] = self.env["WEBHOOK_URL"].replace("//", "//name:pass@", 1)
+        self.start()
+        self.emit(message("AUTH", "hello"))
+        self.until(lambda: self.hooks.seen, 20, "the webhook")
+        self.assertEqual(self.hooks.auth[0], "Basic " + base64.b64encode(b"name:pass").decode())
 
 
 class Calls(Base):
