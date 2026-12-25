@@ -3,7 +3,7 @@ BINARY := whatsapp-mcp-blood
 ENGINE_DIR := native/wa_engine
 ENGINE_LIB := $(ENGINE_DIR)/libwa_engine.a
 
-.PHONY: all engine build test process-test mcp-compare check lint bench upstream-check clean
+.PHONY: all engine build test process-test mcp-compare old-suite check lint bench upstream-check clean
 
 all: engine build
 
@@ -44,3 +44,7 @@ clean:
 # Needs a checkout of the Python server; see the script.
 mcp-compare: .blood/bridge-test
 	python3 -B tests/mcp_old_vs_new.py
+
+# The Python server's own tests, run against this one.
+old-suite: .blood/bridge-test
+	python3 -B tests/old_suite/run.py

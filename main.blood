@@ -20,6 +20,10 @@ priv fn usage_text() -> str {
       WHATSAPP_BRIDGE_PORT                    Bridge REST port (default 8080)
       WHATSAPP_BRIDGE_TOKEN                   Bearer token (or .bridge-token beside whatsapp.db)
       WHATSAPP_API_URL                        Bridge REST URL for mcp mode
+      WHATSAPP_MCP_TRANSPORT                  stdio (default), http or sse, for mcp mode
+      WHATSAPP_MCP_HOST / WHATSAPP_MCP_PORT   Where http and sse listen (127.0.0.1:8000)
+      WHATSAPP_PARENT_WATCHDOG_S              How often stdio mcp checks its parent is there (30)
+      WHATSAPP_MEDIA_ROOTS                    Folders the bridge accepts media from
       WEBHOOK_URL / WEBHOOK_ENABLED           Outbound webhook delivery settings
       WA_ALLOW_OWN_MESSAGE_CHANGES=1          Enable edit_message and delete_message MCP tools
       WA_SEND_DISABLED=1                      Refuse every MCP tool that changes anything on WhatsApp
@@ -194,6 +198,17 @@ priv fn serve_bridge(
 priv fn run_mcp_mode(cfg: Config, offline: bool) -> u8
     needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, ProcessC, std.os.Libc }
 {
+    let listen = match resolve_listen(
+        std.sys.Env.var("WHATSAPP_MCP_TRANSPORT") ?? "",
+        std.sys.Env.var("WHATSAPP_MCP_HOST") ?? "",
+        std.sys.Env.var("WHATSAPP_MCP_PORT") ?? "",
+    ) {
+        .Ok(found) => found,
+        .Err(reason) => {
+            std.sys.Stdio.eprintln(reason)
+            return 1u8
+        },
+    }
     let rt = McpRuntime {
         db_path: cfg.db_path.clone(),
         whatsmeow_db_path: cfg.whatsmeow_db_path.clone(),
@@ -206,7 +221,11 @@ priv fn run_mcp_mode(cfg: Config, offline: bool) -> u8
         allow_private_ips: true,
     }
     provide { http.ClientFetch(client_cfg) } {
-        run_mcp_stdio(rt)
+        if listen.transport == "stdio" {
+            run_mcp_stdio(rt)
+        } else {
+            serve_mcp_http(listen, rt)
+        }
     }
 }
 

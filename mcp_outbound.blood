@@ -18,7 +18,7 @@ priv fn first_chars(s: str, n: u64) -> str {
 
 /// Why `quoted_message_id` may not be quoted in `recipient`'s chat, if it may not.
 /// A quote-reply must name a real message in that chat; fails closed.
-priv fn quoted_refusal(recipient: str, quoted_message_id: str) -> Option<str> needs { StoreBackend } {
+priv fn quoted_refusal(messages_db: str, recipient: str, quoted_message_id: str) -> Option<str> needs { std.sys.Fs } {
     if quoted_message_id.is_empty() {
         return .None
     }
@@ -29,10 +29,11 @@ priv fn quoted_refusal(recipient: str, quoted_message_id: str) -> Option<str> ne
     }
     let bare = recipient.trim()
     let chat = if !bare.is_empty() && !bare.contains("@") { "$bare@s.whatsapp.net" } else { bare.clone() }
-    if StoreBackend.get_message_sender_json(chat, qid).is_none() {
-        return .Some("quoted id $shown not in chat $chat")
+    match message_in_chat(messages_db, qid, chat) {
+        .Ok(true) => .None,
+        .Ok(false) => .Some("quoted id $shown not in chat $chat"),
+        .Err(reason) => .Some("quoted-id check failed: $reason"),
     }
-    .None
 }
 
 /// Runs the operator's outbound guard: `python3 <script> --workers-live ...`.

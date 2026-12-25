@@ -8,10 +8,12 @@ Everything in here is made up.
 """
 
 import base64
+import http.client
 import json
 import os
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -40,6 +42,7 @@ class Stub(ThreadingHTTPServer):
         self.seen = []
         self.extra = {}  # fields added to every reply
         self.status, self.raw = 200, None  # or another status, or these exact bytes
+        self.delay = 0  # seconds before answering
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -62,6 +65,7 @@ class Stub(ThreadingHTTPServer):
                 reply = json.dumps(dict({"success": True, "ok": True, "message": "done"}, **outer.extra)).encode()
                 if outer.raw is not None:
                     reply = outer.raw
+                time.sleep(outer.delay)
                 self.send_response(outer.status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(reply)))
@@ -163,6 +167,15 @@ class QuotedIds(Server):
                     answer = self.call(tool, dict(arguments, recipient=GROUP, quoted_message_id=quoted))
                     self.assertEqual(answer, {"success": False, "message": f"outbound blocked: {why}"})
                     self.assertEqual(self.stub.seen, [])
+
+    def test_a_database_it_cannot_read_is_not_reported_as_a_missing_message(self):
+        with sqlite3.connect(self.db) as db:
+            db.execute("DROP TABLE messages")
+        db.close()
+        answer = self.call("send_message", {"recipient": GROUP, "message": "x", "quoted_message_id": "IN-GROUP"})
+        # The words after the colon are the SQLite library's own.
+        self.assertTrue(answer["message"].startswith("outbound blocked: quoted-id check failed: "), answer)
+        self.assertEqual(self.stub.seen, [])
 
     def test_a_real_quoted_id_is_sent(self):
         for tool, arguments in self.senders():
@@ -647,6 +660,113 @@ class LongRunning(Server):
             time.sleep(0.05)
         os.kill(child, signal.SIGKILL)
         self.fail("the server outlived its parent")
+
+
+class Transports(Server):
+    """streamable-http and sse, as the Python server's FastMCP serves them."""
+
+    ACCEPT = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+
+    def serve(self, transport):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            self.port = probe.getsockname()[1]
+        self.assertNotIn(self.port, (8765, 8766))
+        env = dict(self.env, WHATSAPP_MCP_TRANSPORT=transport, WHATSAPP_MCP_PORT=str(self.port))
+        process = subprocess.Popen([BIN, "mcp"], cwd=self.tmp, env=env, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
+                return process
+            except OSError:
+                time.sleep(0.05)
+        self.fail("did not start")
+
+    def open(self, method, path, body=None, headers=None):
+        """The connection and response, left open for a stream."""
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        self.addCleanup(connection.close)
+        connection.request(method, path, body=body, headers=headers or {})
+        response = connection.getresponse()
+        self.addCleanup(response.close)
+        return response
+
+    def post(self, path, message, headers):
+        response = self.open("POST", path, json.dumps(message), headers)
+        return response.status, response.getheader("mcp-session-id"), response.read().decode()
+
+    def event(self, stream):
+        """The next event on a stream as (name, data), past any keep-alive."""
+        name = data = None
+        while True:
+            line = stream.readline().decode()
+            self.assertTrue(line, "the stream ended")
+            line = line.rstrip("\r\n")
+            if line.startswith("event: "):
+                name = line[7:]
+            elif line.startswith("data: "):
+                data = line[6:]
+            elif not line and data is not None:
+                return name, data
+
+    INIT = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+
+    def test_streamable_http_sessions(self):
+        self.serve("http")
+        status, session, body = self.post("/mcp", self.INIT, self.ACCEPT)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body.split("data: ")[1])["result"]["serverInfo"]["name"], "whatsapp")
+        headers = dict(self.ACCEPT, **{"mcp-session-id": session})
+        ping = {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+        self.assertEqual(self.post("/mcp", ping, headers)[2],
+                         'event: message\r\ndata: {"jsonrpc":"2.0","id":2,"result":{}}\r\n\r\n')
+        call = {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "list_chats", "arguments": {}}}
+        self.assertIn("Test group", self.post("/mcp", call, headers)[2])
+        self.assertEqual(self.post("/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"}, headers)[0], 202)
+        status, _, body = self.post("/mcp", ping, self.ACCEPT)
+        self.assertEqual((status, json.loads(body)["error"]["message"]), (400, "Bad Request: Missing session ID"))
+        self.assertEqual(self.post("/mcp", ping, dict(headers, Host="evil.example"))[0], 421)
+        self.assertEqual(self.post("/mcp", ping, dict(headers, Origin="http://evil.example"))[0], 403)
+        self.assertEqual(self.post("/mcp", ping, dict(headers, Accept="application/json"))[0], 406)
+        self.assertEqual(self.open("GET", "/mcp", headers=headers).status, 200)
+        self.assertEqual(self.open("GET", "/mcp", headers=headers).status, 409)
+        self.assertEqual(self.open("DELETE", "/mcp", headers=headers).status, 200)
+        self.assertEqual(self.post("/mcp", ping, headers)[0], 404)
+
+    def test_sse_accepts_a_message_before_working_on_it(self):
+        self.serve("sse")
+        stream = self.open("GET", "/sse", headers={"Accept": "text/event-stream"})
+        name, endpoint = self.event(stream)
+        self.assertEqual(name, "endpoint")
+        self.stub.delay = 2
+        send = {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {"name": "send_message", "arguments": {"recipient": GROUP, "message": "hello"}}}
+        started = time.monotonic()
+        status, _, body = self.post(endpoint, send, {"Content-Type": "application/json"})
+        self.assertEqual((status, body), (202, "Accepted"))
+        self.assertLess(time.monotonic() - started, 1.5)
+        name, data = self.event(stream)
+        self.assertEqual((name, json.loads(data)["id"]), ("message", 7))
+        unknown = "/messages/?session_id=" + "0" * 32
+        self.assertEqual(self.post(unknown, send, {"Content-Type": "application/json"})[0], 404)
+        self.assertEqual(len(self.stub.seen), 1)
+
+    def test_a_bad_setting_is_refused_in_the_old_words(self):
+        for env, said in [
+            ({"WHATSAPP_MCP_TRANSPORT": "smoke"}, "Invalid WHATSAPP_MCP_TRANSPORT='smoke'"),
+            ({"WHATSAPP_MCP_TRANSPORT": "http", "WHATSAPP_MCP_PORT": "eighty"}, "'eighty'; must be an integer"),
+            ({"WHATSAPP_MCP_TRANSPORT": "sse", "WHATSAPP_MCP_PORT": "70000"}, "must be between 1 and 65535"),
+        ]:
+            done = self.run_bin(["mcp"], "", env)
+            self.assertEqual(done.returncode, 1, env)
+            self.assertIn(said, done.stderr)
+        # stdio does not read them, so a stray one breaks nothing.
+        done = self.run_bin(["mcp"], '{"jsonrpc":"2.0","id":1,"method":"ping"}\n', {"WHATSAPP_MCP_PORT": "eighty"})
+        self.assertEqual(json.loads(done.stdout)["result"], {})
 
 
 if __name__ == "__main__":

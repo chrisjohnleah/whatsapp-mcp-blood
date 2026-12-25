@@ -600,6 +600,23 @@ priv fn table_exists(mut db: bsqlite.Database, table: str) -> bool needs { std.s
     rows.len() > 0
 }
 
+/// Whether the message is in that chat. Reads only the two columns that say so,
+/// and reports a database it cannot read instead of answering "no".
+priv fn message_in_chat(db_path: str, message_id: str, chat_jid: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(db_path) catch {
+        e => return Result<bool, str>.Err(bsqlite.error_text(e))
+    }
+    db.set_busy_timeout(std.time.millis(STORE_BUSY_TIMEOUT_MS))
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(message_id), bsqlite.OwnedVal.text(chat_jid)]
+    let found = try db.query_params("SELECT 1 FROM messages WHERE id = ? AND chat_jid = ? LIMIT 1", params.view_of())
+    let answer: Result<bool, str> = match found {
+        .Ok(rows) => .Ok(rows.len() > 0),
+        .Err(e) => .Err(bsqlite.error_text(e)),
+    }
+    bsqlite.Database.close(move db)
+    answer
+}
+
 priv fn ensure_column(mut db: bsqlite.Database, cols: Set<str>, table: str, column: str, spec: str) needs { std.sys.Fs } fails { StoreError } {
     if cols.contains(column) {
         return

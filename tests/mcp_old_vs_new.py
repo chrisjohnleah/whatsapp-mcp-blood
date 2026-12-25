@@ -26,9 +26,21 @@ Kept on purpose, because this server does better (counted as "explained"):
     still found, and every extra one contains the words;
   * "%" and "_" in a chat or contact search mean themselves, not wildcards: every
     hit is one of Python's and contains the words.
+Over http and sse the same requests go to both, and status, body, content type,
+Location, Allow and whether a session id comes back are compared. Treated as
+the same there:
+  * session ids and ports, which are new each run;
+  * how a reply is framed (length or chunks, keep-alive headers, charset) and
+    the line ending of an SSE stream, where the standard allows either;
+  * the detail after "Parse error:" and "Validation error:", a library's own
+    description of a body no MCP client sends;
+  * the log notification the Python SSE server also pushes for such a body;
+  * the body and Allow header of a wrong method on the two SSE paths;
+  * a "text/plain" content type on short replies Python sends without one.
 """
 
 import argparse
+import http.client
 import json
 import os
 import random
@@ -558,6 +570,126 @@ def picture_files(tmp, ffmpeg):
     return files
 
 
+def over_the_network(command, env, cwd, transport):
+    """What one server answers over http or sse, as comparable rows."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    assert port not in (8765, 8766)
+    process = subprocess.Popen(command, env=dict(env, WHATSAPP_MCP_TRANSPORT=transport, WHATSAPP_MCP_PORT=str(port)),
+                               cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    opened, rows_seen = [], []
+
+    def open_(method, path, body=None, headers={}):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+        connection.request(method, path, body=body, headers=headers)
+        response = connection.getresponse()
+        opened.extend((response, connection))
+        return response
+
+    def plain(text):
+        text = re.sub(r"[0-9a-f]{32}", "<id>", text.replace(str(port), "PORT").replace("\r\n", "\n"))
+        return re.sub(r'((?:Parse|Validation) error:)(?:[^"\\]|\\.)*', r"\1 ...", text)
+
+    def note(label, response, body):
+        kind = (response.getheader("content-type") or "").split(";")[0]
+        text, allow = plain(body), response.getheader("allow")
+        if transport == "sse" and response.status == 405:
+            text, allow, kind = "", None, ""
+        if not text or kind == "text/plain":
+            kind = ""
+        rows_seen.append((label, response.status, text, kind, plain(response.getheader("location") or ""), allow,
+                          response.getheader("mcp-session-id") is not None))
+
+    def send(label, method, path, message=None, headers={}):
+        body = message if message is None or isinstance(message, str) else json.dumps(message)
+        response = open_(method, path, body, headers)
+        note(label, response, response.read().decode())
+        return response
+
+    def event(stream):
+        lines = []
+        while True:
+            line = stream.readline().decode().rstrip("\r\n")
+            if line.startswith(":"):
+                continue
+            if not line and lines:
+                return "\n".join(lines)
+            if not line:
+                continue
+            lines.append(line)
+
+    ping = {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "compare", "version": "1"}}}
+    call = {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_chats", "arguments": {}}}
+    note_ = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    try:
+        for _ in range(200):
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+                break
+            except OSError:
+                time.sleep(0.05)
+        if transport == "http":
+            accept = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+            first = send("initialize", "POST", "/mcp", init, accept)
+            known = dict(accept, **{"mcp-session-id": first.getheader("mcp-session-id"),
+                                    "mcp-protocol-version": "2025-06-18"})
+            for label, message, headers in [
+                    ("initialized", note_, known), ("ping", ping, known), ("call", call, known),
+                    ("list", {"jsonrpc": "2.0", "id": "s", "method": "tools/list"}, known),
+                    ("no session", ping, accept), ("bad session", ping, dict(known, **{"mcp-session-id": "nope"})),
+                    ("json only", ping, dict(known, Accept="application/json")),
+                    ("any accept", ping, dict(known, Accept="*/*")),
+                    ("content type", ping, dict(known, **{"Content-Type": "text/plain"})),
+                    ("not json", "{nope", known), ("not rpc", {"id": 1}, known),
+                    ("version", ping, dict(known, **{"mcp-protocol-version": "1999-01-01"})),
+                    ("host", ping, dict(known, Host="evil.example")),
+                    ("origin", ping, dict(known, Origin="http://evil.example")),
+                    ("local origin", ping, dict(known, Origin="http://localhost:3000"))]:
+                send(label, "POST", "/mcp", message, headers)
+            send("trailing slash", "POST", "/mcp/", ping, known)
+            send("other path", "GET", "/nothing")
+            send("put", "PUT", "/mcp", None, known)
+            send("get without sse", "GET", "/mcp", None, dict(known, Accept="application/json"))
+            stream = open_("GET", "/mcp", None, known)
+            note("stream", stream, "")
+            send("second stream", "GET", "/mcp", None, known)
+            send("delete", "DELETE", "/mcp", None, known)
+            send("after delete", "POST", "/mcp", ping, known)
+        else:
+            stream = open_("GET", "/sse", None, {"Accept": "text/event-stream"})
+            first = event(stream)
+            note("stream", stream, plain(first))
+            endpoint = first.split("data: ")[1]
+            kind = {"Content-Type": "application/json"}
+            for label, message in [("initialize", init), ("initialized", note_), ("ping", ping), ("call", call)]:
+                send(label, "POST", endpoint, message, kind)
+                if "id" in message:
+                    rows_seen.append((f"{label} on the stream", plain(event(stream))))
+            for label, method, path, message, headers in [
+                    ("no session id", "POST", "/messages/", ping, kind),
+                    ("bad session id", "POST", "/messages/?session_id=zzz", ping, kind),
+                    ("unknown session", "POST", "/messages/?session_id=" + "0" * 32, ping, kind),
+                    ("not json", "POST", endpoint, "{nope", kind),
+                    ("content type", "POST", endpoint, ping, {"Content-Type": "text/plain"}),
+                    ("host", "POST", endpoint, ping, dict(kind, Host="evil.example")),
+                    ("stream host", "GET", "/sse", None, {"Host": "evil.example"}),
+                    ("stream origin", "GET", "/sse", None, {"Origin": "http://evil.example"}),
+                    ("trailing slash", "GET", "/sse/", None, {}),
+                    ("missing slash", "POST", "/messages?session_id=" + "0" * 32, ping, kind),
+                    ("get messages", "GET", "/messages/", None, {}), ("post sse", "POST", "/sse", ping, kind)]:
+                send(label, method, path, message, headers)
+    finally:
+        for one in opened:
+            one.close()
+        process.kill()
+        process.wait()
+    return rows_seen
+
+
 def once(seen):
     """The requests, with an immediately repeated typing read counted once."""
     return [one for i, one in enumerate(seen) if not (i and one == seen[i - 1] and one[0] == "GET")]
@@ -708,11 +840,20 @@ def main():
                 act(f"{seconds}s slow", tool, args)
             stub.delay = 0
 
+        for transport in ("http", "sse"):
+            left = over_the_network([OLD_PYTHON, "-B", os.path.join(OLD, "main.py")], env, tmp, transport)
+            right = over_the_network([BIN, "mcp"], env, tmp, transport)
+            for one, other in zip(left, right):
+                compare(f"{transport} {one[0]}", {}, list(one), list(other))
+            if len(left) != len(right):
+                differences.setdefault(f"{transport} rows", []).append(({}, len(left), len(right)))
+
         actions = sum(n for label, n in counts.items() if " reply (" in label)
         print(f"read calls: {reads}")
         print(f"action calls: {actions}, bridge requests compared: "
               f"{sum(n for label, n in counts.items() if label.endswith(' request'))}")
         print(f"protocol checks: {sum(n for label, n in counts.items() if label.startswith('protocol '))}")
+        print(f"http and sse checks: {sum(n for l, n in counts.items() if l.startswith(('http ', 'sse ')))}")
         for label, n in sorted(explained.items()):
             print(f"explained: {n} {label}")
         total = sum(len(v) for v in differences.values())

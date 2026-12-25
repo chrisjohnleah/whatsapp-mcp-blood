@@ -1,0 +1,441 @@
+namespace whatsapp_mcp_blood
+
+// The two network transports the Python server offers: streamable HTTP (POST
+// /mcp) and SSE (GET /sse with POST /messages/). Requests are answered one at a
+// time, as they are there: its tools block the event loop.
+
+priv const PATH_MCP: str = "/mcp"
+priv const PATH_SSE: str = "/sse"
+priv const PATH_MESSAGES: str = "/messages/"
+priv const PROTOCOL_VERSIONS: str = "2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25"
+
+priv struct McpListen {
+    /// "stdio", "streamable-http" or "sse".
+    pub transport: str,
+    pub host: str,
+    pub addr: u32,
+    pub port: u16,
+}
+
+priv fn ipv4(host: str) -> Option<u32> {
+    if host == "localhost" {
+        return .Some(http.LOOPBACK)
+    }
+    let parts = std.text.split(host, ".")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let addr = 0u32
+    for part in parts {
+        let value = std.num.parse_i64(part) catch { _ => return .None }
+        if value < 0i64 || value > 255i64 {
+            return .None
+        }
+        addr = addr * 256u32 + value.to_u32()
+    }
+    .Some(addr)
+}
+
+/// `WHATSAPP_MCP_TRANSPORT`, `_HOST` and `_PORT`, refused in the old words. Host
+/// and port are read only for a network transport, so a bad one cannot break a
+/// stdio launch.
+priv fn resolve_listen(transport: str, host: str, port: str) -> Result<McpListen, str> {
+    let given = std.text.ascii_lower_str(transport.trim())
+    let name = match given {
+        "" | "stdio" => "stdio",
+        "http" | "streamable-http" | "streamable_http" => "streamable-http",
+        "sse" => "sse",
+        _ => return Result<McpListen, str>.Err("Invalid WHATSAPP_MCP_TRANSPORT=${python_str_repr(transport)}; recommended values: stdio, http, sse (http maps to the spec's streamable-http transport; all accepted inputs: http, sse, stdio, streamable-http, streamable_http)"),
+    }
+    if name == "stdio" {
+        return Result<McpListen, str>.Ok(McpListen { transport: "stdio", host: "", addr: 0u32, port: 0u16 })
+    }
+    let at = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() }
+    let number = port.trim()
+    let value = if number.is_empty() {
+        8000i64
+    } else {
+        std.num.parse_i64(number) catch {
+            _ => return Result<McpListen, str>.Err("Invalid WHATSAPP_MCP_PORT=${python_str_repr(number)}; must be an integer"),
+        }
+    }
+    if value < 1i64 || value > 65535i64 {
+        return Result<McpListen, str>.Err("Invalid WHATSAPP_MCP_PORT=${python_str_repr(number)}; must be between 1 and 65535")
+    }
+    let .Some(addr) = ipv4(at) else {
+        return Result<McpListen, str>.Err("WHATSAPP_MCP_HOST=${python_str_repr(at)}: give an IPv4 address or localhost")
+    }
+    Result<McpListen, str>.Ok(McpListen { transport: name, host: at.clone(), addr, port: value.to_u16() })
+}
+
+// ------------------------------------------------------------
+// Requests
+// ------------------------------------------------------------
+
+priv fn header_value(req: http.Request, name: str) -> str {
+    req.header(name) ?? ""
+}
+
+priv fn local_origin(value: str, scheme: str) -> bool {
+    for name in ["127.0.0.1", "localhost", "[::1]"] {
+        if value.starts_with("$scheme$name:") {
+            return true
+        }
+    }
+    false
+}
+
+/// The Python server's DNS-rebinding protection: a web page must not be able to
+/// drive this server through a name it points at this machine.
+priv fn security_refusal(req: http.Request, is_post: bool) -> Option<http.Response> {
+    if is_post && !std.text.ascii_lower_str(header_value(req, "content-type")).starts_with("application/json") {
+        return .Some(http.Response.text(400u16, "Invalid Content-Type header"))
+    }
+    if !local_origin(header_value(req, "host"), "") {
+        return .Some(http.Response.text(421u16, "Invalid Host header"))
+    }
+    let origin = header_value(req, "origin")
+    if !origin.is_empty() && !local_origin(origin, "http://") {
+        return .Some(http.Response.text(403u16, "Invalid Origin header"))
+    }
+    .None
+}
+
+priv fn rpc_failure(status: u16, code: i64, message: str) -> http.Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_str("id", "server-error")
+    w.field_object("error") { err =>
+        err.field_i64("code", code)
+        err.field_str("message", message)
+    }
+    w.end_object()
+    http.Response.text(status, w.finish()).with_content_type("application/json")
+}
+
+priv fn request_text(req: http.Request) -> str {
+    let bytes = req.body_bytes()
+    if bytes.len == 0u64 {
+        return ""
+    }
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => "" }
+}
+
+/// Whether the body is one JSON-RPC message.
+priv fn is_message(body: str) -> bool {
+    json_kind(body) == .Object && member_text(body, "jsonrpc") == "2.0"
+        && (member(body, "method").is_some() || member(body, "result").is_some() || member(body, "error").is_some())
+}
+
+priv fn new_session_id() -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(16u64) catch { _ => return "" }
+    let hex = std.bytes.of_str("0123456789abcdef")
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0u64..bytes.len() {
+        out.push_byte(hex[(bytes[i] / 16u8).to_u64()])
+        out.push_byte(hex[(bytes[i] % 16u8).to_u64()])
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// The stream a client may hold open for messages the server starts itself. It
+/// sends none; only one is allowed per session.
+priv fn listen_stream(conn: http.ConnId, id: str) -> http.Outcome needs { http.SseHub } {
+    let topic = "get:$id"
+    if http.SseHub.subscriber_count(topic) > 0u64 {
+        return http.Outcome.Reply(rpc_failure(409u16, JSONRPC_INVALID_REQUEST,
+            "Conflict: Only one SSE stream is allowed per session").with_header("mcp-session-id", id))
+    }
+    let _ = http.SseHub.subscribe(conn, topic)
+    let head = try http.ResponseHead.sse().with_header("mcp-session-id", id)
+    match head {
+        .Ok(found) => http.Outcome.Sse { head: found, config: http.SseConfig { heartbeat_ms: 15_000u64 } },
+        .Err(_) => http.Outcome.Abort,
+    }
+}
+
+/// The streamable HTTP endpoint. `sessions` are the ids handed out and not ended.
+priv fn streamable_reply(
+    mut req: http.Request,
+    conn: http.ConnId,
+    rt: McpRuntime,
+    sessions: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+) -> http.Outcome
+    needs { http.SseHub, http.Client, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+        std.sys.Stdio }
+{
+    let method = req.method()
+    let is_post = method == .Post
+    if security_refusal(req, is_post) is .Some(refusal) {
+        return http.Outcome.Reply(refusal)
+    }
+    let session = header_value(req, "mcp-session-id")
+    if !session.is_empty() {
+        let known = sessions.with_mutex { list => list.contains(session) }
+        if !known {
+            return http.Outcome.Reply(rpc_failure(404u16, JSONRPC_INVALID_REQUEST, "Session not found"))
+        }
+    }
+    let id = if session.is_empty() { new_session_id() } else { session.clone() }
+    let accept = std.text.ascii_lower_str(header_value(req, "accept"))
+    if method != .Post && method != .Get && method != .Delete {
+        return http.Outcome.Reply(rpc_failure(405u16, JSONRPC_INVALID_REQUEST, "Method Not Allowed")
+            .with_header("Allow", "GET, POST, DELETE").with_header("mcp-session-id", id))
+    }
+    if is_post && !(accept.contains("application/json") && accept.contains("text/event-stream")) {
+        return http.Outcome.Reply(rpc_failure(406u16, JSONRPC_INVALID_REQUEST,
+            "Not Acceptable: Client must accept both application/json and text/event-stream")
+            .with_header("mcp-session-id", id))
+    }
+    if method == .Get && !accept.contains("text/event-stream") {
+        return http.Outcome.Reply(rpc_failure(406u16, JSONRPC_INVALID_REQUEST, "Not Acceptable: Client must accept text/event-stream")
+            .with_header("mcp-session-id", id))
+    }
+    let body = if is_post { request_text(req) } else { "" }
+    let starting = is_post && is_message(body) && member_text(body, "method") == "initialize"
+    if is_post && (try std.json.Value.parse(body)) is .Err(_) {
+        return http.Outcome.Reply(rpc_failure(400u16, JSONRPC_PARSE_ERROR, "Parse error: ${python_json_error(body)}")
+            .with_header("mcp-session-id", id))
+    }
+    if is_post && !is_message(body) {
+        return http.Outcome.Reply(rpc_failure(400u16, JSONRPC_INVALID_PARAMS, "Validation error: not a JSON-RPC 2.0 message")
+            .with_header("mcp-session-id", id))
+    }
+    if !starting {
+        if session.is_empty() {
+            return http.Outcome.Reply(rpc_failure(400u16, JSONRPC_INVALID_REQUEST, "Bad Request: Missing session ID")
+                .with_header("mcp-session-id", id))
+        }
+        let version = header_value(req, "mcp-protocol-version")
+        if !version.is_empty() && !PROTOCOL_VERSIONS.split(", ").contains(version) {
+            return http.Outcome.Reply(rpc_failure(400u16, JSONRPC_INVALID_REQUEST,
+                "Bad Request: Unsupported protocol version: $version. Supported versions: $PROTOCOL_VERSIONS")
+                .with_header("mcp-session-id", id))
+        }
+    }
+    if method == .Delete {
+        sessions.with_mutex { list =>
+            let kept: Vec<str> = []
+            for one in list {
+                if one != id {
+                    kept.push(one.clone())
+                }
+            }
+            list = kept
+        }
+        return http.Outcome.Reply(
+            http.Response.text(200u16, "").with_content_type("application/json").with_header("mcp-session-id", id))
+    }
+    if method == .Get {
+        return listen_stream(conn, id)
+    }
+    if starting && session.is_empty() {
+        sessions.with_mutex { list => list.push(id.clone()) }
+    }
+    let .Some(reply) = answer_request(rt, body) else {
+        return http.Outcome.Reply(
+            http.Response.text(202u16, "").with_content_type("application/json").with_header("mcp-session-id", id))
+    }
+    http.Outcome.Reply(http.Response.text(200u16, "event: message\r\ndata: $reply\r\n\r\n")
+        .with_content_type("text/event-stream")
+        .with_header("Cache-Control", "no-cache, no-transform")
+        .with_header("x-accel-buffering", "no")
+        .with_header("mcp-session-id", id))
+}
+
+/// A message accepted over SSE and not yet answered.
+priv struct McpPosted {
+    pub session: str,
+    pub body: str,
+}
+
+/// `POST /messages/`: accepted at once; the ticker answers down the session's stream.
+priv fn sse_message(mut req: http.Request, posted: std.sync.Shared<std.sync.Mutex<Vec<McpPosted>>>) -> http.Response
+    needs { http.SseHub }
+{
+    if security_refusal(req, true) is .Some(refusal) {
+        return refusal
+    }
+    let bytes = req.query()
+    let query = if bytes.len == 0u64 { "" } else { std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => "" } }
+    let session = ""
+    for part in std.text.split(query, "&") {
+        if part.starts_with("session_id=") {
+            session = part[11u64..part.len()].clone()
+        }
+    }
+    if session.is_empty() {
+        return http.Response.text(400u16, "session_id is required")
+    }
+    let data = std.bytes.of_str(session)
+    let hex = data.len() == 32u64
+    for i in 0u64..data.len() {
+        let b = data[i]
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8) || b == 45u8) {
+            hex = false
+        }
+    }
+    if !hex {
+        return http.Response.text(400u16, "Invalid session ID")
+    }
+    if std.text.ascii_lower_str(session) != session || http.SseHub.subscriber_count(session) == 0u64 {
+        return http.Response.text(404u16, "Could not find session")
+    }
+    let body = request_text(req)
+    if (try std.json.Value.parse(body)) is .Err(_) || !is_message(body) {
+        return http.Response.text(400u16, "Could not parse message")
+    }
+    posted.with_mutex { list => list.push(McpPosted { session: session.clone(), body: body.clone() }) }
+    http.Response.text(202u16, "Accepted")
+}
+
+/// Answers one accepted message per tick, in the order they came.
+pub layer McpTicker(
+    rt: McpRuntime,
+    posted: std.sync.Shared<std.sync.Mutex<Vec<McpPosted>>>,
+): http.Ticker needs { http.SseHub, http.Client, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let next = posted.with_mutex { list =>
+            if list.is_empty() {
+                Option<McpPosted>.None
+            } else {
+                let first = McpPosted { session: list[0u64].session.clone(), body: list[0u64].body.clone() }
+                let rest: Vec<McpPosted> = []
+                for i in 1u64..list.len() {
+                    rest.push(McpPosted { session: list[i].session.clone(), body: list[i].body.clone() })
+                }
+                list = rest
+                Option<McpPosted>.Some(first)
+            }
+        }
+        if next is .Some(message) {
+            if answer_request(rt, message.body) is .Some(reply) {
+                let _ = http.SseHub.publish(message.session, http.SseFrame { event: "message", data: reply })
+            }
+        }
+        http.TickAction.Continue
+    }
+}
+
+// ------------------------------------------------------------
+// The server
+// ------------------------------------------------------------
+
+/// Where a path with a stray or missing trailing slash is sent.
+priv fn redirect(req: http.Request, to: str) -> http.Response {
+    let bytes = req.query()
+    let query = if bytes.len == 0u64 { "" } else { std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => "" } }
+    let tail = if query.is_empty() { "" } else { "?$query" }
+    http.Response.text(307u16, "").with_header("location", "http://${header_value(req, "host")}$to$tail")
+}
+
+pub layer McpExchange(
+    rt: McpRuntime,
+    transport: str,
+    sessions: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    posted: std.sync.Shared<std.sync.Mutex<Vec<McpPosted>>>,
+): http.Exchange needs { http.SseHub, http.Client, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Stdio }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        if transport == "sse" {
+            b.add(.Get, PATH_SSE, 1u32)?
+            b.add(.Post, PATH_MESSAGES, 2u32)?
+            b.add(.Get, "/sse/", 7u32)?
+            b.add(.Post, "/messages", 8u32)?
+        } else {
+            b.add(.Get, PATH_MCP, 3u32)?
+            b.add(.Post, PATH_MCP, 4u32)?
+            b.add(.Delete, PATH_MCP, 5u32)?
+            b.add(.Put, PATH_MCP, 6u32)?
+            b.add(.Get, "/mcp/", 9u32)?
+            b.add(.Post, "/mcp/", 10u32)?
+            b.add(.Delete, "/mcp/", 11u32)?
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let route = req.route_id()
+        if route == 1u32 {
+            if security_refusal(req, false) is .Some(refusal) {
+                return http.Outcome.Reply(refusal)
+            }
+            let session = new_session_id()
+            let _ = http.SseHub.subscribe(meta.conn_id, session)
+            let _ = http.SseHub.push_to(meta.conn_id,
+                http.SseFrame { event: "endpoint", data: "$PATH_MESSAGES?session_id=$session" })
+            return http.Outcome.Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000u64 } }
+        }
+        if route == 2u32 {
+            return http.Outcome.Reply(sse_message(mut req, posted))
+        }
+        if route >= 3u32 && route <= 6u32 {
+            return streamable_reply(mut req, meta.conn_id, rt, sessions)
+        }
+        if route == 7u32 {
+            return http.Outcome.Reply(redirect(req, PATH_SSE))
+        }
+        if route == 8u32 {
+            return http.Outcome.Reply(redirect(req, PATH_MESSAGES))
+        }
+        if route >= 9u32 && route <= 11u32 {
+            return http.Outcome.Reply(redirect(req, PATH_MCP))
+        }
+        if meta.match_status == 405u16 {
+            return http.Outcome.Reply(http.Response.text(405u16, "Method Not Allowed"))
+        }
+        http.Outcome.Reply(http.Response.text(404u16, "Not Found"))
+    }
+}
+
+priv fn bind_and_serve(
+    listen: McpListen,
+    rt: McpRuntime,
+    sessions: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    posted: std.sync.Shared<std.sync.Mutex<Vec<McpPosted>>>,
+) -> u8
+    needs { http.Ticker, http.SseHub, http.PipeLane, http.WorkerLane, http.Client, std.sys.Net, std.sys.Poll,
+        std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio }
+{
+    try {
+        // Only SSE has work to do between requests.
+        let tick_ms = if listen.transport == "sse" { Option<u64>.Some(20u64) } else { Option<u64>.None }
+        let server_config = http.ServerConfig { addr: listen.addr, port: listen.port, tick_ms }
+        let (server, handle) = http.BoundServer.bind(move server_config)?
+        defer handle.release()
+        std.sys.Stdio.eprintln("WhatsApp MCP server listening on ${listen.host}:${listen.port} via ${listen.transport}")
+        let served: Option<()> = provide { McpExchange(rt, listen.transport.clone(), sessions, posted) } {
+            try server.run()
+        }
+        if served is .Some(()) { 0u8 } else { 1u8 }
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("whatsapp-mcp-blood mcp: could not serve on ${listen.host}:${listen.port} (is the port in use?)")
+            1u8
+        },
+    }
+}
+
+/// Serves until the process is stopped.
+priv fn serve_mcp_http(listen: McpListen, rt: McpRuntime) -> u8
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env,
+        std.sys.Clock, std.sys.Stdio }
+{
+    let sessions = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move sessions)
+    let posted = std.sync.Shared.new_mutex<Vec<McpPosted>>([])
+    defer std.sync.Shared.release_mutex(move posted)
+    try {
+        provide {
+            McpTicker(rt, posted),
+            http.SseHub.Memory(http.SseHubConfig {}),
+            http.PipeLane.None,
+            http.WorkerLane.None,
+        } {
+            bind_and_serve(listen, rt, sessions, posted)
+        }
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}

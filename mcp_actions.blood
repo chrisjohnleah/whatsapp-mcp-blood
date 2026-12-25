@@ -246,14 +246,16 @@ priv fn outgoing_text(
 }
 
 /// A quoted id must be a message of that chat; an unreadable store refuses it too.
-priv fn quote_block(cfg: McpConfig, recipient: str, qid: str) -> Option<str> needs { StoreBackend } {
+priv fn quote_block(cfg: McpConfig, recipient: str, qid: str) -> Option<str> needs { std.sys.Fs } {
     if !qid.is_empty() && !cfg.store_problem.is_empty() && !std.text.upper(qid.trim()).starts_with("MSG-") {
         return .Some("quoted-id check failed: ${cfg.store_problem}")
     }
-    quoted_refusal(recipient, qid)
+    quoted_refusal(cfg.messages_db, recipient, qid)
 }
 
-priv fn send_message_result(args: std.json.Cursor, cfg: McpConfig) -> str needs { StoreBackend, EngineBackend, std.sys.Process } {
+priv fn send_message_result(args: std.json.Cursor, cfg: McpConfig) -> str
+    needs { StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs }
+{
     let recipient = str_arg(args, "recipient")
     if recipient.is_empty() {
         return refused("Recipient must be provided")
