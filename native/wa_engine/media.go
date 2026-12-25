@@ -525,6 +525,21 @@ func waMediaTypeFromCategory(mediaType string) (whatsmeow.MediaType, error) {
 	}
 }
 
+// writeWholeFile puts data at path only once all of it is on disk, so a stop or a full disk never
+// leaves half a file that looks downloaded.
+func writeWholeFile(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".download-*") // owner only
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name()) // already gone once renamed
+	_, err = f.Write(data)
+	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
 // savedUnderSenderName finds a file saved under the name the sender gave it. Two messages can
 // share that name, so it counts only when the bytes are this message's.
 func savedUnderSenderName(chatDir, filename string, sha []byte) (string, string, bool) {

@@ -787,7 +787,7 @@ func (e *Engine) handleDownload(payload string) string {
 		return marshalJSON(map[string]any{"success": false, "message": err.Error()})
 	}
 	client := e.client()
-	if client == nil || !client.IsConnected() {
+	if e.download == nil && (client == nil || !client.IsConnected()) {
 		return marshalJSON(map[string]any{"success": false, "message": "Not connected to WhatsApp"})
 	}
 	downloader := &MediaDownloader{
@@ -799,12 +799,14 @@ func (e *Engine) handleDownload(payload string) string {
 		FileEncSHA256: req.FileEncSHA256,
 		MediaType:     waType,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
+	stopping, _ := e.downloadScope()
+	ctx, cancel := context.WithTimeout(stopping, 50*time.Second)
 	defer cancel()
-	data, refreshedURL, err := downloadWithRefresh(ctx, downloader,
-		func(ctx context.Context, m *MediaDownloader) ([]byte, error) {
-			return client.Download(ctx, m)
-		},
+	fetch := e.download
+	if fetch == nil {
+		fetch = func(ctx context.Context, m *MediaDownloader) ([]byte, error) { return client.Download(ctx, m) }
+	}
+	data, refreshedURL, err := downloadWithRefresh(ctx, downloader, fetch,
 		func(ctx context.Context) (string, error) {
 			chat, err := types.ParseJID(req.ChatJID)
 			if err != nil {
@@ -834,7 +836,7 @@ func (e *Engine) handleDownload(payload string) string {
 		// A renewed link is kept even when the download then fails, as the old bridge did.
 		return marshalJSON(map[string]any{"success": false, "message": "failed to download media: " + err.Error(), "refreshed_url": refreshedURL})
 	}
-	if err := os.WriteFile(localPath, data, 0o600); err != nil {
+	if err := writeWholeFile(localPath, data); err != nil {
 		return marshalJSON(map[string]any{"success": false, "message": "failed to save media file: " + err.Error()})
 	}
 	out := map[string]any{

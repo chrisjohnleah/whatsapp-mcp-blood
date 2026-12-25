@@ -11,6 +11,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"rsc.io/qr"
 	"strings"
@@ -406,6 +407,78 @@ func TestDisconnectTakesNoMoreButKeepsTheQueue(t *testing.T) {
 	}
 	if item, ok := eng.PollEvent(0); !ok || item != "queued" {
 		t.Fatalf("the queue was lost: %q %v", item, ok)
+	}
+}
+
+func downloadRequest() string {
+	return marshalJSON(map[string]any{"message_id": "M", "chat_jid": "120363000000000001@g.us", "media_type": "document",
+		"url": "https://x.example.net/f", "media_key": []byte{1}, "file_sha256": []byte{2},
+		"file_enc_sha256": []byte{3}, "file_length": 4096, "timestamp": "2026-12-24 10:10:10+00:00"})
+}
+
+// A stopping bridge must not wait out a download, nor start another.
+func TestDisconnectAbandonsDownloads(t *testing.T) {
+	started := make(chan struct{}, 2)
+	eng := &Engine{cfg: EngineConfig{StoreDir: t.TempDir()}, events: newEventQueue(4), connection: newConnectionManager(false)}
+	eng.download = func(ctx context.Context, _ *MediaDownloader) ([]byte, error) {
+		started <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Second):
+			return []byte("too late"), nil
+		}
+	}
+	done := make(chan string, 1)
+	go func() { done <- eng.handleDownload(downloadRequest()) }()
+	<-started
+	eng.Call("disconnect", "{}")
+	select {
+	case res := <-done:
+		if !strings.Contains(res, `"success":false`) {
+			t.Fatalf("abandoned download: %s", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("still downloading after disconnect")
+	}
+	if res := eng.handleDownload(downloadRequest()); !strings.Contains(res, `"success":false`) || len(started) != 0 {
+		t.Fatalf("a download started while stopping: %s", res)
+	}
+}
+
+// Half a file at the final name would be reported as "already downloaded" for ever after.
+func TestAFailedSaveLeavesNoHalfFile(t *testing.T) {
+	eng := &Engine{cfg: EngineConfig{StoreDir: t.TempDir()}}
+	eng.download = func(context.Context, *MediaDownloader) ([]byte, error) { return make([]byte, 4096), nil }
+
+	// The disk takes the first 1024 bytes and no more.
+	signal.Ignore(syscall.SIGXFSZ)
+	defer signal.Reset(syscall.SIGXFSZ)
+	var limit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: 1024, Max: limit.Max}); err != nil {
+		t.Fatal(err)
+	}
+	failed := eng.handleDownload(downloadRequest())
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(failed, `"success":false`) {
+		t.Fatalf("save: %s", failed)
+	}
+
+	var again struct{ Message, Path string }
+	if err := json.Unmarshal([]byte(eng.handleDownload(downloadRequest())), &again); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(again.Path)
+	if again.Message != "Media downloaded" || err != nil || info.Size() != 4096 || info.Mode().Perm() != 0o600 {
+		t.Fatalf("after a failed save: %+v %v %v", again, info, err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(again.Path), ".*")); len(left) != 0 {
+		t.Fatalf("left behind: %v", left)
 	}
 }
 

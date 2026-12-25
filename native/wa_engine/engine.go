@@ -200,6 +200,13 @@ type Engine struct {
 
 	sendMu sync.Mutex // one send at a time, so each send's time limit starts at its turn
 
+	download func(context.Context, *MediaDownloader) ([]byte, error) // nil asks WhatsApp
+
+	// downloads ends when the bridge is stopping, and every download in progress with it.
+	downloadsOnce    sync.Once
+	downloads        context.Context
+	abandonDownloads context.CancelFunc
+
 	groupNames   sync.Map                                           // group JID -> subject, since message events carry none
 	groupSubject func(*whatsmeow.Client, types.JID) (string, error) // nil asks WhatsApp
 
@@ -393,10 +400,18 @@ func (e *Engine) PollEvent(timeoutMS int) (string, bool) {
 	return e.events.Poll(timeoutMS)
 }
 
+func (e *Engine) downloadScope() (context.Context, context.CancelFunc) {
+	e.downloadsOnce.Do(func() { e.downloads, e.abandonDownloads = context.WithCancel(context.Background()) })
+	return e.downloads, e.abandonDownloads
+}
+
 func (e *Engine) Call(action, payload string) string {
 	switch action {
 	case "disconnect":
 		// Stops intake ahead of exit; what is already queued can still be polled.
+		// Downloads are given up, or they would hold the exit past launchd's kill.
+		_, abandon := e.downloadScope()
+		abandon()
 		e.connection.close()
 		return okJSON()
 	case "reconnect":

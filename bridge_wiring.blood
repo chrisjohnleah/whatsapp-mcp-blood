@@ -1259,7 +1259,7 @@ priv fn post_webhooks(
             let c = std.json.Cursor.new(std.bytes.of_str(ev))
             let image = (c.str_or("media_type", "") catch { std.json.Bad { .. } => "" }) == "image"
             let ours = c.bool_or("is_from_me", false) catch { std.json.Bad { .. } => false }
-            if image && wh_cfg.enabled && (forward_self || !ours) && !queued.is_closed() {
+            if image && wh_cfg.enabled && (forward_self || !ours) && !files.is_closed() {
                 image_path = fetch_file(req)
             } else {
                 let _ = files.try_send(ev.clone())
@@ -1333,6 +1333,9 @@ pub fn run_event_loop(
         }
         // WhatsApp was told we have everything in the engine's queue, so it must not die with us.
         std.sys.Stdio.eprintln("whatsapp-mcp-blood: stopping, saving queued events")
+        // No new downloads from here (they can be asked for later), and disconnecting gives up
+        // the ones in progress: launchd will not wait for them.
+        files.close()
         let _ = EngineBackend.call("disconnect", "{}")
         let db_until = std.perf.now_ns() + STOP_SAVE_NS
         let saved: u64 = 0

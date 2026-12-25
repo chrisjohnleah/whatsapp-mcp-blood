@@ -598,6 +598,32 @@ class Stopping(Base):
         except OSError:
             pass
 
+    def test_downloads_in_progress_are_abandoned(self):
+        with open(os.path.join(self.events, "download.jpg"), "wb") as f:
+            f.write(Media.PNG)
+        self.start()
+        link = dict(url="https://example.invalid/f")
+        # A picture is fetched for its webhook, documents beside it, and one more on request.
+        self.emit(message("PIC", "", media_type="image", filename="a.jpg", **link))
+        for i in range(5):
+            self.emit(message(f"SDOC{i}", "", media_type="document", filename="a.pdf", **link))
+        self.until(lambda: self.saved_rows() == 5, 10, "the media rows")
+
+        def ask():
+            with contextlib.suppress(OSError):
+                self.api("POST", "/download", {"message_id": "SDOC4", "chat_jid": CHAT})
+
+        threading.Thread(target=ask, daemon=True).start()
+        time.sleep(1)
+        for i in range(20):
+            self.emit(message(f"SLATE{i:02d}", "queued"))
+        began = time.time()
+        self.proc.send_signal(signal.SIGTERM)
+        self.assertEqual(self.proc.wait(19), 0, self.logs())
+        self.assertLess(time.time() - began, 10, "waited for downloads")
+        self.assertEqual(self.saved_rows(), 25, self.logs())
+        self.assertNotIn("auto-download of SDOC4", self.logs(), "a queued file was started while stopping")
+
 
 class Build(unittest.TestCase):
     def test_a_changed_engine_source_rebuilds_the_archive(self):
