@@ -200,6 +200,7 @@ priv fn run_mcp_mode(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, htt
     }
     let store = std.sync.Shared.new_mutex(move st)
     let mcp_cfg = McpConfig.from_env()
+    mcp_cfg.messages_db = cfg.db_path.clone()
     let token = load_bridge_token_readonly(cfg.bridge_token, cfg.whatsmeow_db_path) ?? ""
 
     let s_mcp = store.share()
@@ -243,6 +244,7 @@ priv fn run_serve_mode(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, s
     let store = std.sync.Shared.new_mutex(move st)
     let typing = std.sync.Shared.new_mutex(TypingStore.new())
     let mcp_cfg = McpConfig.from_env()
+    mcp_cfg.messages_db = cfg.db_path.clone()
 
     if offline {
         let s_mcp = store.share()

@@ -1,0 +1,554 @@
+namespace whatsapp_mcp_blood
+
+// The tools that fetch something: downloads, the picture behind a message, who
+// is typing, and voice-note transcripts. Ported from the Python server
+// (`media_preview.py`, `transcription.py`); the wording is its wording.
+
+const TRANSCRIPT_MARKER: str = "[transcript"
+const MAX_PASSTHROUGH_BYTES: u64 = 4_000_000u64
+
+/// Asks the bridge to fetch a message's media and returns where it put it.
+priv fn download_path(message_id: str, chat_jid: str) -> Option<str> needs { StoreBackend, EngineBackend } {
+    let payload = match StoreBackend.get_message_media_json(message_id, chat_jid) {
+        .Some(meta) => meta,
+        .None => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("message_id", message_id)
+            w.field_str("chat_jid", chat_jid)
+            w.end_object()
+            w.finish()
+        },
+    }
+    let resp = EngineBackend.call("download", payload)
+    if !resp.ok {
+        return .None
+    }
+    let root = std.json.Cursor.new(std.bytes.of_str(resp.body))
+    let succeeded = root.bool_or("success", false) catch { std.json.Bad { .. } => false }
+    let path = root.str_or("path", "") catch { std.json.Bad { .. } => "" }
+    if succeeded && !path.is_empty() { .Some(path) } else { .None }
+}
+
+priv fn typing_reply(chat_jid: str) -> str needs { EngineBackend } {
+    let q = std.json.Writer.new()
+    q.begin_object()
+    q.field_str("chat_jid", chat_jid)
+    q.end_object()
+    let resp = EngineBackend.call("typing_state", q.finish())
+    let typing = if resp.ok { typing_list(resp.body) } else { "[]" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("success", true)
+    w.key("typing")
+    w.raw(typing) catch { std.json.Bad { .. } => w.null() }
+    w.end_object()
+    w.finish()
+}
+
+priv fn typing_list(body: str) -> str {
+    let root = std.json.Cursor.new(std.bytes.of_str(body))
+    let succeeded = root.bool_or("success", false) catch { std.json.Bad { .. } => false }
+    if !succeeded {
+        return "[]"
+    }
+    let list = root.opt_field("typing") catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    match list {
+        .Some(c) => cursor_text(c),
+        .None => "[]",
+    }
+}
+
+/// `GET /typing`, which the bridge answers with who is composing now.
+priv fn typing_over_http(base: str, token: str, payload_json: str) -> EngineResponse needs { http.Client } {
+    let chat = std.json.Cursor.new(std.bytes.of_str(payload_json)).str_or("chat_jid", "") catch {
+        std.json.Bad { .. } => "",
+    }
+    let url = "$base/typing"
+    if !chat.is_empty() {
+        url.push("?chat_jid=")
+        std.enc.push_percent(mut url, chat, std.enc.PercentSet.Form)
+    }
+    match http_bridge_request(.Get, url, token, "", 30_000u64) {
+        .Ok(resp) => {
+            let body = std.text.from_utf8_slice(resp.body.view_of()) catch {
+                std.Malformed { .. } => return EngineResponse.error("invalid UTF-8 from bridge"),
+            }
+            if resp.status == 200u16 {
+                EngineResponse.success(body)
+            } else {
+                EngineResponse.error("bridge returned HTTP ${resp.status}")
+            }
+        },
+        .Err(e) => EngineResponse.error("bridge request failed: ${e.describe()}"),
+    }
+}
+
+// ------------------------------------------------------------
+// view_media
+// ------------------------------------------------------------
+
+priv fn lower_extension(path: str) -> str {
+    let parts = std.text.split(path, "/")
+    let name = if parts.is_empty() { "" } else { parts[parts.len() - 1u64].clone() }
+    let pieces = std.text.split(name, ".")
+    // A leading dot names a hidden file, not an extension.
+    if pieces.len() < 2u64 || (pieces.len() == 2u64 && pieces[0u64].is_empty()) {
+        return ""
+    }
+    ".${std.text.ascii_lower_str(pieces[pieces.len() - 1u64])}"
+}
+
+priv fn is_audio_path(path: str) -> bool {
+    match lower_extension(path) {
+        ".ogg" | ".opus" | ".m4a" | ".mp3" | ".wav" | ".aac" | ".amr" => true,
+        _ => false,
+    }
+}
+
+/// True when `name` is a file on `PATH`.
+priv fn on_path(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    for dir in std.text.split(std.sys.Env.var("PATH") ?? "", ":") {
+        if !dir.is_empty() && is_file("$dir/$name") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn temp_base(prefix: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let held = std.fs_ops.TempFile.create(prefix) catch {
+        std.sys.IoError { .. } => return Result<str, str>.Err("could not create a temporary file"),
+    }
+    let base = std.fs_ops.TempFile.path(held)
+    std.fs_ops.TempFile.remove(move held)
+    Result<str, str>.Ok(base)
+}
+
+priv fn image_format(data: [u8]) -> Option<str> {
+    let n = data.len()
+    if n >= 3u64 && data[0u64] == 255u8 && data[1u64] == 216u8 && data[2u64] == 255u8 {
+        return .Some("jpeg")
+    }
+    if n >= 8u64 && data[0u64] == 137u8 && data[1u64] == 80u8 && data[2u64] == 78u8 && data[3u64] == 71u8
+        && data[4u64] == 13u8 && data[5u64] == 10u8 && data[6u64] == 26u8 && data[7u64] == 10u8 {
+        return .Some("png")
+    }
+    if n >= 6u64 && data[0u64] == 71u8 && data[1u64] == 73u8 && data[2u64] == 70u8 && data[3u64] == 56u8
+        && (data[4u64] == 55u8 || data[4u64] == 57u8) && data[5u64] == 97u8 {
+        return .Some("gif")
+    }
+    if n >= 12u64 && data[0u64] == 82u8 && data[1u64] == 73u8 && data[2u64] == 70u8 && data[3u64] == 70u8
+        && data[8u64] == 87u8 && data[9u64] == 69u8 && data[10u64] == 66u8 && data[11u64] == 80u8 {
+        return .Some("webp")
+    }
+    .None
+}
+
+/// The media as `(base64, format)`: an image shrunk to fit `max_dimension`, or a
+/// video's first frame.
+priv fn render_preview(source: str, max_dimension: i64) -> Result<(str, str), str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env }
+{
+    if is_audio_path(source) {
+        return Result<(str, str), str>.Err("This message is audio, not an image. Use transcribe_audio, then read its stored transcript with list_messages.")
+    }
+    if !is_file(source) {
+        return Result<(str, str), str>.Err("Media file not found: $source")
+    }
+    if !on_path("ffmpeg") {
+        if (try std.sys.Fs.read_regular_bounded(source, MAX_PASSTHROUGH_BYTES)) is .Ok(data) {
+            if image_format(data.view_of()) is .Some(format) {
+                return Result<(str, str), str>.Ok((std.enc.base64_str(data.view_of(), std.enc.Base64.Standard), format))
+            }
+        }
+        return Result<(str, str), str>.Err("ffmpeg is required to render media that is not a supported image at a size worth returning")
+    }
+    let base = match temp_base("wa_preview_") {
+        .Ok(b) => b,
+        .Err(e) => return Result<(str, str), str>.Err(e),
+    }
+    let out = "$base.preview.jpg"
+    let d = max_dimension
+    let ran = run_tool("ffmpeg", [
+        "-v", "error", "-y", "-i", source.clone(), "-frames:v", "1", "-vf",
+        "scale='min($d,iw)':'min($d,ih)':force_original_aspect_ratio=decrease",
+        "-q:v", "4", out.clone(),
+    ], 60u64)
+    let failure: Option<str> = match ran {
+        .Ok(done) => if done.status == std.sys.Exit.Code(0) && is_file(out) {
+            .None
+        } else {
+            .Some("Could not render this media as an image: ${first_chars(done.stderr.trim(), 200u64)}")
+        },
+        .Err(reason) => .Some(if reason.contains("TimeoutExpired") {
+            "Could not render this media within 60 seconds"
+        } else {
+            "Could not render this media as an image: ffmpeg could not be run"
+        }),
+    }
+    if failure is .Some(reason) {
+        remove_quietly(out)
+        return Result<(str, str), str>.Err(reason)
+    }
+    let read = try std.sys.Fs.read_regular_bounded(out, 64_000_000u64)
+    remove_quietly(out)
+    match read {
+        .Ok(data) => Result<(str, str), str>.Ok((std.enc.base64_str(data.view_of(), std.enc.Base64.Standard), "jpeg")),
+        .Err(_) => Result<(str, str), str>.Err("Could not render this media as an image: "),
+    }
+}
+
+priv fn image_result(data: str, format: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_array("content") { arr =>
+        arr.object { item =>
+            item.field_str("type", "image")
+            item.field_str("data", data)
+            item.field_str("mimeType", "image/$format")
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn view_media_call(id_json: str, message_id: str, chat_jid: str, max_dimension: i64) -> str
+    needs { StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs, std.sys.Env }
+{
+    let .Some(path) = download_path(message_id, chat_jid) else {
+        return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "Failed to download media"), false))
+    }
+    match render_preview(path, max_dimension) {
+        .Ok(rendered) => jsonrpc_result(id_json, image_result(rendered.0, rendered.1)),
+        .Err(reason) => jsonrpc_result(id_json, tool_text_result(file_status_json(false, reason, path), false)),
+    }
+}
+
+priv fn file_status_json(success: bool, message: str, file_path: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("success", success)
+    w.field_str("message", message)
+    w.field_str("file_path", file_path)
+    w.end_object()
+    w.finish()
+}
+
+// ------------------------------------------------------------
+// transcribe_audio
+// ------------------------------------------------------------
+
+priv fn env_text(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = (std.sys.Env.var(name) ?? "").trim()
+    if v.is_empty() { fallback.clone() } else { v }
+}
+
+priv fn transcription_provider() -> Result<str, str> needs { std.sys.Env } {
+    let provider = env_text("WHATSAPP_TRANSCRIPTION_PROVIDER", "whisper_cpp")
+    if provider != "whisper_cpp" && provider != "openai_compatible" {
+        return Result<str, str>.Err("WHATSAPP_TRANSCRIPTION_PROVIDER must be whisper_cpp or openai_compatible")
+    }
+    Result<str, str>.Ok(provider)
+}
+
+priv fn configured_model(provider: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    if provider == "openai_compatible" {
+        let model = env_text("WHATSAPP_TRANSCRIPTION_MODEL", "")
+        return if model.is_empty() {
+            Result<str, str>.Err("Set WHATSAPP_TRANSCRIPTION_MODEL to the model ID served by your endpoint")
+        } else {
+            Result<str, str>.Ok(model)
+        }
+    }
+    let configured = env_text("WHISPER_MODEL", "")
+    if configured.is_empty() {
+        return Result<str, str>.Err("Set WHISPER_MODEL to a whisper.cpp model file (for example ggml-large-v3-turbo.bin) to enable transcription.")
+    }
+    let expanded = if configured == "~" || configured.starts_with("~/") {
+        "${std.sys.Env.var("HOME") ?? "~"}${configured[1u64..configured.len()]}"
+    } else {
+        configured
+    }
+    if !is_file(expanded) {
+        return Result<str, str>.Err("WHISPER_MODEL does not point at a file: $expanded")
+    }
+    Result<str, str>.Ok(expanded)
+}
+
+priv fn transcript_label(provider: str, model: str) -> str {
+    let source = if provider == "whisper_cpp" {
+        let parts = std.text.split(model, "/")
+        let name = parts[parts.len() - 1u64].clone()
+        let stem = if lower_extension(name).is_empty() { name } else { name[0u64..(name.len() - lower_extension(name).len())].clone() }
+        "whisper $stem"
+    } else {
+        "$provider $model"
+    }
+    "$TRANSCRIPT_MARKER ($source)] "
+}
+
+/// Whitespace runs become one space, and the ends are trimmed.
+priv fn one_line(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in std.text.chars(text) {
+        let one = ""
+        std.text.push_char(mut one, c)
+        if one.trim().is_empty() {
+            gap = true
+        } else {
+            if gap && !out.is_empty() {
+                out.push(" ")
+            }
+            gap = false
+            out.push(one)
+        }
+    }
+    out
+}
+
+/// Runs a tool of the transcription pipeline. `Ok` is its output whatever it
+/// exited with; `Err` is the error the Python server reports when it cannot run.
+priv fn run_tool(program: str, move args: Vec<str>, seconds: u64) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = seconds * 1_000_000_000u64
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => {
+            if output.timed_out {
+                return Result<std.sys.Output, str>.Err("$program failed (TimeoutExpired)")
+            }
+            return Result<std.sys.Output, str>.Ok(output)
+        },
+        std.sys.IoError { .. } => return Result<std.sys.Output, str>.Err("$program failed (OSError)"),
+    }
+    Result<std.sys.Output, str>.Ok(out)
+}
+
+priv fn transcribe_local(source: str, model: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if !on_path("ffmpeg") {
+        return Result<str, str>.Err("FFmpeg is required to decode voice notes for transcription")
+    }
+    if !on_path("whisper-cli") {
+        return Result<str, str>.Err("whisper-cli not found on PATH. Install whisper.cpp to enable transcription.")
+    }
+    let base = match temp_base("wa_transcribe_") {
+        .Ok(b) => b,
+        .Err(e) => return Result<str, str>.Err(e),
+    }
+    let wav = "$base.wav"
+    let decoded = run_tool("ffmpeg", [
+        "-nostdin", "-v", "error", "-y", "-i", source.clone(), "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav.clone(),
+    ], 60u64)
+    let ready = match decoded {
+        .Ok(out) => {
+            if out.status == std.sys.Exit.Code(0) && is_file(wav) {
+                Result<str, str>.Ok(model.clone())
+            } else {
+                Result<str, str>.Err("Could not decode the audio: ${first_chars(out.stderr.trim(), 200u64)}")
+            }
+        },
+        .Err(e) => Result<str, str>.Err(e),
+    }
+    let heard = match ready {
+        .Ok(_) => run_tool("whisper-cli", [
+            "-m", model.clone(), "-l", env_text("WHISPER_LANGUAGE", "auto"), "-nt", "-f", wav.clone(),
+        ], 300u64),
+        .Err(e) => Result<std.sys.Output, str>.Err(e),
+    }
+    remove_quietly(wav)
+    match heard {
+        .Ok(out) => {
+            if out.status != std.sys.Exit.Code(0) {
+                return Result<str, str>.Err("Transcription failed: ${first_chars(out.stderr.trim(), 200u64)}")
+            }
+            let text = one_line(out.stdout)
+            if text.is_empty() {
+                Result<str, str>.Err("Transcription produced no text")
+            } else {
+                Result<str, str>.Ok(text)
+            }
+        },
+        .Err(e) => Result<str, str>.Err(e),
+    }
+}
+
+/// An `http(s)` URL with a host and no credentials in it.
+priv fn usable_endpoint(url: str) -> bool {
+    let lower = std.text.ascii_lower_str(url)
+    let skip = if lower.starts_with("http://") { 7u64 } else if lower.starts_with("https://") { 8u64 } else { return false }
+    let rest = url[skip..url.len()].clone()
+    let authority = std.text.split(std.text.split(std.text.split(rest, "/")[0u64], "?")[0u64], "#")[0u64].clone()
+    !authority.is_empty() && !authority.starts_with(":") && !authority.contains("@")
+}
+
+/// Uploads to the configured endpoint with `curl`: no proxy, no redirect, and the
+/// key read from the environment so it never appears on a command line.
+priv fn transcribe_http(source: str, model: str) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+    let url = env_text("WHATSAPP_TRANSCRIPTION_URL", "")
+    if !usable_endpoint(url) {
+        return Result<str, str>.Err("Set WHATSAPP_TRANSCRIPTION_URL to a full HTTP(S) transcription endpoint without credentials")
+    }
+    let escaped = source.replace("\\", "\\\\").replace("\"", "\\\"")
+    let args: Vec<str> = [
+        "-q", "-sS", "-g", "--noproxy", "*", "--connect-timeout", "10", "--max-time", "300",
+        "--form", "file=@\"$escaped\"",
+        "--form-string", "model=$model",
+        "--form-string", "response_format=json",
+    ]
+    let language = env_text("WHATSAPP_TRANSCRIPTION_LANGUAGE", "auto")
+    if language != "auto" {
+        args.push("--form-string")
+        args.push("language=$language")
+    }
+    if !env_text("WHATSAPP_TRANSCRIPTION_API_KEY", "").is_empty() {
+        args.push("--variable")
+        args.push("%WHATSAPP_TRANSCRIPTION_API_KEY")
+        args.push("--expand-header")
+        args.push("Authorization: Bearer {{WHATSAPP_TRANSCRIPTION_API_KEY:trim}}")
+    }
+    args.push("--write-out")
+    args.push("\n%{http_code}")
+    args.push("--url")
+    args.push(url)
+    let out = match run_tool("curl", move args, 320u64) {
+        .Ok(o) => o,
+        .Err(_) => return Result<str, str>.Err("Transcription request failed (ConnectionError)"),
+    }
+    if out.status != std.sys.Exit.Code(0) {
+        let kind = if out.status == std.sys.Exit.Code(28) {
+            "ReadTimeout"
+        } else if out.status == std.sys.Exit.Code(35) || out.status == std.sys.Exit.Code(60) {
+            "SSLError"
+        } else {
+            "ConnectionError"
+        }
+        return Result<str, str>.Err("Transcription request failed ($kind)")
+    }
+    let cut = std.text.rfind(out.stdout, "\n") catch { NotFound { .. } => return Result<str, str>.Err("Transcription request failed (ConnectionError)") }
+    let body = out.stdout[0u64..cut].clone()
+    let code = out.stdout[(cut + 1u64)..out.stdout.len()].clone()
+    if !code.starts_with("2") {
+        return Result<str, str>.Err("Transcription endpoint returned HTTP $code")
+    }
+    if (try std.json.Value.parse(body)) is .Err(_) {
+        return Result<str, str>.Err("Transcription request failed (JSONDecodeError)")
+    }
+    let text = std.json.Cursor.new(std.bytes.of_str(body)).str_or("text", "") catch { std.json.Bad { .. } => "" }
+    if text.trim().is_empty() {
+        return Result<str, str>.Err("Transcription endpoint returned no non-empty text field")
+    }
+    Result<str, str>.Ok(one_line(text))
+}
+
+/// The transcript already on the message row, if any.
+priv fn stored_transcript(db_path: str, message_id: str, chat_jid: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(db) = move (try bsqlite.Database.open(db_path)) else { return .None }
+    db.set_busy_timeout(std.time.millis(10_000i64))
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(message_id), bsqlite.OwnedVal.text(chat_jid)]
+    let found: Option<str> = match (try db.query_params(
+        "SELECT content FROM messages WHERE id = ? AND chat_jid = ? AND media_type = 'audio'",
+        params.view_of(),
+    )) {
+        .Ok(rs) => if rs.len() > 0 { cell_opt_str(rs, 0, 0) } else { .None },
+        .Err(_) => .None,
+    }
+    bsqlite.Database.close(move db)
+    match found {
+        .Some(text) if text.starts_with(TRANSCRIPT_MARKER) => .Some(text),
+        _ => .None,
+    }
+}
+
+/// Puts a transcript on the message row, over nothing but an empty field or an
+/// earlier transcript. True when the row holds it afterwards.
+priv fn store_transcript(db_path: str, message_id: str, chat_jid: str, content: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    for attempt in 0u64..3u64 {
+        if (try bsqlite.Database.open_rw(db_path)) is .Ok(db) {
+            db.set_busy_timeout(std.time.millis(10_000i64))
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(content), bsqlite.OwnedVal.text(message_id), bsqlite.OwnedVal.text(chat_jid),
+            ]
+            let wrote = try db.exec_params(
+                "UPDATE messages SET content = ? WHERE id = ? AND chat_jid = ? AND media_type = 'audio' AND (content IS NULL OR content = '' OR content LIKE '[transcript%')",
+                params.view_of(),
+            )
+            let key: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(message_id), bsqlite.OwnedVal.text(chat_jid)]
+            let now: Option<str> = match (try db.query_params("SELECT content FROM messages WHERE id = ? AND chat_jid = ?", key.view_of())) {
+                .Ok(rs) => if rs.len() > 0 { cell_opt_str(rs, 0, 0) } else { .None },
+                .Err(_) => .None,
+            }
+            bsqlite.Database.close(move db)
+            if now == .Some(content.clone()) {
+                return true
+            }
+            // It ran and left the row alone: retrying cannot change that.
+            if wrote is .Ok(_) {
+                return false
+            }
+        }
+        if attempt < 2u64 {
+            std.time.sleep(std.time.seconds(2i64 * (attempt + 1u64).to_i64()))
+        }
+    }
+    false
+}
+
+priv fn transcript_status_json(message: str, transcript: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("success", true)
+    w.field_str("message", message)
+    w.field_str("transcript", transcript)
+    w.end_object()
+    w.finish()
+}
+
+/// The reply of `transcribe_audio`.
+priv fn transcribe_reply(db_path: str, message_id: str, chat_jid: str, force: bool) -> str
+    needs { StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock }
+{
+    if !force {
+        if stored_transcript(db_path, message_id, chat_jid) is .Some(existing) {
+            return transcript_status_json("Transcript already stored", existing)
+        }
+    }
+    let .Some(path) = download_path(message_id, chat_jid) else {
+        return tool_status_json(false, "Could not obtain the audio file. WhatsApp expires media after a while, so an old voice note may no longer be downloadable.")
+    }
+    if !is_audio_path(path) {
+        return file_status_json(false, "This message is not audio. Use download_media instead.", path)
+    }
+    let provider = match transcription_provider() {
+        .Ok(p) => p,
+        .Err(reason) => return tool_status_json(false, reason),
+    }
+    let model = match configured_model(provider) {
+        .Ok(m) => m,
+        .Err(reason) => return tool_status_json(false, reason),
+    }
+    let heard = if !is_file(path) {
+        Result<str, str>.Err("Audio file not found: $path")
+    } else if provider == "openai_compatible" {
+        transcribe_http(path, model)
+    } else {
+        transcribe_local(path, model)
+    }
+    let text = match heard {
+        .Ok(t) => t,
+        .Err(reason) => return tool_status_json(false, reason),
+    }
+    let content = "${transcript_label(provider, model)}$text"
+    if store_transcript(db_path, message_id, chat_jid, content) {
+        transcript_status_json("Transcribed", content)
+    } else {
+        transcript_status_json("Transcribed, but the transcript could not be stored on the message row", text)
+    }
+}

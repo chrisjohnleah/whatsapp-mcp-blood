@@ -99,6 +99,9 @@ pub struct ListMessagesParams {
     pub limit: u64 = 50,
     pub page: u64 = 0,
     pub sort_by: str = "newest",
+    pub include_context: bool = false,
+    pub context_before: i64 = 1,
+    pub context_after: i64 = 1,
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -1097,6 +1100,11 @@ priv fn Store.display_chat_name(mut s: Store, jid: str, stored_name: Option<str>
     }
 }
 
+/// Drops remembered names, so a renamed contact shows its new name.
+pub fn Store.forget_names(mut s: Store) {
+    s.name_cache.clear()
+}
+
 priv fn Store.get_sender_name(mut s: Store, sender_jid: str) -> str needs { std.sys.Fs } {
     if s.name_cache.lookup(sender_jid) is .Some(cached) {
         return cached
@@ -1186,23 +1194,6 @@ priv fn raw_msg_from_rowset(rs: bsqlite.RowSet, row: u64) -> RawMsg {
         edited_at: cell_opt_str(rs, row, 9),
         original_content: cell_opt_str(rs, row, 10),
         deleted_at: cell_opt_str(rs, row, 11),
-    }
-}
-
-priv fn raw_msg_from_stmt(st: bsqlite.Statement) -> RawMsg {
-    RawMsg {
-        id: stmt_str(st, 0u32),
-        timestamp: stmt_str(st, 1u32),
-        sender_jid: stmt_str(st, 2u32),
-        content: stmt_str(st, 3u32),
-        is_from_me: stmt_bool(st, 4u32),
-        chat_jid: stmt_str(st, 5u32),
-        media_type: stmt_opt_str(st, 6u32),
-        filename: stmt_opt_str(st, 7u32),
-        quoted_message_id: stmt_opt_str(st, 8u32),
-        edited_at: stmt_opt_str(st, 9u32),
-        original_content: stmt_opt_str(st, 10u32),
-        deleted_at: stmt_opt_str(st, 11u32),
     }
 }
 
@@ -1325,94 +1316,14 @@ priv fn Store.materialize_raw_messages(mut s: Store, move raws: Vec<RawMsg>, kno
     out
 }
 
-priv fn flip_ordering(o: Ordering) -> Ordering {
-    match o {
-        .Less => .Greater
-        .Greater => .Less
-        .Equal => .Equal
-    }
-}
-
-priv fn sort_raw_msgs_tiebreak(mut rows: Vec<RawMsg>, asc: bool) {
-    let n = rows.len()
-    if n < 2 {
-        return
-    }
-    let has_tie = false
-    for i in 1..n {
-        if rows[i].timestamp == rows[i - 1].timestamp {
-            has_tie = true
-            break
-        }
-    }
-    if !has_tie {
-        return
-    }
-    rows.sort_by { a, b =>
-        let tc = std.text.cmp(a.timestamp, b.timestamp)
-        let tc_dir = if asc { tc } else { flip_ordering(tc) }
-        if tc_dir != .Equal {
-            tc_dir
-        } else {
-            let ic = std.text.cmp(a.id, b.id)
-            if asc { ic } else { flip_ordering(ic) }
-        }
-    }
-}
-
-priv fn Store.fetch_last_message_prepared(
-    mut s: Store,
-    mut st: bsqlite.Statement,
-    chat_jid: str,
-    ts: str,
-) -> (Option<str>, Option<str>, Option<bool>) needs { std.sys.Fs } {
-    let best_id: Option<str> = .None
-    let best_content: Option<str> = .None
-    let best_sender: Option<str> = .None
-    let best_from_me: Option<bool> = .None
-
-    let bound = try {
-        st.bind(1u32, bsqlite.OwnedVal.text(chat_jid))?
-        st.bind(2u32, bsqlite.OwnedVal.text(ts))?
-    }
-    if bound is .Ok(()) {
-        loop {
-            match (try st.step(mut s.db)) {
-                .Ok(.Row) => {
-                    let id = stmt_str(st, 0u32)
-                    let take = match best_id {
-                        .None => true
-                        .Some(prev) => std.text.cmp(id, prev) == .Greater
-                    }
-                    if take {
-                        best_id = .Some(id)
-                        best_content = stmt_opt_str(st, 1u32)
-                        best_sender = stmt_opt_str(st, 2u32)
-                        best_from_me = stmt_opt_bool(st, 3u32)
-                    }
-                }
-                _ => break
-            }
-        }
-    }
-    let _ = try st.reset(mut s.db)
-    (best_content, best_sender, best_from_me)
-}
-
+/// The message at `lmt`, highest id first; nothing for a chat with no time.
 priv fn Store.fetch_last_message(mut s: Store, chat_jid: str, lmt: Option<str>) -> (Option<str>, Option<str>, Option<bool>) needs { std.sys.Fs } {
-    let params: Vec<bsqlite.OwnedVal> = if lmt is .Some(t) {
-        [bsqlite.OwnedVal.text(chat_jid), bsqlite.OwnedVal.text(t)]
-    } else {
-        [bsqlite.OwnedVal.text(chat_jid)]
-    }
-    let sql = if lmt is .Some(_) {
-        "SELECT content, sender, is_from_me FROM messages WHERE chat_jid = ? AND timestamp = ? ORDER BY id DESC LIMIT 1"
-    } else if s.flags.has_idx_messages_chat_ts {
-        "SELECT content, sender, is_from_me FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC LIMIT 1"
-    } else {
-        "SELECT content, sender, is_from_me FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC, id DESC LIMIT 1"
-    }
-    let rs = s.db.query_params(sql, params.view_of()) catch {
+    let .Some(t) = lmt else { return (.None, .None, .None) }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(chat_jid), bsqlite.OwnedVal.text(t)]
+    let rs = s.db.query_params(
+        "SELECT content, sender, is_from_me FROM messages WHERE chat_jid = ? AND timestamp = ? ORDER BY id DESC LIMIT 1",
+        params.view_of(),
+    ) catch {
         _ => return (.None, .None, .None)
     }
     if rs.len() == 0 {
@@ -1490,7 +1401,8 @@ priv fn chat_newer_than_read_sql(chat_alias: str, has_last_read: bool) -> str {
 pub fn Store.search_contacts(mut s: Store, query: str) -> Vec<Contact> needs { std.sys.Fs } fails { StoreError } {
     let seen: Set<str> = Set.new()
     let out: Vec<Contact> = []
-    let q = query.trim()
+    // As typed, spaces and all, as the Python server searches.
+    let q = query
     let unicode_q = has_non_ascii(q)
     let jid_pat = "%${like_escape(q)}%"
 
@@ -1535,7 +1447,7 @@ pub fn Store.search_contacts(mut s: Store, query: str) -> Vec<Contact> needs { s
             let is_lid = jid_server(jid) == "lid"
             let user = jid_user(jid)
             out.push(Contact {
-                phone_number: if is_lid { "" } else { user.clone() },
+                phone_number: user.clone(),
                 name: name.clone(),
                 jid,
                 lid: if is_lid { .Some(user) } else { .None },
@@ -1601,7 +1513,7 @@ pub fn Store.search_contacts(mut s: Store, query: str) -> Vec<Contact> needs { s
                     let is_lid = jid_server(their_jid) == "lid"
                     let user = jid_user(their_jid)
                     out.push(Contact {
-                        phone_number: if is_lid { "" } else { user.clone() },
+                        phone_number: user.clone(),
                         name: best.clone(),
                         jid: their_jid,
                         lid: if is_lid { .Some(user) } else { .None },
@@ -1696,6 +1608,12 @@ pub fn Store.get_contact(mut s: Store, identifier: str) -> Option<Contact> needs
             }
         }
     }
+    if display_name is .None {
+        let sender = s.get_sender_name(jid)
+        resolved = sender != jid && sender != user && sender != raw
+        display_name = .Some(sender)
+    }
+    // A LID with no name of its own may have one under the number it maps to.
     if !resolved {
         if s.resolve_name_from_whatsmeow(jid) is .Some(wa_name) {
             display_name = .Some(wa_name)
@@ -1717,9 +1635,6 @@ pub fn Store.get_contact(mut s: Store, identifier: str) -> Option<Contact> needs
         .None => if is_lid { .Some(user.clone()) } else { .None }
     }
     let name_out: Option<str> = if resolved { display_name.clone() } else { .Some(user.clone()) }
-    if !resolved && display_name is .None {
-        display_name = .Some(user)
-    }
 
     .Some(Contact {
         phone_number,
@@ -1732,739 +1647,202 @@ pub fn Store.get_contact(mut s: Store, identifier: str) -> Option<Contact> needs
     })
 }
 
-priv fn Store.hydrate_messages_by_pk(
-    mut s: Store,
-    keys: [(str, str)],
-    known_chat_name: Option<Option<str>>,
-) -> Vec<Message> needs { std.sys.Fs } fails { StoreError } {
-    if keys.len == 0 {
-        return []
-    }
-    let cols = s.msg_select_cols_no_join()
-    let st = s.db.prepare("SELECT $cols FROM messages WHERE id = ? AND chat_jid = ?") catch {
-        e => fail db_err("hydrate_messages prepare", e)
-    }
-    let raws: Vec<RawMsg> = Vec.with_capacity(keys.len)
-    for pair in keys {
-        let bound = try {
-            st.bind(1u32, bsqlite.OwnedVal.text(pair.0))?
-            st.bind(2u32, bsqlite.OwnedVal.text(pair.1))?
-        }
-        if bound is .Ok(()) {
-            if (try st.step(mut s.db)) is .Ok(.Row) {
-                raws.push(raw_msg_from_stmt(st))
-            }
-        }
-        let _ = try st.reset(mut s.db)
-    }
-    finish_statement(move st, mut s.db)
-    s.materialize_raw_messages(move raws, known_chat_name)
-}
-
-priv fn Store.safe_probe_batch_cap(s: Store) -> u64 {
-    let budget = std.num.max(256u64, std.num.min(131_072u64, s.page_count))
-    std.num.min(1024u64, budget - 1u64)
-}
-
-priv fn Store.list_messages_indexed_fast(
-    mut s: Store,
-    chat_jid_opt: Option<str>,
-    asc: bool,
-    limit: u64,
-    offset: u64,
-) -> Vec<Message> needs { std.sys.Fs } fails { StoreError } {
-    let order = if asc { "ASC" } else { "DESC" }
-    let need = offset + limit
-    let fetch_n = need + 1u64
-    let cols = s.msg_select_cols_no_join()
-
-    let sql_params: Vec<bsqlite.OwnedVal> = []
-    let sql = match chat_jid_opt {
-        .Some(cj) => {
-            sql_params.push(bsqlite.OwnedVal.text(cj))
-            sql_params.push(bsqlite.OwnedVal.Int(fetch_n.to_i64()))
-            "SELECT $cols FROM messages WHERE chat_jid = ? ORDER BY timestamp $order LIMIT ?"
-        }
-        .None => {
-            sql_params.push(bsqlite.OwnedVal.Int(fetch_n.to_i64()))
-            "SELECT $cols FROM messages WHERE timestamp >= -9223372036854775808 ORDER BY timestamp $order LIMIT ?"
-        }
-    }
-
-    let rs = s.db.query_params(sql, sql_params.view_of()) catch {
-        e => fail db_err("list_messages fast", e)
-    }
-
-    let raws: Vec<RawMsg> = Vec.with_capacity(rs.len())
-    for r in 0..rs.len() {
-        raws.push(raw_msg_from_rowset(rs, r))
-    }
-
-    if raws.len() == fetch_n && raws[need - 1u64].timestamp == raws[need].timestamp {
-        // Rare boundary tie: fetch the complete tie group for `tie_ts` and sort by `id`.
-        let tie_ts = raws[need - 1u64].timestamp.clone()
-        while raws.len() > 0 && raws[raws.len() - 1u64].timestamp == tie_ts {
-            let _ = try raws.pop()
-        }
-        sort_raw_msgs_tiebreak(mut raws, asc)
-        let tp: Vec<bsqlite.OwnedVal> = []
-        let tie_sql = match chat_jid_opt {
-            .Some(cj) => {
-                tp.push(bsqlite.OwnedVal.text(cj))
-                tp.push(bsqlite.OwnedVal.text(tie_ts))
-                "SELECT $cols FROM messages WHERE chat_jid = ? AND timestamp = ? ORDER BY id $order"
-            }
-            .None => {
-                tp.push(bsqlite.OwnedVal.text(tie_ts))
-                "SELECT $cols FROM messages WHERE timestamp = ? ORDER BY id $order"
-            }
-        }
-        let trs = s.db.query_params(tie_sql, tp.view_of()) catch {
-            e => fail db_err("list_messages tie", e)
-        }
-        for r in 0..trs.len() {
-            if raws.len() >= need {
-                break
-            }
-            raws.push(raw_msg_from_rowset(trs, r))
-        }
-    } else {
-        if raws.len() > need {
-            raws.truncate(need)
-        }
-        sort_raw_msgs_tiebreak(mut raws, asc)
-    }
-
-    let page_raws: Vec<RawMsg> = if offset == 0 {
-        move raws
-    } else {
-        let sliced: Vec<RawMsg> = []
-        let idx: u64 = 0
-        for r in move raws {
-            if idx >= offset && sliced.len() < limit {
-                sliced.push(move r)
-            }
-            idx += 1
-        }
-        move sliced
-    }
-
-    let known_cn: Option<Option<str>> = match chat_jid_opt {
-        .Some(cj) => .Some(s.lookup_single_chat_name(cj))
-        .None => .None
-    }
-    s.materialize_raw_messages(move page_raws, known_cn)
-}
-
-priv struct ScanHit {
-    pub id: str,
-    pub chat_jid: str,
-    pub timestamp: str,
-}
-
-priv fn sort_scan_hits_tiebreak(mut hits: Vec<ScanHit>, asc: bool) {
-    let n = hits.len()
-    if n < 2 {
-        return
-    }
-    let has_tie = false
-    for i in 1..n {
-        if hits[i].timestamp == hits[i - 1].timestamp {
-            has_tie = true
-            break
-        }
-    }
-    if !has_tie {
-        return
-    }
-    hits.sort_by { a, b =>
-        let tc = std.text.cmp(a.timestamp, b.timestamp)
-        let tc_dir = if asc { tc } else { flip_ordering(tc) }
-        if tc_dir != .Equal {
-            tc_dir
-        } else {
-            let ic = std.text.cmp(a.id, b.id)
-            if asc { ic } else { flip_ordering(ic) }
-        }
-    }
-}
-
-priv fn Store.list_messages_streaming_scan(
-    mut s: Store,
-    chat_jid_opt: Option<str>,
-    query_str: str,
-    sender_aliases: Vec<str>,
-    asc: bool,
-    limit: u64,
-    offset: u64,
-) -> Vec<Message> needs { std.sys.Fs } fails { StoreError } {
-    let order = if asc { "ASC" } else { "DESC" }
-    let cmp_op = if asc { ">" } else { "<" }
-    let is_unicode = has_non_ascii(query_str)
-    let needle_lower = if query_str == "" {
-        ""
-    } else if is_unicode {
-        unicode_lower(query_str)
-    } else {
-        ascii_lower(query_str)
-    }
-    let check_sender = !sender_aliases.is_empty()
-    let need = offset + limit
-    let max_batch = s.safe_probe_batch_cap()
-    let batch_size = std.num.min(250u64, max_batch)
-
-    let matched: Vec<(str, str)> = Vec.with_capacity(std.num.min(need, 256u64))
-    let cursor_ts: Option<str> = .None
-
-    loop {
-        if matched.len() >= need {
-            break
-        }
-        let fetch_n = batch_size + 1u64
-        let bp: Vec<bsqlite.OwnedVal> = []
-        let sel = if check_sender { "id, chat_jid, timestamp, content, sender" } else { "id, chat_jid, timestamp, content" }
-        let sql = match (chat_jid_opt, cursor_ts) {
-            (.Some(cj), .None) => {
-                bp.push(bsqlite.OwnedVal.text(cj))
-                bp.push(bsqlite.OwnedVal.Int(fetch_n.to_i64()))
-                "SELECT $sel FROM messages WHERE chat_jid = ? ORDER BY timestamp $order LIMIT ?"
-            }
-            (.Some(cj), .Some(cts)) => {
-                bp.push(bsqlite.OwnedVal.text(cj))
-                bp.push(bsqlite.OwnedVal.text(cts))
-                bp.push(bsqlite.OwnedVal.Int(fetch_n.to_i64()))
-                "SELECT $sel FROM messages WHERE chat_jid = ? AND timestamp $cmp_op ? ORDER BY timestamp $order LIMIT ?"
-            }
-            (.None, .None) => {
-                bp.push(bsqlite.OwnedVal.Int(fetch_n.to_i64()))
-                "SELECT $sel FROM messages WHERE timestamp >= -9223372036854775808 ORDER BY timestamp $order LIMIT ?"
-            }
-            (.None, .Some(cts)) => {
-                bp.push(bsqlite.OwnedVal.text(cts))
-                bp.push(bsqlite.OwnedVal.Int(fetch_n.to_i64()))
-                "SELECT $sel FROM messages WHERE timestamp $cmp_op ? ORDER BY timestamp $order LIMIT ?"
-            }
-        }
-
-        let rs = s.db.query_params(sql, bp.view_of()) catch {
-            e => fail db_err("list_messages scan", e)
-        }
-        let n = rs.len()
-        if n == 0 {
-            break
-        }
-
-        let has_more = n == fetch_n
-        let take_n = if has_more { batch_size } else { n }
-        let last_ts = cell_str(rs, take_n - 1u64, 2)
-        let boundary_tie = has_more && cell_str(rs, take_n, 2) == last_ts
-
-        let batch_hits: Vec<ScanHit> = []
-        let end_before_tie = take_n
-        if boundary_tie {
-            while end_before_tie > 0 && cell_str(rs, end_before_tie - 1u64, 2) == last_ts {
-                end_before_tie -= 1u64
-            }
-        }
-
-        for r in 0..end_before_tie {
-            let content = cell_str(rs, r, 3)
-            if !matches_query_fast(content, needle_lower, is_unicode) {
-                continue
-            }
-            if check_sender {
-                let snd = cell_str(rs, r, 4)
-                if !sender_aliases.contains(snd) {
-                    continue
-                }
-            }
-            batch_hits.push(ScanHit {
-                id: cell_str(rs, r, 0),
-                chat_jid: cell_str(rs, r, 1),
-                timestamp: cell_str(rs, r, 2),
-            })
-        }
-        sort_scan_hits_tiebreak(mut batch_hits, asc)
-        for h in batch_hits {
-            matched.push((h.id.clone(), h.chat_jid.clone()))
-            if matched.len() >= need {
-                break
-            }
-        }
-
-        if matched.len() >= need {
-            break
-        }
-
-        if boundary_tie {
-            let tp: Vec<bsqlite.OwnedVal> = []
-            let tie_sql = match chat_jid_opt {
-                .Some(cj) => {
-                    tp.push(bsqlite.OwnedVal.text(cj))
-                    tp.push(bsqlite.OwnedVal.text(last_ts))
-                    "SELECT $sel FROM messages WHERE chat_jid = ? AND timestamp = ? ORDER BY id $order"
-                }
-                .None => {
-                    tp.push(bsqlite.OwnedVal.text(last_ts))
-                    "SELECT $sel FROM messages WHERE timestamp = ? ORDER BY id $order"
-                }
-            }
-            let trs = s.db.query_params(tie_sql, tp.view_of()) catch {
-                e => fail db_err("list_messages scan tie", e)
-            }
-            for r in 0..trs.len() {
-                let content = cell_str(trs, r, 3)
-                if !matches_query_fast(content, needle_lower, is_unicode) {
-                    continue
-                }
-                if check_sender {
-                    let snd = cell_str(trs, r, 4)
-                    if !sender_aliases.contains(snd) {
-                        continue
-                    }
-                }
-                matched.push((cell_str(trs, r, 0), cell_str(trs, r, 1)))
-                if matched.len() >= need {
-                    break
-                }
-            }
-        }
-
-        if !has_more {
-            break
-        }
-        cursor_ts = .Some(last_ts)
-        if batch_size < max_batch {
-            batch_size = std.num.min(max_batch, batch_size * 2u64)
-        }
-    }
-
-    if matched.len() <= offset {
-        return []
-    }
-    let end = std.num.min(matched.len(), need)
-    let page_keys: Vec<(str, str)> = Vec.with_capacity(end - offset)
-    for i in offset..end {
-        page_keys.push((matched[i].0.clone(), matched[i].1.clone()))
-    }
-    let known_cn: Option<Option<str>> = match chat_jid_opt {
-        .Some(cj) => .Some(s.lookup_single_chat_name(cj))
-        .None => .None
-    }
-    s.hydrate_messages_by_pk(page_keys.view_of(), known_cn)?
-}
-
+/// Python parity (`list_messages`): matching messages, then, when asked, each with
+/// the messages around it, without repeats.
 pub fn Store.list_messages(mut s: Store, params: ListMessagesParams) -> Vec<Message> needs { std.sys.Fs } fails { StoreError } {
+    let found = s.match_messages(params)?
+    if !params.include_context || found.is_empty() {
+        return found
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<Message> = []
+    for hit in found {
+        if s.get_message_context(hit.id, context_count(params.context_before), context_count(params.context_after))? is .Some(ctx) {
+            let MessageContext { message, before, after } = move ctx
+            for m in move before {
+                push_unseen(mut out, mut seen, move m)
+            }
+            push_unseen(mut out, mut seen, move message)
+            for m in move after {
+                push_unseen(mut out, mut seen, move m)
+            }
+        }
+    }
+    out
+}
+
+/// SQLite reads a negative `LIMIT` as no limit.
+priv fn context_count(n: i64) -> u64 {
+    if n < 0i64 { std.i64.MAX.to_u64() } else { n.to_u64() }
+}
+
+priv fn push_unseen(mut out: Vec<Message>, mut seen: Set<str>, move m: Message) {
+    if !seen.contains(m.id) {
+        seen.insert(m.id.clone())
+        out.push(move m)
+    }
+}
+
+priv fn Store.match_messages(mut s: Store, params: ListMessagesParams) -> Vec<Message> needs { std.sys.Fs } fails { StoreError } {
     let limit = if params.limit == 0 { 50u64 } else { params.limit }
     let offset = params.page * limit
-    let asc = params.sort_by == "oldest"
-
-    let after_opt: Option<str> = match params.after {
-        .Some(v) if v != "" => .Some(v.clone())
-        _ => .None
-    }
-    let before_opt: Option<str> = match params.before {
-        .Some(v) if v != "" => .Some(v.clone())
-        _ => .None
-    }
-    let sender_opt: Option<str> = match params.sender_phone_number {
-        .Some(v) if v != "" => .Some(v.clone())
-        _ => .None
-    }
-    let chat_jid_opt: Option<str> = match params.chat_jid {
-        .Some(v) if v != "" => .Some(v.clone())
-        _ => .None
-    }
-    let query_opt: Option<str> = match params.query {
-        .Some(v) if v != "" => .Some(v.clone())
-        _ => .None
-    }
-
-    let has_order_idx = match chat_jid_opt {
-        .Some(_) => s.flags.has_idx_messages_chat_ts
-        .None => s.flags.has_idx_messages_timestamp
-    }
-
-    // Fast Path A: pure indexed ordered scan (O(log N + K), no JOIN, no full scan).
-    if has_order_idx && after_opt is .None && before_opt is .None && sender_opt is .None && query_opt is .None {
-        let max_fast = s.safe_probe_batch_cap()
-        if offset + limit <= max_fast {
-            return s.list_messages_indexed_fast(chat_jid_opt, asc, limit, offset)?
-        }
-    }
-
-    // Fast Path B: bounded keyset-batched streaming scan for text search (ASCII or Unicode)
-    // and/or sender filter without date bounds — stops immediately at offset + limit matches
-    // and never materializes the full table in RAM.
-    if has_order_idx && after_opt is .None && before_opt is .None && (query_opt is .Some(_) || sender_opt is .Some(_)) {
-        let aliases: Vec<str> = match sender_opt {
-            .Some(snd) => s.sender_aliases(snd)
-            .None => []
-        }
-        return s.list_messages_streaming_scan(chat_jid_opt, query_opt ?? "", aliases, asc, limit, offset)?
-    }
-
-    // General fallback (date-bounded queries or unindexed legacy DBs), still without JOIN chats.
     let where_parts: Vec<str> = []
     let sql_params: Vec<bsqlite.OwnedVal> = []
 
-    if after_opt is .Some(after) {
-        where_parts.push("strftime('%Y-%m-%d %H:%M:%f', timestamp) > strftime('%Y-%m-%d %H:%M:%f', ?)")
+    if params.after is .Some(after) && !after.is_empty() {
+        where_parts.push("strftime('%Y-%m-%d %H:%M:%f', messages.timestamp) > strftime('%Y-%m-%d %H:%M:%f', ?)")
         sql_params.push(bsqlite.OwnedVal.text(after))
     }
-    if before_opt is .Some(before) {
-        where_parts.push("strftime('%Y-%m-%d %H:%M:%f', timestamp) < strftime('%Y-%m-%d %H:%M:%f', ?)")
+    if params.before is .Some(before) && !before.is_empty() {
+        where_parts.push("strftime('%Y-%m-%d %H:%M:%f', messages.timestamp) < strftime('%Y-%m-%d %H:%M:%f', ?)")
         sql_params.push(bsqlite.OwnedVal.text(before))
     }
-    if sender_opt is .Some(sender) {
-        let aliases = s.sender_aliases(sender)
+    if params.sender_phone_number is .Some(sender) && !sender.is_empty() {
         let phs: Vec<str> = []
-        for a in aliases {
+        for a in s.sender_aliases(sender) {
             phs.push("?")
             sql_params.push(bsqlite.OwnedVal.text(a))
         }
-        where_parts.push("sender IN (${std.text.join(phs, ",")})")
+        where_parts.push("messages.sender IN (${std.text.join(phs, ",")})")
     }
-    if chat_jid_opt is .Some(cj) {
-        where_parts.push("chat_jid = ?")
+    // Messages sharing an instant come out in the order SQLite reaches them: by the
+    // chat index (newest text first) within one chat, else in table order.
+    let ties = "messages.rowid"
+    if params.chat_jid is .Some(cj) && !cj.is_empty() {
+        where_parts.push("messages.chat_jid = ?")
         sql_params.push(bsqlite.OwnedVal.text(cj))
+        ties = "messages.timestamp DESC, messages.rowid"
     }
-
-    let unicode_query: Option<str> = .None
-    if query_opt is .Some(q) {
+    // SQLite's LOWER() folds ASCII only, so a search with other letters is matched
+    // here, where it ignores their case too.
+    let folded: Option<str> = .None
+    if params.query is .Some(q) && !q.is_empty() {
         if has_non_ascii(q) {
-            unicode_query = .Some(q.clone())
+            folded = .Some(unicode_lower(q))
         } else {
-            where_parts.push("(instr(LOWER(content), LOWER(?)) > 0 OR instr(content, ?) > 0)")
+            where_parts.push("(instr(LOWER(messages.content), LOWER(?)) > 0 OR instr(messages.content, ?) > 0)")
             sql_params.push(bsqlite.OwnedVal.text(q))
             sql_params.push(bsqlite.OwnedVal.text(q))
         }
     }
 
-    let where_sql = if where_parts.is_empty() {
+    let where_sql = if where_parts.is_empty() { "" } else { "WHERE ${std.text.join(where_parts, " AND ")}" }
+    let order = if params.sort_by == "newest" { "DESC" } else { "ASC" }
+    let page_sql = if folded is .Some(_) {
         ""
-    } else {
-        "WHERE ${std.text.join(where_parts, " AND ")}"
-    }
-    let order = if asc { "ASC" } else { "DESC" }
-    let cols = s.msg_select_cols_no_join()
-    let sql = if unicode_query is .Some(_) {
-        "SELECT $cols FROM messages $where_sql ORDER BY timestamp $order, id $order"
     } else {
         sql_params.push(bsqlite.OwnedVal.Int(limit.to_i64()))
         sql_params.push(bsqlite.OwnedVal.Int(offset.to_i64()))
-        "SELECT $cols FROM messages $where_sql ORDER BY timestamp $order, id $order LIMIT ? OFFSET ?"
+        "LIMIT ? OFFSET ?"
     }
-
-    let rs = s.db.query_params(sql, sql_params.view_of()) catch {
+    let cols = s.joined_msg_cols()
+    let rs = s.db.query_params(
+        "SELECT $cols FROM messages JOIN chats ON messages.chat_jid = chats.jid $where_sql ORDER BY julianday(messages.timestamp) $order, $ties $page_sql",
+        sql_params.view_of(),
+    ) catch {
         e => fail db_err("list_messages", e)
     }
 
-    let raws: Vec<RawMsg> = []
-    if unicode_query is .Some(uq) {
-        let needle_lower = unicode_lower(uq)
-        let skipped: u64 = 0
-        for r in 0..rs.len() {
-            let content = cell_str(rs, r, 3)
-            if !matches_query_fast(content, needle_lower, true) {
+    let out: Vec<Message> = []
+    let skipped: u64 = 0
+    for r in 0..rs.len() {
+        if folded is .Some(needle) {
+            if !matches_query_fast(cell_str(rs, r, 3), needle, true) {
                 continue
             }
             if skipped < offset {
                 skipped += 1
                 continue
             }
-            raws.push(raw_msg_from_rowset(rs, r))
-            if raws.len() >= limit {
+            if out.len() >= limit {
                 break
             }
         }
-    } else {
-        for r in 0..rs.len() {
-            raws.push(raw_msg_from_rowset(rs, r))
-        }
+        let raw = raw_msg_from_rowset(rs, r)
+        out.push(s.build_message_from_raw(move raw, cell_opt_str(rs, r, 12)))
     }
-
-    let known_cn: Option<Option<str>> = match chat_jid_opt {
-        .Some(cj) => .Some(s.lookup_single_chat_name(cj))
-        .None => .None
-    }
-    s.materialize_raw_messages(move raws, known_cn)
+    out
 }
 
+/// The message columns, then the chat's name.
+priv fn Store.joined_msg_cols(s: Store) -> str {
+    let q = if s.flags.has_quoted_message_id { "messages.quoted_message_id" } else { "NULL" }
+    let ed = if s.flags.has_edited_at { "messages.edited_at" } else { "NULL" }
+    let orig = if s.flags.has_original_content { "messages.original_content" } else { "NULL" }
+    let del = if s.flags.has_deleted_at { "messages.deleted_at" } else { "NULL" }
+    "messages.id, messages.timestamp, messages.sender, messages.content, messages.is_from_me, messages.chat_jid, messages.media_type, messages.filename, $q, $ed, $orig, $del, chats.name"
+}
+
+
+/// Python parity (`list_chats`): chats with anything in them, searched and sorted
+/// by the name that is shown.
 pub fn Store.list_chats(mut s: Store, params: ListChatsParams) -> Vec<Chat> needs { std.sys.Fs } fails { StoreError } {
     let lrt = s.last_read_col("c")
     let newer_expr = chat_newer_than_read_sql("c", s.flags.has_last_read_time)
     let limit = if params.limit == 0 { 50u64 } else { params.limit }
     let offset = params.page * limit
-    let order_by = if params.sort_by == "name" { "c.name ASC, c.jid ASC" } else { "c.last_message_time DESC, c.jid ASC" }
-
-    let q_opt: Option<str> = match params.query {
-        .Some(q) if q != "" => .Some(q.clone())
-        _ => .None
-    }
-    let filter_in_blood = match q_opt {
-        .Some(q) => has_non_ascii(q) || s.flags.has_wa_contacts
-        .None => false
-    }
-
-    // Prepare the per-chat last-message index seek ONCE for the entire list_chats call.
-    // Avoids the correlated `OR EXISTS (SELECT 1 FROM messages ...)` subquery that caused
-    // bsqlite to materialize all 100k message rows into a Membership set per call.
-    let sql_params: Vec<bsqlite.OwnedVal> = []
-    let fast_non_null = !filter_in_blood && params.sort_by != "name"
-    let q_clause = if !filter_in_blood {
-        match q_opt {
-            .Some(q) => {
-                let pat = "%${like_escape(q)}%"
-                sql_params.push(bsqlite.OwnedVal.text(q))
-                sql_params.push(bsqlite.OwnedVal.text(q))
-                sql_params.push(bsqlite.OwnedVal.text(pat))
-                "AND (instr(LOWER(c.name), LOWER(?)) > 0 OR instr(c.name, ?) > 0 OR c.jid LIKE ? ESCAPE '\\')"
-            }
-            .None => ""
-        }
-    } else {
-        ""
-    }
-
-    let sql = if fast_non_null {
-        sql_params.push(bsqlite.OwnedVal.Int(limit.to_i64()))
-        sql_params.push(bsqlite.OwnedVal.Int(offset.to_i64()))
-        """
-        SELECT c.jid, c.name, c.last_message_time, $lrt, $newer_expr
-        FROM chats c
-        WHERE c.last_message_time IS NOT NULL
-          $q_clause
-        ORDER BY $order_by
-        LIMIT ? OFFSET ?
-        """
-    } else if filter_in_blood {
-        """
-        SELECT c.jid, c.name, c.last_message_time, $lrt, $newer_expr
-        FROM chats c
-        ORDER BY $order_by
-        """
-    } else {
-        let where_q = if q_clause == "" { "" } else { "WHERE 1=1 $q_clause" }
-        """
-        SELECT c.jid, c.name, c.last_message_time, $lrt, $newer_expr
-        FROM chats c
-        $where_q
-        ORDER BY $order_by
-        """
-    }
-
-    let rs = s.db.query_params(sql, sql_params.view_of()) catch {
+    let by_activity = params.sort_by == "last_active"
+    let order_by = if by_activity { "julianday(c.last_message_time) DESC, c.rowid" } else { "c.rowid" }
+    let rs = s.db.query_params(
+        "SELECT c.jid, c.name, c.last_message_time, $lrt, $newer_expr FROM chats c ORDER BY $order_by",
+        [],
+    ) catch {
         e => fail db_err("list_chats", e)
     }
 
-    let last_stmt = s.db.prepare(
-        "SELECT id, content, sender, is_from_me FROM messages WHERE chat_jid = ? AND timestamp = ?",
-    ) catch {
-        e => fail db_err("list_chats prepare last_msg", e)
+    let query = params.query ?? ""
+    let folded = has_non_ascii(query)
+    let needle = if folded { unicode_lower(query) } else { ascii_lower(query) }
+    // (row, shown name) of every chat that qualifies, in the SQL's order.
+    let kept: Vec<(u64, Option<str>)> = []
+    for r in 0..rs.len() {
+        let jid = cell_str(rs, r, 0)
+        if cell_opt_str(rs, r, 2) is .None && !s.has_messages(jid)? {
+            continue
+        }
+        // Naming a chat can cost lookups: do it for the rows that need one.
+        if query.is_empty() && by_activity {
+            kept.push((r, .None))
+            continue
+        }
+        let shown = s.display_chat_name(jid, cell_opt_str(rs, r, 1))
+        if !query.is_empty() && !matches_query_fast(shown ?? "", needle, folded) && !matches_query_fast(jid, needle, folded) {
+            continue
+        }
+        kept.push((r, shown))
+    }
+    if !by_activity {
+        // No name sorts first; rows sharing one keep table order.
+        kept.sort_by { a, b =>
+            let names = match (a.1, b.1) {
+                (.Some(x), .Some(y)) => std.text.cmp(x, y),
+                (.None, .Some(_)) => Ordering.Less,
+                (.Some(_), .None) => Ordering.Greater,
+                (.None, .None) => Ordering.Equal,
+            }
+            match names {
+                .Equal => a.0.cmp(b.0),
+                other => other,
+            }
+        }
     }
 
     let out: Vec<Chat> = []
-    if filter_in_blood {
-        let q = q_opt ?? ""
-        let is_uni = has_non_ascii(q)
-        let needle_lower = if is_uni { unicode_lower(q) } else { ascii_lower(q) }
-        let matched: Vec<Chat> = []
-        for r in 0..rs.len() {
-            let jid = cell_str(rs, r, 0)
-            let stored_name = cell_opt_str(rs, r, 1)
-            let lmt = cell_opt_str(rs, r, 2)
-            let lrt_v = cell_opt_str(rs, r, 3)
-            let newer = cell_bool(rs, r, 4)
-
-            let (raw_msg, raw_sender, last_is_from_me) = match lmt {
-                .Some(t) => s.fetch_last_message_prepared(mut last_stmt, jid, t)
-                .None => {
-                    let res = s.fetch_last_message(jid, .None)
-                    if res.0 is .None && res.1 is .None && res.2 is .None {
-                        continue
-                    }
-                    res
-                }
-            }
-            let ch = s.build_chat_with_last(
-                jid,
-                stored_name,
-                move lmt,
-                move lrt_v,
-                newer,
-                move raw_msg,
-                move raw_sender,
-                last_is_from_me,
-                params.include_last_message,
-            )
-            let name_str = ch.name ?? ""
-            if matches_query_fast(name_str, needle_lower, is_uni) || matches_query_fast(ch.jid, needle_lower, is_uni) {
-                matched.push(ch)
-            }
+    let end = std.num.min(kept.len(), offset + limit)
+    if offset < end {
+        for i in offset..end {
+            out.push(s.build_chat_row(rs, kept[i].0, params.include_last_message))
         }
-        finish_statement(move last_stmt, mut s.db)
-        if params.sort_by == "name" {
-            matched.sort_by { a, b =>
-                let an = a.name ?? a.jid
-                let bn = b.name ?? b.jid
-                std.text.cmp(unicode_lower(an), unicode_lower(bn))
-            }
-        }
-        let end = std.num.min(matched.len(), offset + limit)
-        if offset < end {
-            for i in offset..end {
-                out.push(matched[i].clone())
-            }
-        }
-    } else if fast_non_null {
-        for r in 0..rs.len() {
-            let jid = cell_str(rs, r, 0)
-            let stored_name = cell_opt_str(rs, r, 1)
-            let lmt = cell_opt_str(rs, r, 2)
-            let lrt_v = cell_opt_str(rs, r, 3)
-            let newer = cell_bool(rs, r, 4)
-
-            let (raw_msg, raw_sender, last_is_from_me): (Option<str>, Option<str>, Option<bool>) = match lmt {
-                .Some(t) => s.fetch_last_message_prepared(mut last_stmt, jid, t)
-                .None => (.None, .None, .None)
-            }
-            out.push(s.build_chat_with_last(
-                jid,
-                stored_name,
-                move lmt,
-                move lrt_v,
-                newer,
-                move raw_msg,
-                move raw_sender,
-                last_is_from_me,
-                params.include_last_message,
-            ))
-        }
-        finish_statement(move last_stmt, mut s.db)
-
-        // If fewer than `limit` active chats had non-NULL `last_message_time`, check the rare
-        // legacy case of chats with NULL `last_message_time` that still have stored messages.
-        if out.len() < limit {
-            let null_params: Vec<bsqlite.OwnedVal> = []
-            let null_q_clause = match q_opt {
-                .Some(q) => {
-                    let pat = "%${like_escape(q)}%"
-                    null_params.push(bsqlite.OwnedVal.text(q))
-                    null_params.push(bsqlite.OwnedVal.text(q))
-                    null_params.push(bsqlite.OwnedVal.text(pat))
-                    "AND (instr(LOWER(c.name), LOWER(?)) > 0 OR instr(c.name, ?) > 0 OR c.jid LIKE ? ESCAPE '\\')"
-                }
-                .None => ""
-            }
-            let nrs = s.db.query_params(
-                """
-                SELECT c.jid, c.name, c.last_message_time, $lrt, $newer_expr
-                FROM chats c
-                WHERE c.last_message_time IS NULL
-                  $null_q_clause
-                ORDER BY c.jid ASC
-                """,
-                null_params.view_of(),
-            ) catch {
-                e => fail db_err("list_chats null_lmt", e)
-            }
-            if nrs.len() > 0 {
-                // Count how many non-null rows exist before this page to compute remaining skip.
-                let non_null_seen = if out.len() > 0 {
-                    offset + out.len()
-                } else {
-                    let cp: Vec<bsqlite.OwnedVal> = []
-                    let cq = match q_opt {
-                        .Some(q) => {
-                            let pat = "%${like_escape(q)}%"
-                            cp.push(bsqlite.OwnedVal.text(q))
-                            cp.push(bsqlite.OwnedVal.text(q))
-                            cp.push(bsqlite.OwnedVal.text(pat))
-                            "AND (instr(LOWER(c.name), LOWER(?)) > 0 OR instr(c.name, ?) > 0 OR c.jid LIKE ? ESCAPE '\\')"
-                        }
-                        .None => ""
-                    }
-                    let crs = s.db.query_params(
-                        "SELECT COUNT(*) FROM chats c WHERE c.last_message_time IS NOT NULL $cq",
-                        cp.view_of(),
-                    ) catch {
-                        e => fail db_err("list_chats count", e)
-                    }
-                    if crs.len() > 0 { cell_i64(crs, 0, 0).to_u64() } else { 0u64 }
-                }
-                let skip_null = if offset > non_null_seen { offset - non_null_seen } else { 0u64 }
-                let skipped: u64 = 0
-                for r in 0..nrs.len() {
-                    if out.len() >= limit {
-                        break
-                    }
-                    let jid = cell_str(nrs, r, 0)
-                    let (raw_msg, raw_sender, last_is_from_me) = s.fetch_last_message(jid, .None)
-                    if raw_msg is .None && raw_sender is .None && last_is_from_me is .None {
-                        continue
-                    }
-                    if skipped < skip_null {
-                        skipped += 1
-                        continue
-                    }
-                    let nlrt = cell_opt_str(nrs, r, 3)
-                    out.push(s.build_chat_with_last(
-                        jid,
-                        cell_opt_str(nrs, r, 1),
-                        .None,
-                        move nlrt,
-                        cell_bool(nrs, r, 4),
-                        move raw_msg,
-                        move raw_sender,
-                        last_is_from_me,
-                        params.include_last_message,
-                    ))
-                }
-            }
-        }
-    } else {
-        // sort_by == "name", !filter_in_blood
-        let skipped: u64 = 0
-        for r in 0..rs.len() {
-            if out.len() >= limit {
-                break
-            }
-            let jid = cell_str(rs, r, 0)
-            let stored_name = cell_opt_str(rs, r, 1)
-            let lmt = cell_opt_str(rs, r, 2)
-            let lrt_v = cell_opt_str(rs, r, 3)
-            let newer = cell_bool(rs, r, 4)
-
-            let (raw_msg, raw_sender, last_is_from_me) = match lmt {
-                .Some(t) => s.fetch_last_message_prepared(mut last_stmt, jid, t)
-                .None => {
-                    let res = s.fetch_last_message(jid, .None)
-                    if res.0 is .None && res.1 is .None && res.2 is .None {
-                        continue
-                    }
-                    res
-                }
-            }
-            if skipped < offset {
-                skipped += 1
-                continue
-            }
-            out.push(s.build_chat_with_last(
-                jid,
-                stored_name,
-                move lmt,
-                move lrt_v,
-                newer,
-                move raw_msg,
-                move raw_sender,
-                last_is_from_me,
-                params.include_last_message,
-            ))
-        }
-        finish_statement(move last_stmt, mut s.db)
     }
     out
+}
+
+priv fn Store.has_messages(mut s: Store, chat_jid: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(chat_jid)]
+    let rs = s.db.query_params("SELECT 1 FROM messages WHERE chat_jid = ? LIMIT 1", p.view_of()) catch {
+        e => fail db_err("has_messages", e)
+    }
+    rs.len() > 0
 }
 
 pub fn Store.get_chat(mut s: Store, chat_jid: str, include_last_message: bool) -> Option<Chat> needs { std.sys.Fs } fails { StoreError } {
@@ -2489,7 +1867,7 @@ pub fn Store.get_chat(mut s: Store, chat_jid: str, include_last_message: bool) -
 }
 
 pub fn Store.get_direct_chat_by_contact(mut s: Store, sender_phone_number: str) -> Option<Chat> needs { std.sys.Fs } fails { StoreError } {
-    let bare = jid_user(sender_phone_number.trim())
+    let bare = jid_user(sender_phone_number)
     if bare == "" {
         return .None
     }
@@ -2550,7 +1928,7 @@ pub fn Store.get_contact_chats(mut s: Store, jid: str, limit: u64, page: u64) ->
             SELECT 1 FROM messages cm
             WHERE cm.chat_jid = c.jid AND cm.sender IN (${std.text.join(phs, ",")})
         ) OR c.jid = ?
-        ORDER BY c.last_message_time DESC, c.jid ASC
+        ORDER BY julianday(c.last_message_time) DESC, c.rowid
         LIMIT ? OFFSET ?
         """,
         sql_params.view_of(),
@@ -2565,134 +1943,20 @@ pub fn Store.get_contact_chats(mut s: Store, jid: str, limit: u64, page: u64) ->
     out
 }
 
+
+/// Python parity (`get_last_interaction`): the newest message from the contact or
+/// in their chat.
 pub fn Store.get_last_interaction(mut s: Store, jid: str) -> Option<Message> needs { std.sys.Fs } fails { StoreError } {
-    let aliases = s.sender_aliases(jid)
-    let cols = s.msg_select_cols_no_join()
-
-    if s.flags.has_idx_messages_timestamp {
-        // Check newest message directly in chat_jid first (O(log N) via idx_messages_chat_ts)
-        // to establish a tight timestamp lower bound, then scan newest messages via idx_messages_timestamp
-        // stopping immediately on first match or as soon as timestamp < direct_best.
-        let best_raw: Option<RawMsg> = .None
-        if s.flags.has_idx_messages_chat_ts {
-            let dp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(jid)]
-            let drs = s.db.query_params(
-                "SELECT $cols FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC LIMIT 1",
-                dp.view_of(),
-            ) catch {
-                e => fail db_err("get_last_interaction direct", e)
-            }
-            if drs.len() > 0 {
-                best_raw = .Some(raw_msg_from_rowset(drs, 0))
-            }
-        }
-        let min_ts: Option<str> = match best_raw {
-            .Some(b) => .Some(b.timestamp.clone())
-            .None => .None
-        }
-
-        let max_batch = s.safe_probe_batch_cap()
-        let batch_size = std.num.min(250u64, max_batch)
-        let cursor_ts: Option<str> = .None
-        let found_key: Option<(str, str)> = .None
-
-        loop {
-            let fetch_n = batch_size + 1u64
-            let bp: Vec<bsqlite.OwnedVal> = []
-            let sql = match cursor_ts {
-                .None => {
-                    bp.push(bsqlite.OwnedVal.Int(fetch_n.to_i64()))
-                    "SELECT id, chat_jid, timestamp, sender FROM messages WHERE timestamp >= -9223372036854775808 ORDER BY timestamp DESC LIMIT ?"
-                }
-                .Some(cts) => {
-                    bp.push(bsqlite.OwnedVal.text(cts))
-                    bp.push(bsqlite.OwnedVal.Int(fetch_n.to_i64()))
-                    "SELECT id, chat_jid, timestamp, sender FROM messages WHERE timestamp < ? ORDER BY timestamp DESC LIMIT ?"
-                }
-            }
-            let rs = s.db.query_params(sql, bp.view_of()) catch {
-                e => fail db_err("get_last_interaction scan", e)
-            }
-            let n = rs.len()
-            if n == 0 {
-                break
-            }
-            let has_more = n == fetch_n
-            let take_n = if has_more { batch_size } else { n }
-            let stopped_by_bound = false
-
-            for r in 0..take_n {
-                let ts = cell_str(rs, r, 2)
-                if min_ts is .Some(mts) {
-                    if std.text.cmp(ts, mts) == .Less {
-                        stopped_by_bound = true
-                        break
-                    }
-                }
-                let cj = cell_str(rs, r, 1)
-                let snd = cell_str(rs, r, 3)
-                if cj == jid || aliases.contains(snd) {
-                    let id = cell_str(rs, r, 0)
-                    // Check if there are multiple rows at this exact timestamp to break ties by id DESC.
-                    let tp: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(ts)]
-                    let trs = s.db.query_params(
-                        "SELECT id, chat_jid, sender FROM messages WHERE timestamp = ? ORDER BY id DESC",
-                        tp.view_of(),
-                    ) catch {
-                        e => fail db_err("get_last_interaction tie", e)
-                    }
-                    for tr in 0..trs.len() {
-                        let tcj = cell_str(trs, tr, 1)
-                        let tsnd = cell_str(trs, tr, 2)
-                        if tcj == jid || aliases.contains(tsnd) {
-                            found_key = .Some((cell_str(trs, tr, 0), tcj))
-                            break
-                        }
-                    }
-                    if found_key is .None {
-                        found_key = .Some((id, cj))
-                    }
-                    break
-                }
-            }
-            if found_key is .Some(_) || stopped_by_bound || !has_more {
-                break
-            }
-            cursor_ts = .Some(cell_str(rs, take_n - 1u64, 2))
-            if batch_size < max_batch {
-                batch_size = std.num.min(max_batch, batch_size * 2u64)
-            }
-        }
-
-        if found_key is .Some(pair) {
-            let one: Vec<(str, str)> = [pair]
-            let msgs = s.hydrate_messages_by_pk(one.view_of(), .None)?
-            if msgs.len() > 0 {
-                return .Some(msgs[0].clone())
-            }
-        }
-        if best_raw is .Some(raw) {
-            let cn = s.lookup_single_chat_name(raw.chat_jid)
-            return .Some(s.build_message_from_raw(move raw, move cn))
-        }
-        return .None
-    }
-
     let sql_params: Vec<bsqlite.OwnedVal> = []
     let phs: Vec<str> = []
-    for a in aliases {
+    for a in s.sender_aliases(jid) {
         phs.push("?")
         sql_params.push(bsqlite.OwnedVal.text(a))
     }
     sql_params.push(bsqlite.OwnedVal.text(jid))
-
+    let cols = s.joined_msg_cols()
     let rs = s.db.query_params(
-        """
-        SELECT $cols FROM messages
-        WHERE sender IN (${std.text.join(phs, ",")}) OR chat_jid = ?
-        ORDER BY timestamp DESC, id DESC
-        LIMIT 1
-        """,
+        "SELECT $cols FROM messages JOIN chats ON messages.chat_jid = chats.jid WHERE messages.sender IN (${std.text.join(phs, ",")}) OR chats.jid = ? ORDER BY julianday(messages.timestamp) DESC, messages.rowid LIMIT 1",
         sql_params.view_of(),
     ) catch {
         e => fail db_err("get_last_interaction", e)
@@ -2701,206 +1965,16 @@ pub fn Store.get_last_interaction(mut s: Store, jid: str) -> Option<Message> nee
         return .None
     }
     let raw = raw_msg_from_rowset(rs, 0)
-    let cn = s.lookup_single_chat_name(raw.chat_jid)
-    .Some(s.build_message_from_raw(move raw, move cn))
+    .Some(s.build_message_from_raw(move raw, cell_opt_str(rs, 0, 12)))
 }
 
-priv fn Store.fetch_context_side(
-    mut s: Store,
-    chat_jid: str,
-    target_ts: str,
-    target_id: str,
-    count: u64,
-    is_before: bool,
-    chat_name: Option<str>,
-) -> Vec<Message> needs { std.sys.Fs } fails { StoreError } {
-    if count == 0 {
-        return []
-    }
-    let cols = s.msg_select_cols_no_join()
-    let order = if is_before { "DESC" } else { "ASC" }
-    let cmp_eq_op = if is_before { "<=" } else { ">=" }
-    let cmp_strict_op = if is_before { "<" } else { ">" }
-    let max_fast = s.safe_probe_batch_cap()
-
-    if s.flags.has_idx_messages_chat_ts && count + 2u64 <= max_fast {
-        let fetch_n = count + 2u64
-        let p: Vec<bsqlite.OwnedVal> = [
-            bsqlite.OwnedVal.text(chat_jid),
-            bsqlite.OwnedVal.text(target_ts),
-            bsqlite.OwnedVal.Int(fetch_n.to_i64()),
-        ]
-        let rs = s.db.query_params(
-            "SELECT $cols FROM messages WHERE chat_jid = ? AND timestamp $cmp_eq_op ? ORDER BY timestamp $order LIMIT ?",
-            p.view_of(),
-        ) catch {
-            e => fail db_err("get_message_context side", e)
-        }
-
-        // Fast path check: row 0 is target and no other row shares target_ts, and no boundary tie.
-        let raws: Vec<RawMsg> = []
-        let need_tie_fallback = false
-        let saw_same_ts_other = false
-        for r in 0..rs.len() {
-            let rid = cell_str(rs, r, 0)
-            let rts = cell_str(rs, r, 1)
-            if rts == target_ts {
-                if rid == target_id {
-                    continue
-                }
-                saw_same_ts_other = true
-                let keep = if is_before {
-                    std.text.cmp(rid, target_id) == .Less
-                } else {
-                    std.text.cmp(rid, target_id) == .Greater
-                }
-                if keep {
-                    raws.push(raw_msg_from_rowset(rs, r))
-                }
-            } else {
-                raws.push(raw_msg_from_rowset(rs, r))
-            }
-        }
-        if saw_same_ts_other && rs.len() == fetch_n {
-            need_tie_fallback = true
-        }
-        if !need_tie_fallback && raws.len() > count && raws[count - 1u64].timestamp == raws[count].timestamp {
-            need_tie_fallback = true
-        }
-
-        if !need_tie_fallback {
-            if raws.len() > count {
-                raws.truncate(count)
-            }
-            sort_raw_msgs_tiebreak(mut raws, !is_before)
-            if is_before {
-                raws.reverse()
-            }
-            return s.materialize_raw_messages(move raws, .Some(chat_name.clone()))
-        }
-
-        // Exact tie fallback: same-timestamp siblings + strict-timestamp trimmed scan.
-        let exact_raws: Vec<RawMsg> = []
-        let psame: Vec<bsqlite.OwnedVal> = [
-            bsqlite.OwnedVal.text(chat_jid),
-            bsqlite.OwnedVal.text(target_ts),
-        ]
-        let srs = s.db.query_params(
-            "SELECT $cols FROM messages WHERE chat_jid = ? AND timestamp = ? ORDER BY id $order",
-            psame.view_of(),
-        ) catch {
-            e => fail db_err("get_message_context same_ts", e)
-        }
-        for r in 0..srs.len() {
-            let rid = cell_str(srs, r, 0)
-            let keep = if is_before {
-                std.text.cmp(rid, target_id) == .Less
-            } else {
-                std.text.cmp(rid, target_id) == .Greater
-            }
-            if keep {
-                exact_raws.push(raw_msg_from_rowset(srs, r))
-                if exact_raws.len() >= count {
-                    break
-                }
-            }
-        }
-        if exact_raws.len() < count {
-            let rem = count - exact_raws.len()
-            let strict_fetch = rem + 1u64
-            let pstrict: Vec<bsqlite.OwnedVal> = [
-                bsqlite.OwnedVal.text(chat_jid),
-                bsqlite.OwnedVal.text(target_ts),
-                bsqlite.OwnedVal.Int(strict_fetch.to_i64()),
-            ]
-            let qrs = s.db.query_params(
-                "SELECT $cols FROM messages WHERE chat_jid = ? AND timestamp $cmp_strict_op ? ORDER BY timestamp $order LIMIT ?",
-                pstrict.view_of(),
-            ) catch {
-                e => fail db_err("get_message_context strict", e)
-            }
-            let tail: Vec<RawMsg> = []
-            for r in 0..qrs.len() {
-                tail.push(raw_msg_from_rowset(qrs, r))
-            }
-            if tail.len() == strict_fetch && tail[rem - 1u64].timestamp == tail[rem].timestamp {
-                let tie_ts = tail[rem - 1u64].timestamp.clone()
-                while tail.len() > 0 && tail[tail.len() - 1u64].timestamp == tie_ts {
-                    let _ = try tail.pop()
-                }
-                sort_raw_msgs_tiebreak(mut tail, !is_before)
-                let ptie: Vec<bsqlite.OwnedVal> = [
-                    bsqlite.OwnedVal.text(chat_jid),
-                    bsqlite.OwnedVal.text(tie_ts),
-                ]
-                let trs = s.db.query_params(
-                    "SELECT $cols FROM messages WHERE chat_jid = ? AND timestamp = ? ORDER BY id $order",
-                    ptie.view_of(),
-                ) catch {
-                    e => fail db_err("get_message_context boundary tie", e)
-                }
-                for r in 0..trs.len() {
-                    if tail.len() >= rem {
-                        break
-                    }
-                    tail.push(raw_msg_from_rowset(trs, r))
-                }
-            } else {
-                if tail.len() > rem {
-                    tail.truncate(rem)
-                }
-                sort_raw_msgs_tiebreak(mut tail, !is_before)
-            }
-            for item in move tail {
-                exact_raws.push(move item)
-            }
-        }
-        if is_before {
-            exact_raws.reverse()
-        }
-        return s.materialize_raw_messages(move exact_raws, .Some(chat_name.clone()))
-    }
-
-    // Legacy fallback when idx_messages_chat_ts is absent.
-    let p_fb: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(chat_jid),
-        bsqlite.OwnedVal.text(target_ts),
-        bsqlite.OwnedVal.text(target_ts),
-        bsqlite.OwnedVal.text(target_id),
-        bsqlite.OwnedVal.Int(count.to_i64()),
-    ]
-    let frs = s.db.query_params(
-        """
-        SELECT $cols FROM messages
-        WHERE chat_jid = ?
-          AND (julianday(timestamp) $cmp_strict_op julianday(?)
-               OR (julianday(timestamp) = julianday(?) AND id $cmp_strict_op ?))
-        ORDER BY timestamp $order, id $order
-        LIMIT ?
-        """,
-        p_fb.view_of(),
-    ) catch {
-        e => fail db_err("get_message_context fallback", e)
-    }
-    let fb_raws: Vec<RawMsg> = Vec.with_capacity(frs.len())
-    if is_before {
-        let n = frs.len()
-        for idx in 0..n {
-            fb_raws.push(raw_msg_from_rowset(frs, n - 1u64 - idx))
-        }
-    } else {
-        for r in 0..frs.len() {
-            fb_raws.push(raw_msg_from_rowset(frs, r))
-        }
-    }
-    s.materialize_raw_messages(move fb_raws, .Some(chat_name.clone()))
-}
-
+/// Python parity (`get_message_context`): the message, then up to `before` earlier
+/// ones (nearest first) and `after` later ones from its chat.
 pub fn Store.get_message_context(mut s: Store, message_id: str, before: u64, after: u64) -> Option<MessageContext> needs { std.sys.Fs } fails { StoreError } {
-    let cols = s.msg_select_cols_no_join()
+    let cols = s.joined_msg_cols()
     let p_target: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(message_id)]
     let target_rs = s.db.query_params(
-        "SELECT $cols FROM messages WHERE id = ? LIMIT 1",
+        "SELECT $cols FROM messages JOIN chats ON messages.chat_jid = chats.jid WHERE messages.id = ? ORDER BY messages.chat_jid LIMIT 1",
         p_target.view_of(),
     ) catch {
         e => fail db_err("get_message_context target", e)
@@ -2908,33 +1982,46 @@ pub fn Store.get_message_context(mut s: Store, message_id: str, before: u64, aft
     if target_rs.len() == 0 {
         return .None
     }
+    let chat_name = cell_opt_str(target_rs, 0, 12)
     let raw_target = raw_msg_from_rowset(target_rs, 0)
-    let chat_name = s.lookup_single_chat_name(raw_target.chat_jid)
-    let cn_copy = chat_name.clone()
-    let target = s.build_message_from_raw(move raw_target, move cn_copy)
+    let chat_jid = raw_target.chat_jid.clone()
+    let at = raw_target.timestamp.clone()
+    let target = s.build_message_from_raw(move raw_target, chat_name.clone())
+    let earlier = s.context_side(chat_jid, at, "<", "DESC", before, chat_name)?
+    let later = s.context_side(chat_jid, at, ">", "ASC", after, chat_name)?
+    .Some(MessageContext { message: target, before: earlier, after: later })
+}
 
-    let before_msgs = s.fetch_context_side(
-        target.chat_jid,
-        target.timestamp,
-        target.id,
-        before,
-        true,
-        chat_name.clone(),
-    )?
-    let after_msgs = s.fetch_context_side(
-        target.chat_jid,
-        target.timestamp,
-        target.id,
-        after,
-        false,
-        chat_name,
-    )?
-
-    .Some(MessageContext {
-        message: target,
-        before: before_msgs,
-        after: after_msgs,
-    })
+priv fn Store.context_side(
+    mut s: Store,
+    chat_jid: str,
+    at: str,
+    cmp: str,
+    order: str,
+    count: u64,
+    chat_name: Option<str>,
+) -> Vec<Message> needs { std.sys.Fs } fails { StoreError } {
+    if count == 0 {
+        return []
+    }
+    let cols = s.msg_select_cols_no_join()
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(chat_jid),
+        bsqlite.OwnedVal.text(at),
+        bsqlite.OwnedVal.Int(std.num.min(count, std.i64.MAX.to_u64()).to_i64()),
+    ]
+    // No JOIN here: with one, bsqlite stops using the chat index.
+    let rs = s.db.query_params(
+        "SELECT $cols FROM messages WHERE chat_jid = ? AND julianday(timestamp) $cmp julianday(?) ORDER BY julianday(timestamp) $order, timestamp DESC, rowid LIMIT ?",
+        p.view_of(),
+    ) catch {
+        e => fail db_err("get_message_context side", e)
+    }
+    let raws: Vec<RawMsg> = Vec.with_capacity(rs.len())
+    for r in 0..rs.len() {
+        raws.push(raw_msg_from_rowset(rs, r))
+    }
+    s.materialize_raw_messages(move raws, .Some(chat_name.clone()))
 }
 
 priv fn receipt_rank(kind: str) -> u64 {

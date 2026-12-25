@@ -35,6 +35,8 @@ pub struct McpConfig {
     /// send with the last stderr line; anything else allows it. It never rewrites the
     /// message. Empty disables it.
     pub outbound_guard: str = "",
+    /// The messages database, where `transcribe_audio` reads and writes transcripts.
+    pub messages_db: str = "",
 }
 
 pub fn McpConfig.default() -> McpConfig {
@@ -227,111 +229,9 @@ priv fn media_payload(recipient: str, media_path: str, caption: str, qid: str, q
     w.finish()
 }
 
-priv fn write_tool(
-    mut w: std.json.Writer,
-    name: str,
-    description: str,
-    schema_json: str,
-) {
-    w.object { t =>
-        t.field_str("name", name)
-        t.field_str("description", description)
-        t.key("inputSchema")
-        t.raw(schema_json) catch {
-            std.json.Bad { .. } => t.raw("{\"type\":\"object\",\"properties\":{}}") catch {
-                std.json.Bad { .. } => (),
-            },
-        }
-    }
-}
-
-/// Returns the JSON array of exposed MCP tools (22 default, 24 with `allow_own_message_changes`).
-pub fn mcp_tools_list_json(cfg: McpConfig) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_array("tools") { arr =>
-        // --- 10 SQLite read tools ---
-        write_tool(mut arr, "search_contacts", "Search WhatsApp contacts by name or phone number.",
-            "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search term to match against contact names or phone numbers\"}},\"required\":[\"query\"]}")
-        write_tool(mut arr, "get_contact", "Look up a WhatsApp contact by phone number, LID, or full JID.",
-            "{\"type\":\"object\",\"properties\":{\"identifier\":{\"type\":\"string\"},\"phone_number\":{\"type\":\"string\"},\"phone\":{\"type\":\"string\"}}}")
-        write_tool(mut arr, "list_messages", "Get WhatsApp messages matching specified criteria with optional context.",
-            "{\"type\":\"object\",\"properties\":{\"after\":{\"type\":\"string\"},\"before\":{\"type\":\"string\"},\"sender_phone_number\":{\"type\":\"string\"},\"chat_jid\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"default\":50},\"page\":{\"type\":\"integer\",\"default\":0},\"include_context\":{\"type\":\"boolean\",\"default\":true},\"context_before\":{\"type\":\"integer\",\"default\":1},\"context_after\":{\"type\":\"integer\",\"default\":1},\"sort_by\":{\"type\":\"string\",\"default\":\"newest\"}}}")
-        write_tool(mut arr, "list_chats", "Get WhatsApp chats matching specified criteria.",
-            "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"default\":50},\"page\":{\"type\":\"integer\",\"default\":0},\"include_last_message\":{\"type\":\"boolean\",\"default\":true},\"sort_by\":{\"type\":\"string\",\"default\":\"last_active\"}}}")
-        write_tool(mut arr, "get_chat", "Get WhatsApp chat metadata by JID.",
-            "{\"type\":\"object\",\"properties\":{\"chat_jid\":{\"type\":\"string\"},\"include_last_message\":{\"type\":\"boolean\",\"default\":true}},\"required\":[\"chat_jid\"]}")
-        write_tool(mut arr, "get_direct_chat_by_contact", "Get WhatsApp chat metadata by sender phone number.",
-            "{\"type\":\"object\",\"properties\":{\"sender_phone_number\":{\"type\":\"string\"}},\"required\":[\"sender_phone_number\"]}")
-        write_tool(mut arr, "get_contact_chats", "Get all WhatsApp chats involving the contact.",
-            "{\"type\":\"object\",\"properties\":{\"jid\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"default\":20},\"page\":{\"type\":\"integer\",\"default\":0}},\"required\":[\"jid\"]}")
-        write_tool(mut arr, "get_last_interaction", "Get most recent WhatsApp message involving the contact.",
-            "{\"type\":\"object\",\"properties\":{\"jid\":{\"type\":\"string\"}},\"required\":[\"jid\"]}")
-        write_tool(mut arr, "get_message_context", "Get context around a specific WhatsApp message.",
-            "{\"type\":\"object\",\"properties\":{\"message_id\":{\"type\":\"string\"},\"before\":{\"type\":\"integer\",\"default\":5},\"after\":{\"type\":\"integer\",\"default\":5}},\"required\":[\"message_id\"]}")
-        write_tool(mut arr, "get_message_receipts", "Who received and who read one of your sent WhatsApp messages.",
-            "{\"type\":\"object\",\"properties\":{\"message_id\":{\"type\":\"string\"},\"chat_jid\":{\"type\":\"string\",\"default\":\"\"}},\"required\":[\"message_id\"]}")
-
-        // --- 12 default action tools ---
-        write_tool(mut arr, "send_message", "Send a WhatsApp message to a person or group.",
-            "{\"type\":\"object\",\"properties\":{\"recipient\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"quoted_message_id\":{\"type\":\"string\",\"default\":\"\"},\"quoted_sender_jid\":{\"type\":\"string\",\"default\":\"\"},\"quoted_content\":{\"type\":\"string\",\"default\":\"\"},\"mentions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"recipient\",\"message\"]}")
-        write_tool(mut arr, "send_file", "Send a file (image, video, document) via WhatsApp, optionally with a caption.",
-            "{\"type\":\"object\",\"properties\":{\"recipient\":{\"type\":\"string\"},\"media_path\":{\"type\":\"string\"},\"caption\":{\"type\":\"string\",\"default\":\"\"},\"quoted_message_id\":{\"type\":\"string\",\"default\":\"\"},\"quoted_sender_jid\":{\"type\":\"string\",\"default\":\"\"}},\"required\":[\"recipient\",\"media_path\"]}")
-        write_tool(mut arr, "send_audio_message", "Send any audio file as a WhatsApp voice message.",
-            "{\"type\":\"object\",\"properties\":{\"recipient\":{\"type\":\"string\"},\"media_path\":{\"type\":\"string\"},\"quoted_message_id\":{\"type\":\"string\",\"default\":\"\"},\"quoted_sender_jid\":{\"type\":\"string\",\"default\":\"\"}},\"required\":[\"recipient\",\"media_path\"]}")
-        write_tool(mut arr, "send_reaction", "Send (or remove) a reaction to a WhatsApp message.",
-            "{\"type\":\"object\",\"properties\":{\"recipient\":{\"type\":\"string\"},\"message_id\":{\"type\":\"string\"},\"emoji\":{\"type\":\"string\"},\"from_me\":{\"type\":\"boolean\",\"default\":false},\"sender_jid\":{\"type\":\"string\",\"default\":\"\"}},\"required\":[\"recipient\",\"message_id\",\"emoji\"]}")
-        write_tool(mut arr, "create_group", "Create a WhatsApp group.",
-            "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"participants\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"name\"]}")
-        write_tool(mut arr, "update_group_participants", "Add, remove, promote, or demote participants in a group.",
-            "{\"type\":\"object\",\"properties\":{\"group_jid\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"add\",\"remove\",\"promote\",\"demote\"]},\"participants\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"group_jid\",\"action\",\"participants\"]}")
-        write_tool(mut arr, "set_group_name", "Rename a WhatsApp group.",
-            "{\"type\":\"object\",\"properties\":{\"group_jid\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"group_jid\",\"name\"]}")
-        write_tool(mut arr, "mark_as_read", "Mark WhatsApp message(s) as read.",
-            "{\"type\":\"object\",\"properties\":{\"chat_jid\":{\"type\":\"string\"},\"message_id\":{\"type\":\"string\",\"default\":\"\"},\"message_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"sender_jid\":{\"type\":\"string\",\"default\":\"\"},\"timestamp\":{\"type\":\"string\"}},\"required\":[\"chat_jid\"]}")
-        write_tool(mut arr, "download_media", "Download media from a WhatsApp message and get the local file path.",
-            "{\"type\":\"object\",\"properties\":{\"message_id\":{\"type\":\"string\"},\"chat_jid\":{\"type\":\"string\"}},\"required\":[\"message_id\",\"chat_jid\"]}")
-        write_tool(mut arr, "get_typing_state", "Get current typing/composing state for WhatsApp chats.",
-            "{\"type\":\"object\",\"properties\":{\"chat_jid\":{\"type\":\"string\"}}}")
-        write_tool(mut arr, "view_media", "View the media of a WhatsApp message as an image.",
-            "{\"type\":\"object\",\"properties\":{\"message_id\":{\"type\":\"string\"},\"chat_jid\":{\"type\":\"string\"},\"max_dimension\":{\"type\":\"integer\",\"default\":1024,\"minimum\":1,\"maximum\":2048}},\"required\":[\"message_id\",\"chat_jid\"]}")
-        write_tool(mut arr, "transcribe_audio", "Transcribe a WhatsApp voice note and return its text.",
-            "{\"type\":\"object\",\"properties\":{\"message_id\":{\"type\":\"string\"},\"chat_jid\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"message_id\",\"chat_jid\"]}")
-
-        // --- 2 opt-in own-message tools ---
-        if cfg.allow_own_message_changes {
-            write_tool(mut arr, "edit_message", "Correct the text of a message YOU sent (within 15 minutes).",
-                "{\"type\":\"object\",\"properties\":{\"chat_jid\":{\"type\":\"string\"},\"message_id\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"chat_jid\",\"message_id\",\"new_text\"]}")
-            write_tool(mut arr, "delete_message", "Delete a message YOU sent, for everyone in the chat (within 2 days).",
-                "{\"type\":\"object\",\"properties\":{\"chat_jid\":{\"type\":\"string\"},\"message_id\":{\"type\":\"string\"}},\"required\":[\"chat_jid\",\"message_id\"]}")
-        }
-    }
-    w.end_object()
-    w.finish()
-}
-
-priv fn opt_str_arg(args: std.json.Cursor, key: str) -> str {
-    args.str_or(key, "") catch { std.json.Bad { .. } => "" }
-}
-
-priv fn opt_u64_arg(args: std.json.Cursor, key: str, fallback: u64) -> u64 {
-    args.u64_or(key, fallback) catch { std.json.Bad { .. } => fallback }
-}
-
-priv fn opt_bool_arg(args: std.json.Cursor, key: str, fallback: bool) -> bool {
-    args.bool_or(key, fallback) catch { std.json.Bad { .. } => fallback }
-}
-
-priv fn opt_str_list_json(args: std.json.Cursor, key: str) -> str {
-    let field_opt = args.opt_field(key) catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-    let .Some(fc) = field_opt else { return "[]" }
-    let raw = fc.raw() catch { std.json.Bad { .. } => return "[]" }
-    std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => "[]" }
-}
-
 priv fn handle_initialize(id_json: str, params_opt: Option<std.json.Cursor>) -> str {
     let requested = match params_opt {
-        .Some(p) => opt_str_arg(p, "protocolVersion"),
+        .Some(p) => str_arg(p, "protocolVersion"),
         .None => "",
     }
     let version = if requested == MCP_PROTOCOL_2024 {
@@ -353,91 +253,254 @@ priv fn handle_initialize(id_json: str, params_opt: Option<std.json.Cursor>) -> 
     jsonrpc_result(id_json, w.finish())
 }
 
+/// Returns the JSON array of exposed MCP tools (22 default, 24 with `allow_own_message_changes`).
+pub fn mcp_tools_list_json(cfg: McpConfig) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_array("tools") { arr =>
+        for name in mcp_tool_names(cfg.allow_own_message_changes) {
+            if mcp_tool_spec(name) is .Some(spec) {
+                arr.raw(spec) catch { std.json.Bad { .. } => () }
+            }
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+// The arguments reaching these have been through `coerce_arguments`, so every
+// parameter is present and of its type.
+priv fn str_arg(args: std.json.Cursor, key: str) -> str {
+    args.str_or(key, "") catch { std.json.Bad { .. } => "" }
+}
+
+priv fn int_arg(args: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    args.i64_or(key, fallback) catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn bool_arg(args: std.json.Cursor, key: str, fallback: bool) -> bool {
+    args.bool_or(key, fallback) catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn list_arg_json(args: std.json.Cursor, key: str) -> str {
+    let field_opt = args.opt_field(key) catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    let .Some(fc) = field_opt else { return "[]" }
+    let text = cursor_text(fc)
+    if text == "null" { "[]" } else { text }
+}
+
+priv fn str_list_arg(args: std.json.Cursor, key: str) -> Vec<str> {
+    let items: Vec<str> = []
+    let c = std.json.Cursor.new(std.bytes.of_str(list_arg_json(args, key)))
+    loop {
+        let next = c.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(e) = next else { break }
+        items.push(json_text(cursor_text(e)))
+    }
+    items
+}
+
+priv fn page_size(n: i64, most: i64) -> u64 {
+    std.num.max(1i64, std.num.min(n, most)).to_u64()
+}
+
+priv fn page_number(n: i64) -> u64 {
+    // Past any real store, and small enough that the offset cannot overflow.
+    std.num.max(0i64, std.num.min(n, 1_000_000_000_000i64)).to_u64()
+}
+
+priv fn tool_failure(id_json: str, tool: str, reason: str) -> str {
+    jsonrpc_result(id_json, tool_text_result("Error executing tool $tool: $reason", true))
+}
+
+priv fn tool_reply(id_json: str, text: str) -> str {
+    jsonrpc_result(id_json, tool_text_result(text, false))
+}
+
+/// The `list_messages` parameters as the store takes them, or why a date is unusable.
+priv fn list_messages_params(args: std.json.Cursor) -> Result<str, str> needs { std.sys.Clock } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for key in ["after", "before"] {
+        let given = str_arg(args, key)
+        if !given.is_empty() {
+            let .Some(bound) = utc_bound(given) else {
+                return Result<str, str>.Err("Invalid date format for '$key': $given. Please use ISO-8601 format.")
+            }
+            w.field_str(key, bound)
+        }
+    }
+    for key in ["sender_phone_number", "chat_jid", "query"] {
+        let given = str_arg(args, key)
+        if !given.is_empty() {
+            w.field_str(key, given)
+        }
+    }
+    w.field_u64("limit", page_size(int_arg(args, "limit", 50i64), 500i64))
+    w.field_u64("page", page_number(int_arg(args, "page", 0i64)))
+    w.field_str("sort_by", str_arg(args, "sort_by"))
+    w.field_bool("include_context", bool_arg(args, "include_context", true))
+    w.field_i64("context_before", int_arg(args, "context_before", 1i64))
+    w.field_i64("context_after", int_arg(args, "context_after", 1i64))
+    w.end_object()
+    Result<str, str>.Ok(w.finish())
+}
+
+priv fn list_chats_params(args: std.json.Cursor) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let query = str_arg(args, "query")
+    if !query.is_empty() {
+        w.field_str("query", query)
+    }
+    w.field_u64("limit", page_size(int_arg(args, "limit", 50i64), 200i64))
+    w.field_u64("page", page_number(int_arg(args, "page", 0i64)))
+    w.field_bool("include_last_message", bool_arg(args, "include_last_message", true))
+    w.field_str("sort_by", str_arg(args, "sort_by"))
+    w.end_object()
+    w.finish()
+}
+
+/// The store's contact in the Python server's shape: the identifier asked for
+/// first, its field order, and null for a LID with no known number.
+priv fn contact_reply(identifier: str, body: str) -> str {
+    if json_kind(body) != .Object {
+        return body.clone()
+    }
+    let fields = object_pairs(body)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("identifier", identifier.trim())
+    for key in ["jid", "phone_number", "lid", "name", "display_name", "is_lid", "resolved"] {
+        let value = "null"
+        for field in fields {
+            if field.0 == key && field.1 != "\"\"" {
+                value = field.1.clone()
+            }
+        }
+        w.key(key)
+        w.raw(value) catch { std.json.Bad { .. } => w.null() }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn refusal(id_json: str, reason: str) -> str {
+    tool_reply(id_json, tool_status_json(false, reason))
+}
+
+/// Python's `mark_as_read`: several ids or one, without blanks or repeats.
+priv fn mark_as_read_call(id_json: str, args: std.json.Cursor) -> str needs { EngineBackend } {
+    let chat_jid = str_arg(args, "chat_jid")
+    if chat_jid.is_empty() {
+        return refusal(id_json, "chat_jid must be provided")
+    }
+    let wanted = str_list_arg(args, "message_ids")
+    wanted.push(str_arg(args, "message_id"))
+    let ids: Vec<str> = []
+    for raw in wanted {
+        let one = raw.trim()
+        if !one.is_empty() && !ids.contains(one) {
+            ids.push(one)
+        }
+    }
+    if ids.is_empty() {
+        return refusal(id_json, "message_id or message_ids must be provided")
+    }
+    let sender = str_arg(args, "sender_jid")
+    if chat_jid.ends_with("@g.us") && sender.is_empty() {
+        return refusal(id_json, "sender_jid must be provided for group read receipts")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("chat_jid", chat_jid)
+    w.field_array("message_ids") { arr =>
+        for one in ids {
+            arr.str(one)
+        }
+    }
+    if !sender.is_empty() {
+        w.field_str("sender_jid", sender)
+    }
+    let at = str_arg(args, "timestamp")
+    if !at.is_empty() {
+        w.field_str("timestamp", at)
+    }
+    w.end_object()
+    let resp = EngineBackend.call("mark_read", w.finish())
+    let root = std.json.Cursor.new(std.bytes.of_str(resp.body))
+    let succeeded = root.bool_or("success", resp.ok) catch { std.json.Bad { .. } => false }
+    let said = root.str_or("message", "") catch { std.json.Bad { .. } => resp.body.clone() }
+    let message = if !said.is_empty() { said } else if succeeded { "Marked as read" } else { "Unknown error" }
+    tool_reply(id_json, tool_status_json(succeeded, message))
+}
+
 priv fn dispatch_tool_call(
     id_json: str,
-    tool_name: str,
-    args_json: str,
+    called_name: str,
+    raw_args: str,
     cfg: McpConfig,
-) -> str needs { StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs, std.sys.Env } {
+) -> str needs { StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    // The upstream project's name for the same tool: accepted, never listed.
+    let tool_name = if called_name == "mark_messages_read" { "mark_as_read" } else { called_name }
     if cfg.send_disabled && is_outbound_write_tool(tool_name) {
         return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "outbound blocked: WA_SEND_DISABLED (read-only seat)"), true))
     }
+    if !mcp_tool_names(cfg.allow_own_message_changes).contains(tool_name) {
+        return jsonrpc_error(id_json, JSONRPC_INVALID_PARAMS, "Unknown tool: $called_name")
+    }
+    let args_json = match coerce_arguments(called_name, mcp_tool_spec(tool_name) ?? "{}", raw_args) {
+        .Ok(normal) => normal,
+        .Err(text) => return jsonrpc_result(id_json, tool_text_result(text, true)),
+    }
     let args = std.json.Cursor.new(std.bytes.of_str(args_json))
     match tool_name {
-        "search_contacts" => {
-            let query = opt_str_arg(args, "query")
-            if query.is_empty() {
-                return jsonrpc_error(id_json, JSONRPC_INVALID_PARAMS, "Missing required argument: query")
-            }
-            jsonrpc_result(id_json, tool_text_result(StoreBackend.search_contacts_json(query), false))
-        },
+        "search_contacts" => tool_reply(id_json, StoreBackend.search_contacts_json(str_arg(args, "query"))),
         "get_contact" => {
-            let mut_id = opt_str_arg(args, "identifier")
-            let id = if !mut_id.is_empty() {
-                mut_id
-            } else {
-                let pn = opt_str_arg(args, "phone_number")
-                if !pn.is_empty() { pn } else { opt_str_arg(args, "phone") }
+            let given: Option<str> = .None
+            for key in ["identifier", "phone_number", "phone"] {
+                let found = args.opt_str(key) catch { std.json.Bad { .. } => Option<str>.None }
+                if given is .None {
+                    given = found
+                }
             }
-            if id.trim().is_empty() {
-                return jsonrpc_error(id_json, JSONRPC_INVALID_PARAMS, "Missing required argument: identifier (or phone_number / phone)")
+            let .Some(identifier) = given else {
+                return tool_failure(id_json, called_name, "Missing required argument: identifier (or phone_number / phone)")
             }
-            jsonrpc_result(id_json, tool_text_result(StoreBackend.get_contact_json(id.trim()), false))
-        },
-        "list_messages" => {
-            jsonrpc_result(id_json, tool_text_result(StoreBackend.list_messages_json(args_json), false))
-        },
-        "list_chats" => {
-            jsonrpc_result(id_json, tool_text_result(StoreBackend.list_chats_json(args_json), false))
-        },
-        "get_chat" => {
-            let chat_jid = opt_str_arg(args, "chat_jid")
-            if chat_jid.is_empty() {
-                return jsonrpc_error(id_json, JSONRPC_INVALID_PARAMS, "Missing required argument: chat_jid")
+            if identifier.trim().is_empty() {
+                return tool_failure(id_json, called_name, "identifier must be non-empty")
             }
-            let include_last = opt_bool_arg(args, "include_last_message", true)
-            jsonrpc_result(id_json, tool_text_result(StoreBackend.get_chat_json(chat_jid, include_last), false))
+            tool_reply(id_json, contact_reply(identifier, StoreBackend.get_contact_json(identifier.trim())))
         },
-        "get_direct_chat_by_contact" => {
-            let phone = opt_str_arg(args, "sender_phone_number")
-            if phone.is_empty() {
-                return jsonrpc_error(id_json, JSONRPC_INVALID_PARAMS, "Missing required argument: sender_phone_number")
-            }
-            jsonrpc_result(id_json, tool_text_result(StoreBackend.get_direct_chat_by_contact_json(phone), false))
+        "list_messages" => match list_messages_params(args) {
+            .Ok(params) => tool_reply(id_json, StoreBackend.list_messages_json(params)),
+            .Err(reason) => tool_failure(id_json, called_name, reason),
         },
-        "get_contact_chats" => {
-            let jid = opt_str_arg(args, "jid")
-            if jid.is_empty() {
-                return jsonrpc_error(id_json, JSONRPC_INVALID_PARAMS, "Missing required argument: jid")
-            }
-            let limit_raw = opt_u64_arg(args, "limit", 20u64)
-            let limit = if limit_raw == 0u64 { 20u64 } else if limit_raw > 200u64 { 200u64 } else { limit_raw }
-            let page = opt_u64_arg(args, "page", 0u64)
-            jsonrpc_result(id_json, tool_text_result(StoreBackend.get_contact_chats_json(jid, limit, page), false))
-        },
-        "get_last_interaction" => {
-            let jid = opt_str_arg(args, "jid")
-            if jid.is_empty() {
-                return jsonrpc_error(id_json, JSONRPC_INVALID_PARAMS, "Missing required argument: jid")
-            }
-            jsonrpc_result(id_json, tool_text_result(StoreBackend.get_last_interaction_json(jid), false))
-        },
+        "list_chats" => tool_reply(id_json, StoreBackend.list_chats_json(list_chats_params(args))),
+        "get_chat" => tool_reply(id_json,
+            StoreBackend.get_chat_json(str_arg(args, "chat_jid"), bool_arg(args, "include_last_message", true))),
+        "get_direct_chat_by_contact" => tool_reply(id_json,
+            StoreBackend.get_direct_chat_by_contact_json(str_arg(args, "sender_phone_number"))),
+        "get_contact_chats" => tool_reply(id_json, StoreBackend.get_contact_chats_json(
+            str_arg(args, "jid"),
+            page_size(int_arg(args, "limit", 20i64), 200i64),
+            page_number(int_arg(args, "page", 0i64)),
+        )),
+        "get_last_interaction" => tool_reply(id_json, StoreBackend.get_last_interaction_json(str_arg(args, "jid"))),
         "get_message_context" => {
-            let msg_id = opt_str_arg(args, "message_id")
-            if msg_id.is_empty() {
-                return jsonrpc_error(id_json, JSONRPC_INVALID_PARAMS, "Missing required argument: message_id")
+            let msg_id = str_arg(args, "message_id")
+            let found = StoreBackend.get_message_context_json(
+                msg_id,
+                context_count(int_arg(args, "before", 5i64)),
+                context_count(int_arg(args, "after", 5i64)),
+            )
+            if found == "null" {
+                return tool_failure(id_json, called_name, "Message with ID $msg_id not found")
             }
-            let before = opt_u64_arg(args, "before", 5u64)
-            let after = opt_u64_arg(args, "after", 5u64)
-            jsonrpc_result(id_json, tool_text_result(StoreBackend.get_message_context_json(msg_id, before, after), false))
+            tool_reply(id_json, found)
         },
         "get_message_receipts" => {
-            let msg_id = opt_str_arg(args, "message_id")
-            if msg_id.is_empty() {
-                return jsonrpc_error(id_json, JSONRPC_INVALID_PARAMS, "Missing required argument: message_id")
-            }
-            let chat_jid = opt_str_arg(args, "chat_jid")
-            let body = StoreBackend.get_message_receipts_json(msg_id, chat_jid)
+            let body = StoreBackend.get_message_receipts_json(str_arg(args, "message_id"), str_arg(args, "chat_jid"))
             let w = std.json.Writer.new()
             w.begin_object()
             w.key("receipts")
@@ -445,11 +508,11 @@ priv fn dispatch_tool_call(
                 std.json.Bad { .. } => w.raw("[]") catch { std.json.Bad { .. } => () },
             }
             w.end_object()
-            jsonrpc_result(id_json, tool_text_result(w.finish(), false))
+            tool_reply(id_json, w.finish())
         },
         "send_message" => {
-            let recipient = opt_str_arg(args, "recipient")
-            let raw_message = opt_str_arg(args, "message")
+            let recipient = str_arg(args, "recipient")
+            let raw_message = str_arg(args, "message")
             if recipient.is_empty() {
                 return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "Recipient must be provided"), true))
             }
@@ -463,7 +526,7 @@ priv fn dispatch_tool_call(
             if guard_refusal(cfg.outbound_guard, recipient, message) is .Some(reason) {
                 return blocked(id_json, reason)
             }
-            let qid = opt_str_arg(args, "quoted_message_id")
+            let qid = str_arg(args, "quoted_message_id")
             if quoted_refusal(recipient, qid) is .Some(reason) {
                 return blocked(id_json, reason)
             }
@@ -473,11 +536,11 @@ priv fn dispatch_tool_call(
             w.field_str("message", message)
             if !qid.is_empty() {
                 w.field_str("quoted_message_id", qid)
-                w.field_str("quoted_sender_jid", opt_str_arg(args, "quoted_sender_jid"))
-                w.field_str("quoted_content", opt_str_arg(args, "quoted_content"))
+                w.field_str("quoted_sender_jid", str_arg(args, "quoted_sender_jid"))
+                w.field_str("quoted_content", str_arg(args, "quoted_content"))
             }
-            let mentions_json = opt_str_list_json(args, "mentions")
-            if mentions_json != "[]" && mentions_json != "null" {
+            let mentions_json = list_arg_json(args, "mentions")
+            if mentions_json != "[]" {
                 w.key("mentions")
                 w.raw(mentions_json) catch { std.json.Bad { .. } => w.null() }
             }
@@ -486,12 +549,12 @@ priv fn dispatch_tool_call(
             jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
         },
         "send_file" => {
-            let recipient = opt_str_arg(args, "recipient")
-            let media_path = opt_str_arg(args, "media_path")
+            let recipient = str_arg(args, "recipient")
+            let media_path = str_arg(args, "media_path")
             if media_refusal(recipient, media_path) is .Some(problem) {
                 return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, problem), true))
             }
-            let raw_caption = opt_str_arg(args, "caption")
+            let raw_caption = str_arg(args, "caption")
             let caption = match run_send_hook(cfg.send_hook, "send_file", recipient, raw_caption, media_path) {
                 .Ok(m) => m,
                 .Err(reason) => return blocked(id_json, reason),
@@ -504,17 +567,17 @@ priv fn dispatch_tool_call(
                     return blocked(id_json, reason)
                 }
             }
-            let qid = opt_str_arg(args, "quoted_message_id")
+            let qid = str_arg(args, "quoted_message_id")
             if quoted_refusal(recipient, qid) is .Some(reason) {
                 return blocked(id_json, reason)
             }
-            let quoted_sender = opt_str_arg(args, "quoted_sender_jid")
+            let quoted_sender = str_arg(args, "quoted_sender_jid")
             let resp = EngineBackend.call("send", media_payload(recipient, media_path, caption, qid, quoted_sender))
             jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
         },
         "send_audio_message" => {
-            let recipient = opt_str_arg(args, "recipient")
-            let media_path = opt_str_arg(args, "media_path")
+            let recipient = str_arg(args, "recipient")
+            let media_path = str_arg(args, "media_path")
             if media_refusal(recipient, media_path) is .Some(problem) {
                 return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, problem), true))
             }
@@ -522,7 +585,7 @@ priv fn dispatch_tool_call(
                 .Ok(_) => (),
                 .Err(reason) => return blocked(id_json, reason),
             }
-            let qid = opt_str_arg(args, "quoted_message_id")
+            let qid = str_arg(args, "quoted_message_id")
             if quoted_refusal(recipient, qid) is .Some(reason) {
                 return blocked(id_json, reason)
             }
@@ -536,7 +599,7 @@ priv fn dispatch_tool_call(
                         "Error converting file to opus ogg. You likely need to install ffmpeg: $detail"), true)),
                 }
             }
-            let quoted_sender = opt_str_arg(args, "quoted_sender_jid")
+            let quoted_sender = str_arg(args, "quoted_sender_jid")
             let resp = EngineBackend.call("send", media_payload(recipient, path, "", qid, quoted_sender))
             if !ready {
                 remove_quietly(path)
@@ -544,97 +607,64 @@ priv fn dispatch_tool_call(
             jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
         },
         "send_reaction" => {
+            // Every field, defaults included: the body the Python server posts.
             let resp = EngineBackend.call("react", args_json)
             jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
         },
         "create_group" => {
-            let resp = EngineBackend.call("group_create", args_json)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("name", str_arg(args, "name"))
+            w.key("participants")
+            w.raw(list_arg_json(args, "participants")) catch { std.json.Bad { .. } => w.null() }
+            w.end_object()
+            let resp = EngineBackend.call("group_create", w.finish())
             jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
         },
         "update_group_participants" => {
-            let group_jid = opt_str_arg(args, "group_jid")
-            let action = opt_str_arg(args, "action")
-            let parts_json = opt_str_list_json(args, "participants")
             let w = std.json.Writer.new()
             w.begin_object()
-            w.field_str("jid", group_jid)
-            w.field_str("action", action)
+            w.field_str("jid", str_arg(args, "group_jid"))
+            w.field_str("action", str_arg(args, "action"))
             w.key("participants")
-            w.raw(parts_json) catch { std.json.Bad { .. } => w.raw("[]") catch { std.json.Bad { .. } => () } }
+            w.raw(list_arg_json(args, "participants")) catch { std.json.Bad { .. } => w.null() }
             w.end_object()
             let resp = EngineBackend.call("group_participants", w.finish())
             jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
         },
         "set_group_name" => {
-            let group_jid = opt_str_arg(args, "group_jid")
-            let name = opt_str_arg(args, "name")
             let w = std.json.Writer.new()
             w.begin_object()
-            w.field_str("jid", group_jid)
-            w.field_str("name", name)
+            w.field_str("jid", str_arg(args, "group_jid"))
+            w.field_str("name", str_arg(args, "name"))
             w.end_object()
             let resp = EngineBackend.call("group_name", w.finish())
             jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
         },
-        "mark_as_read" => {
-            let chat_jid = opt_str_arg(args, "chat_jid")
-            if chat_jid.is_empty() {
-                return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "chat_jid is required"), true))
-            }
-            let resp = EngineBackend.call("mark_read", args_json)
-            jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
-        },
+        "mark_as_read" => mark_as_read_call(id_json, args),
         "download_media" => {
-            let msg_id = opt_str_arg(args, "message_id")
-            let chat_jid = opt_str_arg(args, "chat_jid")
-            if msg_id.is_empty() || chat_jid.is_empty() {
-                return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "message_id and chat_jid are required"), true))
+            let w = std.json.Writer.new()
+            w.begin_object()
+            let fetched = download_path(str_arg(args, "message_id"), str_arg(args, "chat_jid"))
+            w.field_bool("success", fetched.is_some())
+            if fetched is .Some(path) {
+                w.field_str("message", "Media downloaded successfully")
+                w.field_str("file_path", path)
+            } else {
+                w.field_str("message", "Failed to download media")
             }
-            let payload = match StoreBackend.get_message_media_json(msg_id, chat_jid) {
-                .Some(meta) => meta,
-                .None => args_json.clone(),
-            }
-            let resp = EngineBackend.call("download", payload)
-            jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
+            w.end_object()
+            tool_reply(id_json, w.finish())
         },
-        "get_typing_state" => {
-            // Integration can pass live TypingStore; default stateless reply returns empty active list.
-            jsonrpc_result(id_json, tool_text_result("{\"success\":true,\"typing\":[]}", false))
-        },
-        "view_media" => {
-            let msg_id = opt_str_arg(args, "message_id")
-            let chat_jid = opt_str_arg(args, "chat_jid")
-            let max_dim = opt_u64_arg(args, "max_dimension", 1024u64)
-            if max_dim < 1u64 || max_dim > 2048u64 {
-                return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "max_dimension must be between 1 and 2048"), true))
-            }
-            let payload = match StoreBackend.get_message_media_json(msg_id, chat_jid) {
-                .Some(meta) => meta,
-                .None => args_json.clone(),
-            }
-            let resp = EngineBackend.call("download", payload)
-            jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
-        },
-        "transcribe_audio" => {
-            let msg_id = opt_str_arg(args, "message_id")
-            let chat_jid = opt_str_arg(args, "chat_jid")
-            if msg_id.is_empty() || chat_jid.is_empty() {
-                return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "message_id and chat_jid are required"), true))
-            }
-            let payload = match StoreBackend.get_message_media_json(msg_id, chat_jid) {
-                .Some(meta) => meta,
-                .None => args_json.clone(),
-            }
-            let resp = EngineBackend.call("download", payload)
-            if !resp.ok {
-                return jsonrpc_result(id_json, tool_text_result(resp.body, true))
-            }
-            jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "Transcription provider not configured in standalone mode"), true))
-        },
-        "edit_message" if cfg.allow_own_message_changes => {
-            let chat_jid = opt_str_arg(args, "chat_jid")
-            let msg_id = opt_str_arg(args, "message_id")
-            let raw_text = opt_str_arg(args, "new_text")
+        "get_typing_state" => tool_reply(id_json, typing_reply(str_arg(args, "chat_jid"))),
+        "view_media" => view_media_call(id_json, str_arg(args, "message_id"), str_arg(args, "chat_jid"),
+            int_arg(args, "max_dimension", 1024i64)),
+        "transcribe_audio" => tool_reply(id_json, transcribe_reply(
+            cfg.messages_db, str_arg(args, "message_id"), str_arg(args, "chat_jid"), bool_arg(args, "force", false))),
+        "edit_message" => {
+            let chat_jid = str_arg(args, "chat_jid")
+            let msg_id = str_arg(args, "message_id")
+            let raw_text = str_arg(args, "new_text")
             if chat_jid.is_empty() || msg_id.is_empty() || raw_text.trim().is_empty() {
                 return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "chat_jid, message_id, and new_text are required"), true))
             }
@@ -657,9 +687,9 @@ priv fn dispatch_tool_call(
             let resp = EngineBackend.call("edit", w.finish())
             jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
         },
-        "delete_message" if cfg.allow_own_message_changes => {
-            let chat_jid = opt_str_arg(args, "chat_jid")
-            let msg_id = opt_str_arg(args, "message_id")
+        "delete_message" => {
+            let chat_jid = str_arg(args, "chat_jid")
+            let msg_id = str_arg(args, "message_id")
             if chat_jid.is_empty() || msg_id.is_empty() {
                 return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "chat_jid and message_id are required"), true))
             }
@@ -671,7 +701,7 @@ priv fn dispatch_tool_call(
             let resp = EngineBackend.call("revoke", w.finish())
             jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
         },
-        _ => jsonrpc_error(id_json, JSONRPC_INVALID_PARAMS, "Unknown tool: $tool_name"),
+        _ => jsonrpc_error(id_json, JSONRPC_INVALID_PARAMS, "Unknown tool: $called_name"),
     }
 }
 
@@ -680,7 +710,7 @@ priv fn dispatch_tool_call(
 /// Returns `Option.None` for notifications (requests without an `id`), or
 /// `Option.Some(response_json)` for requests/errors that must be written to stdout.
 pub fn handle_mcp_line(line: str, cfg: McpConfig) -> Option<str>
-    needs { StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs, std.sys.Env }
+    needs { StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock }
 {
     let trimmed = line.trim()
     if trimmed.is_empty() {
@@ -757,7 +787,7 @@ pub fn handle_mcp_line(line: str, cfg: McpConfig) -> Option<str>
 ///
 /// Protocol messages go to stdout only; diagnostic logs must go to stderr via `eprintln`.
 pub fn serve_mcp_stdio(cfg: McpConfig)
-    needs { std.sys.Stdio, StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs, std.sys.Env }
+    needs { std.sys.Stdio, StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock }
     fails { std.sys.IoError }
 {
     let chunk = std.bytes.Bytes.new()

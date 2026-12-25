@@ -4,24 +4,12 @@ namespace whatsapp_mcp_blood
 // LiveStore: StoreBackend layer backed by store.blood's Store
 // ============================================================
 
-priv fn parse_list_messages_params(params_json: str) -> ListMessagesParams {
+// A field that will not decode must fail the read, never widen it to every chat.
+priv fn decode_read_params<T: std.Json>(params_json: str) -> Option<T> {
     let trimmed = params_json.trim()
-    if trimmed.is_empty() || trimmed == "{}" {
-        return ListMessagesParams {}
-    }
-    std.json.decode<ListMessagesParams>(trimmed) catch {
-        std.json.Bad { .. } => ListMessagesParams {},
-    }
-}
-
-priv fn parse_list_chats_params(params_json: str) -> ListChatsParams {
-    let trimmed = params_json.trim()
-    if trimmed.is_empty() || trimmed == "{}" {
-        return ListChatsParams {}
-    }
-    std.json.decode<ListChatsParams>(trimmed) catch {
-        std.json.Bad { .. } => ListChatsParams {},
-    }
+    .Some(std.json.decode<T>(if trimmed.is_empty() { "{}" } else { trimmed }) catch {
+        std.json.Bad { .. } => return .None,
+    })
 }
 
 priv fn parse_str_array(json_str: str) -> Vec<str> {
@@ -72,6 +60,7 @@ pub layer LiveStore(
 ): StoreBackend needs { std.sys.Fs, std.sys.Stdio } {
     fn search_contacts_json(query: str) -> str {
         let res = store.with_mutex { mut s =>
+            s.forget_names()
             try s.search_contacts(query)
         }
         match res {
@@ -82,6 +71,7 @@ pub layer LiveStore(
 
     fn get_contact_json(identifier: str) -> str {
         let res = store.with_mutex { mut s =>
+            s.forget_names()
             try s.get_contact(identifier)
         }
         match res {
@@ -91,8 +81,11 @@ pub layer LiveStore(
     }
 
     fn list_messages_json(params_json: str) -> str {
-        let params = parse_list_messages_params(params_json)
+        let .Some(params) = decode_read_params<ListMessagesParams>(params_json) else {
+            return r#"{"error":"invalid list_messages parameters"}"#
+        }
         let res = store.with_mutex { mut s =>
+            s.forget_names()
             try s.list_messages(params)
         }
         match res {
@@ -102,8 +95,11 @@ pub layer LiveStore(
     }
 
     fn list_chats_json(params_json: str) -> str {
-        let params = parse_list_chats_params(params_json)
+        let .Some(params) = decode_read_params<ListChatsParams>(params_json) else {
+            return r#"{"error":"invalid list_chats parameters"}"#
+        }
         let res = store.with_mutex { mut s =>
+            s.forget_names()
             try s.list_chats(params)
         }
         match res {
@@ -114,6 +110,7 @@ pub layer LiveStore(
 
     fn get_chat_json(chat_jid: str, include_last_message: bool) -> str {
         let res = store.with_mutex { mut s =>
+            s.forget_names()
             try s.get_chat(chat_jid, include_last_message)
         }
         match res {
@@ -124,6 +121,7 @@ pub layer LiveStore(
 
     fn get_direct_chat_by_contact_json(phone: str) -> str {
         let res = store.with_mutex { mut s =>
+            s.forget_names()
             try s.get_direct_chat_by_contact(phone)
         }
         match res {
@@ -134,6 +132,7 @@ pub layer LiveStore(
 
     fn get_contact_chats_json(jid: str, limit: u64, page: u64) -> str {
         let res = store.with_mutex { mut s =>
+            s.forget_names()
             try s.get_contact_chats(jid, limit, page)
         }
         match res {
@@ -144,6 +143,7 @@ pub layer LiveStore(
 
     fn get_last_interaction_json(jid: str) -> str {
         let res = store.with_mutex { mut s =>
+            s.forget_names()
             try s.get_last_interaction(jid)
         }
         match res {
@@ -154,6 +154,7 @@ pub layer LiveStore(
 
     fn get_message_context_json(message_id: str, before: u64, after: u64) -> str {
         let res = store.with_mutex { mut s =>
+            s.forget_names()
             try s.get_message_context(message_id, before, after)
         }
         match res {
@@ -164,6 +165,7 @@ pub layer LiveStore(
 
     fn get_message_receipts_json(message_id: str, chat_jid: str) -> str {
         let res = store.with_mutex { mut s =>
+            s.forget_names()
             try s.get_message_receipts(message_id, chat_jid)
         }
         match res {
@@ -435,6 +437,10 @@ pub layer HttpBridgeEngine(
     }
 
     fn call(action: str, payload_json: str) -> EngineResponse {
+        // The one read: `POST /typing` would announce that we are typing.
+        if action == "typing_state" {
+            return typing_over_http(trim_trailing_slash(api_url), token, payload_json)
+        }
         let .Some(route) = bridge_route_for_action(action) else {
             return EngineResponse.error("unsupported action in remote bridge mode: $action")
         }

@@ -30,7 +30,7 @@ CHANGES = [
     ("send_message", {"recipient": GROUP, "message": "text"}),
     ("send_file", {"recipient": GROUP, "media_path": os.path.join(MEDIA, "pic.jpg")}),
     ("send_audio_message", {"recipient": GROUP, "media_path": os.path.join(MEDIA, "note.ogg")}),
-    ("send_reaction", {"chat_jid": GROUP, "message_id": "IN1", "emoji": "+", "sender_jid": ONE[0]}),
+    ("send_reaction", {"recipient": GROUP, "message_id": "IN1", "emoji": "+", "sender_jid": ONE[0]}),
     ("edit_message", {"chat_jid": GROUP, "message_id": "OWN1", "new_text": "new"}),
     ("delete_message", {"chat_jid": GROUP, "message_id": "OWN1"}),
     ("mark_as_read", {"chat_jid": GROUP, "message_id": "IN1", "sender_jid": ONE[0]}),

@@ -7,6 +7,7 @@ Runs the real binary over stdio against a stub bridge and a throwaway database.
 Everything in here is made up.
 """
 
+import base64
 import json
 import os
 import shutil
@@ -35,6 +36,7 @@ class Stub(ThreadingHTTPServer):
 
     def __init__(self):
         self.seen = []
+        self.extra = {}  # fields added to every reply
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -46,13 +48,15 @@ class Stub(ThreadingHTTPServer):
 
             def answer(self):
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                body = json.loads(raw) if raw else {}
+                upload = "multipart" in (self.headers.get("Content-Type") or "")
+                body = {} if upload or not raw else json.loads(raw)
                 head = None
                 if os.path.isfile(body.get("media_path") or ""):
                     with open(body["media_path"], "rb") as media:
                         head = media.read(200)
-                outer.seen.append({"path": self.path, "body": body, "head": head})
-                reply = json.dumps({"success": True, "ok": True, "message": "done"}).encode()
+                outer.seen.append({"path": self.path, "body": body, "head": head, "method": self.command,
+                                   "upload": raw if upload else b"", "auth": self.headers.get("Authorization")})
+                reply = json.dumps(dict({"success": True, "ok": True, "message": "done"}, **outer.extra)).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(reply)))
@@ -270,6 +274,188 @@ class VoiceNotes(Server):
             "Error converting file to opus ogg. You likely need to install ffmpeg: Failed to convert audio."), answer)
         self.assertEqual(self.stub.seen, [])
         self.assertEqual(os.listdir(self.scratch), [])
+
+
+class Arguments(Server):
+    def answer(self, name, arguments, **env):
+        result = self.rpc("tools/call", {"name": name, "arguments": arguments}, **env)["result"]
+        return result.get("isError", False), result["content"][0]["text"]
+
+    def test_a_mistyped_value_fails_the_call_instead_of_widening_it(self):
+        for limit in ("ten", 1.5, [1]):
+            with self.subTest(limit=limit):
+                failed, text = self.answer("list_messages", {"chat_jid": GROUP, "limit": limit})
+                self.assertTrue(failed, text)
+                self.assertTrue(text.startswith(
+                    "Error executing tool list_messages: 1 validation error for list_messagesArguments\nlimit\n"), text)
+                self.assertNotIn("IN-PERSON", text)
+
+    def test_loose_types_are_converted_and_the_filter_kept(self):
+        got = self.call("list_messages", {"chat_jid": GROUP, "limit": "5", "page": 0.0, "include_context": "no"})
+        self.assertEqual([m["id"] for m in got], ["IN-GROUP"])
+
+    def test_every_wrong_argument_is_named(self):
+        failed, text = self.answer("list_chats", {"limit": "x", "include_last_message": "maybe"})
+        self.assertTrue(failed)
+        self.assertIn("2 validation errors for list_chatsArguments", text)
+        self.assertIn("input_value='maybe', input_type=str", text)
+
+    def test_a_missing_argument_is_named(self):
+        failed, text = self.answer("send_message", {"recipient": GROUP})
+        self.assertTrue(failed)
+        self.assertIn("message\n  Field required [type=missing", text)
+        self.assertEqual(self.stub.seen, [])
+
+
+class Conversation(Server):
+    """A run of messages in the group and one voice note."""
+
+    def seed(self):
+        super().seed()
+        with sqlite3.connect(self.db) as db:
+            db.executemany(
+                "INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type)"
+                " VALUES (?,?,?,?,?,0,?)", [
+                    (f"C{n}", GROUP, PERSON, f"word{n}", f"2026-06-01 0{n}:30:00+00:00", None) for n in range(1, 8)
+                ] + [("VOICE", PERSON_JID, PERSON, "", "2026-05-01 10:00:00+00:00", "audio")])
+        db.close()
+
+
+
+class Reading(Conversation):
+    def ids(self, arguments, **env):
+        return [m["id"] for m in self.call("list_messages", arguments, **env)]
+
+    def test_matches_come_with_the_messages_around_them(self):
+        self.assertEqual(self.ids({"query": "word4"}), ["C3", "C4", "C5"])
+        self.assertEqual(self.ids({"query": "word4", "context_before": 2, "context_after": 0}), ["C3", "C2", "C4"])
+        self.assertEqual(self.ids({"query": "word4", "include_context": False}), ["C4"])
+
+    def test_a_date_that_is_not_one_is_an_error(self):
+        reply = self.rpc("tools/call", {"name": "list_messages", "arguments": {"after": "last week"}})["result"]
+        self.assertTrue(reply["isError"])
+        self.assertEqual(reply["content"][0]["text"], "Error executing tool list_messages: Invalid date format for "
+                         "'after': last week. Please use ISO-8601 format.")
+
+    def test_a_time_without_a_zone_is_local_time(self):
+        # 04:00 in London in June is 03:00 UTC.
+        got = self.ids({"after": "2026-06-01T04:00:00", "include_context": False, "sort_by": "oldest"},
+                       TZ="Europe/London")
+        self.assertEqual(got[0], "C3")
+        got = self.ids({"after": "2026-06-01T04:00:00Z", "include_context": False, "sort_by": "oldest"},
+                       TZ="Europe/London")
+        self.assertEqual(got[0], "C4")
+
+    def test_typing_is_asked_of_the_bridge(self):
+        typing = [{"chat_jid": GROUP, "sender": PERSON}]
+        self.stub.extra = {"typing": typing}
+        self.assertEqual(self.call("get_typing_state", {"chat_jid": GROUP}), {"success": True, "typing": typing})
+        [asked] = self.stub.seen
+        self.assertEqual((asked["method"], asked["path"]),
+                         ("GET", "/api/typing?chat_jid=120363000000000001%40g.us"))
+
+    def test_the_full_instructions_are_listed(self):
+        tools = {t["name"]: t for t in self.rpc("tools/list", {})["result"]["tools"]}
+        self.assertNotIn("mark_messages_read", tools)
+        described = tools["list_messages"]["description"]
+        for word in ("ISO-8601", "context_before", "include_context", "sender_display"):
+            self.assertIn(word, described)
+
+
+class MarkingRead(Server):
+    def test_one_id_is_enough_under_either_name(self):
+        for tool in ("mark_as_read", "mark_messages_read"):
+            with self.subTest(tool):
+                self.stub.seen.clear()
+                answer = self.call(tool, {"chat_jid": PERSON_JID, "message_id": " IN-PERSON "})
+                self.assertEqual(answer, {"success": True, "message": "done"})
+                self.assertEqual(self.stub.seen[0]["body"], {"chat_jid": PERSON_JID, "message_ids": ["IN-PERSON"]})
+
+    def test_what_the_bridge_would_reject_is_refused_first(self):
+        cases = {
+            "message_id or message_ids must be provided": {"chat_jid": PERSON_JID, "message_ids": ["  "]},
+            "sender_jid must be provided for group read receipts": {"chat_jid": GROUP, "message_id": "IN-GROUP"},
+        }
+        for why, arguments in cases.items():
+            self.assertEqual(self.call("mark_as_read", arguments), {"success": False, "message": why})
+        self.assertEqual(self.stub.seen, [])
+
+
+@unittest.skipUnless(FFMPEG, "ffmpeg is needed to render media")
+class ViewingMedia(Server):
+    def view(self, **arguments):
+        return self.rpc("tools/call", {"name": "view_media", "arguments": dict(
+            {"message_id": "IN-GROUP", "chat_jid": GROUP}, **arguments)})["result"]
+
+    def test_the_picture_comes_back_shrunk(self):
+        source = os.path.join(self.tmp, "photo.png")
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "color=c=red:size=400x200", "-frames:v", "1",
+                        source], check=True)
+        self.stub.extra = {"path": source}
+        [item] = self.view(max_dimension=100)["content"]
+        self.assertEqual((item["type"], item["mimeType"]), ("image", "image/jpeg"))
+        data = base64.b64decode(item["data"])
+        self.assertEqual(data[:3], b"\xff\xd8\xff")
+        out = self.file("out.jpg", data)
+        shown = subprocess.run([FFMPEG, "-i", out], capture_output=True, text=True).stderr
+        self.assertIn("100x50", shown)
+        self.assertEqual(os.listdir(self.scratch), [])
+
+    def test_audio_is_pointed_at_transcription(self):
+        path = self.file("note.ogg", b"OggS")
+        self.stub.extra = {"path": path}
+        answer = json.loads(self.view()["content"][0]["text"])
+        self.assertEqual((answer["success"], answer["file_path"]), (False, path))
+        self.assertIn("Use transcribe_audio", answer["message"])
+
+
+class Transcribing(Conversation):
+    ARGUMENTS = {"message_id": "VOICE", "chat_jid": PERSON_JID}
+
+    def stored(self):
+        with sqlite3.connect(self.db) as db:
+            [(content,)] = db.execute("SELECT content FROM messages WHERE id='VOICE'").fetchall()
+        db.close()
+        return content
+
+    def test_an_endpoint_transcribes_once_and_the_words_are_kept(self):
+        self.stub.extra = {"path": self.file("note.ogg", b"OggS voice"), "text": "  hello\n there "}
+        env = {"WHATSAPP_TRANSCRIPTION_PROVIDER": "openai_compatible", "WHATSAPP_TRANSCRIPTION_MODEL": "made-up",
+               "WHATSAPP_TRANSCRIPTION_API_KEY": "not-a-real-key",
+               "WHATSAPP_TRANSCRIPTION_URL": f"http://127.0.0.1:{self.stub.server_address[1]}/transcribe"}
+        words = "[transcript (openai_compatible made-up)] hello there"
+        self.assertEqual(self.call("transcribe_audio", self.ARGUMENTS, **env),
+                         {"success": True, "message": "Transcribed", "transcript": words})
+        self.assertEqual(self.stored(), words)
+        upload = self.stub.seen[-1]
+        self.assertEqual(upload["auth"], "Bearer not-a-real-key")
+        for part in (b'name="file"; filename="note.ogg"', b"OggS voice", b'name="model"', b"made-up", b"json"):
+            self.assertIn(part, upload["upload"])
+        self.stub.seen.clear()
+        self.assertEqual(self.call("transcribe_audio", self.ARGUMENTS, **env),
+                         {"success": True, "message": "Transcript already stored", "transcript": words})
+        self.assertEqual(self.stub.seen, [])
+
+    @unittest.skipUnless(FFMPEG, "ffmpeg is needed to decode voice notes")
+    def test_whisper_runs_locally_by_default(self):
+        source = os.path.join(self.tmp, "note.ogg")
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", source], check=True)
+        self.stub.extra = {"path": source}
+        bin_dir = os.path.join(self.tmp, "bin")
+        os.mkdir(bin_dir)
+        with open(os.path.join(bin_dir, "whisper-cli"), "w") as fake:
+            fake.write("#!/bin/sh\nprintf ' spoken\\n words\\n'\n")
+        os.chmod(fake.name, 0o755)
+        env = {"PATH": bin_dir + os.pathsep + self.env["PATH"], "WHISPER_MODEL": self.file("ggml-tiny.bin")}
+        self.assertEqual(self.call("transcribe_audio", self.ARGUMENTS, **env)["transcript"],
+                         "[transcript (whisper ggml-tiny)] spoken words")
+
+    def test_it_says_what_is_missing(self):
+        self.stub.extra = {"path": self.file("note.ogg", b"OggS")}
+        answer = self.call("transcribe_audio", self.ARGUMENTS)
+        self.assertEqual(answer["success"], False)
+        self.assertTrue(answer["message"].startswith("Set WHISPER_MODEL to a whisper.cpp model file"), answer)
+        self.assertEqual(self.stored(), "")
 
 
 if __name__ == "__main__":

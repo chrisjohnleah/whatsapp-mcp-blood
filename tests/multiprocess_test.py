@@ -332,7 +332,7 @@ class VerySlowDownload(Base):
                              capture_output=True, text=True, timeout=90).stdout
         result = json.loads(out.splitlines()[0])["result"]
         self.assertFalse(result.get("isError"), out)
-        self.assertIn("Successfully downloaded", out)
+        self.assertIn("/tmp/wa/photo.jpg", result["content"][0]["text"])
 
 
 if __name__ == "__main__":

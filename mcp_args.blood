@@ -1,0 +1,649 @@
+namespace whatsapp_mcp_blood
+
+// Tool arguments, checked and converted as the Python server's pydantic models
+// do it: lax types are converted, anything else fails the call with the same
+// text. Nothing is ever silently dropped.
+
+priv struct ArgError {
+    loc: str
+    msg: str
+    code: str
+    /// The offending input, as raw JSON.
+    input: str
+}
+
+priv fn json_kind(raw: str) -> std.json.Kind {
+    std.json.Cursor.new(std.bytes.of_str(raw)).kind() catch { std.json.Bad { .. } => std.json.Kind.Null }
+}
+
+priv fn cursor_text(c: std.json.Cursor) -> str {
+    let raw = c.raw() catch { std.json.Bad { .. } => return "null" }
+    std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => "null" }
+}
+
+/// The text of a JSON string, or "" for anything else.
+priv fn json_text(raw: str) -> str {
+    std.json.Cursor.new(std.bytes.of_str(raw)).as_str() catch { std.json.Bad { .. } => "" }
+}
+
+priv fn is_float_literal(raw: str) -> bool {
+    raw.contains(".") || raw.contains("e") || raw.contains("E")
+}
+
+priv fn python_type(raw: str) -> str {
+    match json_kind(raw) {
+        .Null => "NoneType",
+        .Bool => "bool",
+        .Number => if is_float_literal(raw) { "float" } else { "int" },
+        .Str => "str",
+        .Array => "list",
+        .Object => "dict",
+    }
+}
+
+priv fn hex_digits(n: u64, width: u64) -> str {
+    let s = ""
+    std.text.push_hex_u64(mut s, n, width)
+    s
+}
+
+/// Python's `repr()` of a string.
+priv fn python_str_repr(text: str) -> str {
+    let quote = if text.contains("'") && !text.contains("\"") { "\"" } else { "'" }
+    let out = quote.clone()
+    for c in std.text.chars(text) {
+        let one = ""
+        std.text.push_char(mut one, c)
+        let cp = code_point(one)
+        if one == quote || one == "\\" {
+            out.push("\\")
+            out.push(one)
+        } else if one == "\n" {
+            out.push("\\n")
+        } else if one == "\r" {
+            out.push("\\r")
+        } else if one == "\t" {
+            out.push("\\t")
+        } else if is_printable(cp) {
+            out.push(one)
+        } else if cp < 256u64 {
+            out.push("\\x${hex_digits(cp, 2u64)}")
+        } else if cp < 65536u64 {
+            out.push("\\u${hex_digits(cp, 4u64)}")
+        } else {
+            out.push("\\U${hex_digits(cp, 8u64)}")
+        }
+    }
+    out.push(quote)
+    out
+}
+
+/// The scalar value of a one-character string.
+priv fn code_point(one: str) -> u64 {
+    let b = std.bytes.of_str(one)
+    let n = b.len()
+    if n == 1u64 {
+        return b[0u64].to_u64()
+    }
+    let lead: u8 = if n == 2u64 { 31u8 } else if n == 3u64 { 15u8 } else { 7u8 }
+    let cp = (b[0u64] & lead).to_u64()
+    for i in 1u64..n {
+        cp = cp * 64u64 + (b[i] & 63u8).to_u64()
+    }
+    cp
+}
+
+// ponytail: the common unprintables, not the whole Unicode category table.
+priv fn is_printable(cp: u64) -> bool {
+    !(cp < 32u64 || (cp >= 127u64 && cp <= 160u64) || cp == 173u64 || (cp >= 8192u64 && cp <= 8207u64)
+        || (cp >= 8232u64 && cp <= 8239u64) || (cp >= 8287u64 && cp <= 8303u64) || cp == 12288u64
+        || (cp >= 57344u64 && cp <= 63743u64) || cp == 65279u64)
+}
+
+/// Python's `repr()` of a parsed JSON value.
+priv fn python_repr(raw: str) -> str {
+    match json_kind(raw) {
+        .Null => "None",
+        .Bool => if raw == "true" { "True" } else { "False" },
+        .Number => python_number_repr(raw),
+        .Str => python_str_repr(json_text(raw)),
+        .Array => {
+            let items: Vec<str> = []
+            let c = std.json.Cursor.new(std.bytes.of_str(raw))
+            loop {
+                let next = c.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(e) = next else { break }
+                items.push(python_repr(cursor_text(e)))
+            }
+            "[${std.text.join(items, ", ")}]"
+        },
+        .Object => {
+            let items: Vec<str> = []
+            for pair in object_pairs(raw) {
+                items.push("${python_str_repr(pair.0)}: ${python_repr(pair.1)}")
+            }
+            "{${std.text.join(items, ", ")}}"
+        },
+    }
+}
+
+priv fn python_number_repr(raw: str) -> str {
+    if !is_float_literal(raw) {
+        return raw.clone()
+    }
+    let v = std.json.Cursor.new(std.bytes.of_str(raw)).as_f64() catch { std.json.Bad { .. } => return raw.clone() }
+    let text = "$v"
+    if text.contains(".") || text.contains("e") || text.contains("inf") || text.contains("nan") {
+        text
+    } else {
+        "$text.0"
+    }
+}
+
+/// An object's members in order; a repeated key keeps its place and takes the last value.
+priv fn object_pairs(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    loop {
+        let next = c.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { std.json.Bad { .. } => continue }
+        let value = cursor_text(field.value)
+        let at = out.len()
+        for i in 0u64..out.len() {
+            if out[i].0 == key {
+                at = i
+                break
+            }
+        }
+        if at < out.len() {
+            out[at] = (key, value)
+        } else {
+            out.push((key, value))
+        }
+    }
+    out
+}
+
+/// Cuts a long `repr` in the middle the way pydantic does (by bytes).
+priv fn truncated_input(repr: str) -> str {
+    let n = repr.len()
+    if n <= 50u64 {
+        return repr.clone()
+    }
+    let head = std.text.floor_char_boundary(repr, 25u64)
+    let tail = n - 24u64
+    while !std.text.is_char_boundary(repr, tail) {
+        tail += 1u64
+    }
+    "${repr[0u64..head]}...${repr[tail..n]}"
+}
+
+priv fn describe_errors(tool: str, errors: [ArgError]) -> str {
+    let plural = if errors.len() == 1u64 { "" } else { "s" }
+    let out = "Error executing tool $tool: ${errors.len()} validation error$plural for ${tool}Arguments"
+    for e in errors {
+        let input = truncated_input(python_repr(e.input))
+        out.push("\n${e.loc}\n  ${e.msg} [type=${e.code}, input_value=$input, input_type=${python_type(e.input)}]")
+        out.push("\n    For further information visit https://errors.pydantic.dev/2.14/v/${e.code}")
+    }
+    out
+}
+
+priv fn arg_error(loc: str, code: str, input: str) -> ArgError {
+    let msg = match code {
+        "string_type" => "Input should be a valid string",
+        "int_type" => "Input should be a valid integer",
+        "int_parsing" => "Input should be a valid integer, unable to parse string as an integer",
+        "int_from_float" => "Input should be a valid integer, got a number with a fractional part",
+        "finite_number" => "Input should be a finite number",
+        "bool_type" => "Input should be a valid boolean",
+        "bool_parsing" => "Input should be a valid boolean, unable to interpret input",
+        "list_type" => "Input should be a valid list",
+        "missing" => "Field required",
+        _ => "",
+    }
+    ArgError { loc: loc.clone(), msg, code: code.clone(), input: input.clone() }
+}
+
+/// Digits, optionally `_`-grouped, with a sign and an all-zero fraction: what
+/// pydantic reads as an integer. Returns the plain signed digits.
+priv fn integer_text(text: str) -> Option<str> {
+    let t = text.trim()
+    let out = ""
+    let digits = 0u64
+    let grouped = false
+    let dot = false
+    let at = 0u64
+    for c in std.text.chars(t) {
+        let one = ""
+        std.text.push_char(mut one, c)
+        if at == 0u64 && (one == "+" || one == "-") {
+            if one == "-" {
+                out.push("-")
+            }
+        } else if "0123456789".contains(one) {
+            if dot {
+                if one != "0" {
+                    return .None
+                }
+            } else {
+                out.push(one)
+                digits += 1u64
+                grouped = false
+            }
+        } else if one == "_" && digits > 0u64 && !grouped && !dot {
+            grouped = true
+        } else if one == "." && digits > 0u64 && !grouped && !dot {
+            dot = true
+        } else {
+            return .None
+        }
+        at += 1u64
+    }
+    if digits == 0u64 || grouped { .None } else { .Some(out) }
+}
+
+/// An integer's digits as `i64`, held at the ends of the range when outside it.
+priv fn clamped_i64(digits: str) -> i64 {
+    std.json.Cursor.new(std.bytes.of_str(digits)).as_i64() catch {
+        std.json.Bad { .. } => if digits.starts_with("-") { std.i64.MIN } else { std.i64.MAX },
+    }
+}
+
+priv fn parse_int(digits: str) -> i64 {
+    // JSON has no leading zeros.
+    let negative = digits.starts_with("-")
+    let body = if negative { digits[1u64..digits.len()].clone() } else { digits.clone() }
+    let start = 0u64
+    while start + 1u64 < body.len() && body[start..(start + 1u64)] == "0" {
+        start += 1u64
+    }
+    let trimmed = body[start..body.len()]
+    clamped_i64(if negative && trimmed != "0" { "-$trimmed" } else { "$trimmed" })
+}
+
+priv fn schema_type(schema: str) -> str {
+    std.json.Cursor.new(std.bytes.of_str(schema)).str_or("type", "") catch { std.json.Bad { .. } => "" }
+}
+
+/// A value converted to the parameter's type, as JSON; or why it cannot be.
+priv fn coerce_value(loc: str, schema: str, raw: str) -> Result<str, Vec<ArgError>> {
+    let c = std.json.Cursor.new(std.bytes.of_str(schema))
+    let optional = c.opt_field("anyOf") catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    let inner = match optional {
+        .Some(any) => cursor_text(any.index(0u64) catch { std.json.Bad { .. } => any }),
+        .None => schema.clone(),
+    }
+    let t = std.json.Cursor.new(std.bytes.of_str(inner))
+    let kind = schema_type(inner)
+    let lowest = t.opt_i64("minimum") catch { std.json.Bad { .. } => Option<i64>.None }
+    let highest = t.opt_i64("maximum") catch { std.json.Bad { .. } => Option<i64>.None }
+    let given = json_kind(raw)
+
+    if optional is .Some(_) && given == .Null {
+        return Result<str, Vec<ArgError>>.Ok("null")
+    }
+    if kind == "string" {
+        return if given == .Str {
+            Result<str, Vec<ArgError>>.Ok(raw.clone())
+        } else {
+            Result<str, Vec<ArgError>>.Err([arg_error(loc, "string_type", raw)])
+        }
+    }
+    if kind == "array" {
+        if given != .Array {
+            return Result<str, Vec<ArgError>>.Err([arg_error(loc, "list_type", raw)])
+        }
+        let errors: Vec<ArgError> = []
+        let items = std.json.Cursor.new(std.bytes.of_str(raw))
+        let i = 0u64
+        loop {
+            let next = items.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(e) = next else { break }
+            let item = cursor_text(e)
+            if json_kind(item) != .Str {
+                errors.push(arg_error("$loc.$i", "string_type", item))
+            }
+            i += 1u64
+        }
+        return if errors.is_empty() {
+            Result<str, Vec<ArgError>>.Ok(raw.clone())
+        } else {
+            Result<str, Vec<ArgError>>.Err(errors)
+        }
+    }
+    if kind == "integer" && lowest is .Some(low) {
+        // The one strict integer: no conversion, and bounded.
+        if given != .Number || is_float_literal(raw) {
+            return Result<str, Vec<ArgError>>.Err([arg_error(loc, "int_type", raw)])
+        }
+        let n = parse_int(raw)
+        let high = highest ?? std.i64.MAX
+        if n < low {
+            let e = arg_error(loc, "greater_than_equal", raw)
+            e.msg = "Input should be greater than or equal to $low"
+            return Result<str, Vec<ArgError>>.Err([e])
+        }
+        if n > high {
+            let e = arg_error(loc, "less_than_equal", raw)
+            e.msg = "Input should be less than or equal to $high"
+            return Result<str, Vec<ArgError>>.Err([e])
+        }
+        return Result<str, Vec<ArgError>>.Ok("$n")
+    }
+    if kind == "integer" {
+        let code = match given {
+            .Bool => return Result<str, Vec<ArgError>>.Ok(if raw == "true" { "1" } else { "0" }),
+            .Number => {
+                if !is_float_literal(raw) {
+                    return Result<str, Vec<ArgError>>.Ok("${parse_int(raw)}")
+                }
+                let v = std.json.Cursor.new(std.bytes.of_str(raw)).as_f64() catch {
+                    std.json.Bad { .. } => return Result<str, Vec<ArgError>>.Err([arg_error(loc, "finite_number", raw)]),
+                }
+                if v > -9.0e18 && v < 9.0e18 {
+                    let whole = v.to_i64()
+                    if whole.to_f64() == v {
+                        return Result<str, Vec<ArgError>>.Ok("$whole")
+                    }
+                    "int_from_float"
+                } else {
+                    return Result<str, Vec<ArgError>>.Ok(if v < 0.0 { "${std.i64.MIN}" } else { "${std.i64.MAX}" })
+                }
+            },
+            .Str => {
+                if integer_text(json_text(raw)) is .Some(digits) {
+                    return Result<str, Vec<ArgError>>.Ok("${parse_int(digits)}")
+                }
+                "int_parsing"
+            },
+            _ => "int_type",
+        }
+        return Result<str, Vec<ArgError>>.Err([arg_error(loc, code, raw)])
+    }
+    // boolean
+    let code = match given {
+        .Bool => return Result<str, Vec<ArgError>>.Ok(raw.clone()),
+        .Number => {
+            let v = std.json.Cursor.new(std.bytes.of_str(raw)).as_f64() catch { std.json.Bad { .. } => 2.0 }
+            if v == 0.0 {
+                return Result<str, Vec<ArgError>>.Ok("false")
+            }
+            if v == 1.0 {
+                return Result<str, Vec<ArgError>>.Ok("true")
+            }
+            if is_float_literal(raw) {
+                if v > -9.0e18 && v < 9.0e18 && v.to_i64().to_f64() == v { "bool_parsing" } else { "bool_type" }
+            } else {
+                let fits = try std.json.Cursor.new(std.bytes.of_str(raw)).as_i64()
+                if fits is .Ok(_) { "bool_parsing" } else { "bool_type" }
+            }
+        },
+        .Str => match std.text.ascii_lower_str(json_text(raw)) {
+            "0" | "off" | "f" | "false" | "n" | "no" => return Result<str, Vec<ArgError>>.Ok("false"),
+            "1" | "on" | "t" | "true" | "y" | "yes" => return Result<str, Vec<ArgError>>.Ok("true"),
+            _ => "bool_parsing",
+        },
+        _ => "bool_type",
+    }
+    Result<str, Vec<ArgError>>.Err([arg_error(loc, code, raw)])
+}
+
+/// Checks `args_raw` against the tool's `inputSchema`. `Ok` is a JSON object
+/// holding every parameter, converted or defaulted; `Err` is the Python server's
+/// error text.
+priv fn coerce_arguments(tool: str, spec: str, args_raw: str) -> Result<str, str> {
+    let root = std.json.Cursor.new(std.bytes.of_str(spec))
+    let schema = root.field("inputSchema") catch { std.json.Bad { .. } => return Result<str, str>.Ok(args_raw.clone()) }
+    let properties = cursor_text(schema.field("properties") catch { std.json.Bad { .. } => schema })
+    let required: Vec<str> = []
+    if (try schema.opt_field("required")) is .Ok(.Some(list)) {
+        let c = list
+        loop {
+            let next = c.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(e) = next else { break }
+            required.push(json_text(cursor_text(e)))
+        }
+    }
+
+    let params = object_pairs(properties)
+    let given = if json_kind(args_raw) == .Object { object_pairs(args_raw) } else { [] }
+    // FastMCP first reads a string meant for a non-string parameter as JSON, and
+    // keeps the result when it is null, a list or an object.
+    for i in 0u64..given.len() {
+        let key = given[i].0.clone()
+        let value = given[i].1.clone()
+        if json_kind(value) != .Str {
+            continue
+        }
+        for p in params {
+            if p.0 != key || schema_type(p.1) == "string" {
+                continue
+            }
+            let text = json_text(value)
+            let parsed = try std.json.Value.parse(text)
+            if parsed is .Ok(v) && (v.is_null() || v.is_array() || v.is_object()) {
+                given[i] = (key.clone(), text.trim().clone())
+            }
+        }
+    }
+
+    let errors: Vec<ArgError> = []
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for p in params {
+        let found: Option<str> = .None
+        for g in given {
+            if g.0 == p.0 {
+                found = .Some(g.1.clone())
+            }
+        }
+        let value = match found {
+            .Some(raw) => match coerce_value(p.0, p.1, raw) {
+                .Ok(v) => v,
+                .Err(more) => {
+                    for e in move more {
+                        errors.push(move e)
+                    }
+                    continue
+                },
+            },
+            .None => {
+                if required.contains(p.0) {
+                    let fields: Vec<str> = []
+                    for g in given {
+                        fields.push("${std.json.encode(g.0)}:${g.1}")
+                    }
+                    errors.push(arg_error(p.0, "missing", "{${std.text.join(fields, ",")}}"))
+                    continue
+                }
+                let d = std.json.Cursor.new(std.bytes.of_str(p.1)).opt_field("default") catch {
+                    std.json.Bad { .. } => Option<std.json.Cursor>.None
+                }
+                match d {
+                    .Some(c) => cursor_text(c),
+                    .None => "null",
+                }
+            },
+        }
+        w.key(p.0)
+        w.raw(value) catch { std.json.Bad { .. } => w.null() }
+    }
+    w.end_object()
+    if !errors.is_empty() {
+        return Result<str, str>.Err(describe_errors(tool, errors.view_of()))
+    }
+    Result<str, str>.Ok(w.finish())
+}
+
+// ------------------------------------------------------------
+// Date filters
+// ------------------------------------------------------------
+
+/// The number written by `b[at..at+n]`, when those are all digits.
+priv fn digits_at(b: [u8], at: u64, n: u64) -> Option<i64> {
+    if at + n > b.len() {
+        return .None
+    }
+    let v = 0i64
+    for i in at..(at + n) {
+        if b[i] < 48u8 || b[i] > 57u8 {
+            return .None
+        }
+        v = v * 10i64 + (b[i] - 48u8).to_i64()
+    }
+    .Some(v)
+}
+
+priv struct Clocked {
+    seconds: i64
+    millis: i64
+    /// Where the next field starts.
+    next: u64
+}
+
+/// `HH[[:]MM[[:]SS[.f]]]` starting at `from`, as Python's `fromisoformat` reads it.
+priv fn time_of_day(b: [u8], from: u64) -> Option<Clocked> {
+    let .Some(hour) = digits_at(b, from, 2u64) else { return .None }
+    let at = from + 2u64
+    let minute = 0i64
+    let second = 0i64
+    let millis = 0i64
+    if hour > 23i64 {
+        return .None
+    }
+    let colon = at < b.len() && b[at] == 58u8
+    let more = if colon { true } else { digits_at(b, at, 2u64).is_some() }
+    if more {
+        if colon {
+            at += 1u64
+        }
+        let .Some(m) = digits_at(b, at, 2u64) else { return .None }
+        minute = m
+        at += 2u64
+        let next_colon = at < b.len() && b[at] == 58u8
+        let has_seconds = if colon { next_colon } else { digits_at(b, at, 2u64).is_some() }
+        if has_seconds {
+            if colon {
+                at += 1u64
+            }
+            let .Some(s) = digits_at(b, at, 2u64) else { return .None }
+            second = s
+            at += 2u64
+            if at < b.len() && (b[at] == 46u8 || b[at] == 44u8) {
+                at += 1u64
+                let taken = 0u64
+                let scale = 100i64
+                while digits_at(b, at, 1u64) is .Some(d) {
+                    millis += d * scale
+                    scale = scale / 10i64
+                    at += 1u64
+                    taken += 1u64
+                }
+                if taken == 0u64 {
+                    return .None
+                }
+            }
+        }
+    }
+    if minute > 59i64 || second > 59i64 {
+        return .None
+    }
+    .Some(Clocked { seconds: hour * 3600i64 + minute * 60i64 + second, millis, next: at })
+}
+
+/// Seconds the local clock is ahead of UTC at `epoch_seconds`.
+priv fn local_offset(epoch_seconds: i64) -> i64 needs { std.sys.Clock } {
+    // Outside what a nanosecond timestamp holds, the nearest year's rule will do.
+    let at = std.num.max(std.num.min(epoch_seconds, 9_000_000_000i64), -9_000_000_000i64)
+    std.sys.Clock.zone_offset(std.time.Timestamp { ns: at * 1_000_000_000i64 }) catch {
+        std.sys.IoError { .. } => 0i64,
+    }
+}
+
+priv fn two(n: i64) -> str {
+    if n < 10i64 { "0$n" } else { "$n" }
+}
+
+/// A local wall-clock time (counted as if it were UTC) as UTC seconds, settled as
+/// CPython's `astimezone()` settles it: the first of two readings when the clocks
+/// go back, and the offset from before the jump for a time they skip.
+priv fn local_to_utc(t: i64) -> i64 needs { std.sys.Clock } {
+    let a = local_offset(t)
+    let u1 = t - a
+    let shown = u1 + local_offset(u1)
+    let b = if shown == t {
+        let other = local_offset(u1 - 86400i64)
+        if other == a {
+            return u1
+        }
+        other
+    } else {
+        shown - u1
+    }
+    let u2 = t - b
+    if u2 + local_offset(u2) == t {
+        u2
+    } else if shown == t {
+        u1
+    } else {
+        std.num.max(u1, u2)
+    }
+}
+
+/// An ISO-8601 bound as UTC `YYYY-MM-DD HH:MM:SS.mmm`, or `None` when Python
+/// would reject it. A time without a zone is local time.
+priv fn utc_bound(value: str) -> Option<str> needs { std.sys.Clock } {
+    let b = std.bytes.of_str(value)
+    let dashed = b.len() >= 10u64 && b[4u64] == 45u8 && b[7u64] == 45u8
+    let .Some(year) = digits_at(b, 0u64, 4u64) else { return .None }
+    let .Some(month) = digits_at(b, if dashed { 5u64 } else { 4u64 }, 2u64) else { return .None }
+    let .Some(day) = digits_at(b, if dashed { 8u64 } else { 6u64 }, 2u64) else { return .None }
+    let at = if dashed { 10u64 } else { 8u64 }
+    let date = std.time.parse_date("${value[0u64..4u64]}-${two(month)}-${two(day)}") catch {
+        std.Malformed { .. } => return .None,
+    }
+    if year < 1i64 {
+        return .None
+    }
+
+    let seconds = 0i64
+    let millis = 0i64
+    let zone: Option<i64> = .None
+    if at < b.len() {
+        // Any one character separates the date from the time.
+        at += 1u64
+        while at < b.len() && !std.text.is_char_boundary(value, at) {
+            at += 1u64
+        }
+        let .Some(time) = time_of_day(b, at) else { return .None }
+        seconds = time.seconds
+        millis = time.millis
+        at = time.next
+        if at < b.len() {
+            if b[at] == 90u8 && at + 1u64 == b.len() {
+                zone = .Some(0i64)
+            } else if b[at] == 43u8 || b[at] == 45u8 {
+                let .Some(off) = time_of_day(b, at + 1u64) else { return .None }
+                if off.next != b.len() {
+                    return .None
+                }
+                zone = .Some(if b[at] == 45u8 { -off.seconds } else { off.seconds })
+            } else {
+                return .None
+            }
+        }
+    }
+
+    let local = std.time.days_from_civil(date) * 86400i64 + seconds
+    let utc = match zone {
+        .Some(offset) => local - offset,
+        .None => local_to_utc(local),
+    }
+    let days = if utc >= 0i64 { utc / 86400i64 } else { (utc - 86399i64) / 86400i64 }
+    let rest = utc - days * 86400i64
+    let ms = if millis < 10i64 { "00$millis" } else if millis < 100i64 { "0$millis" } else { "$millis" }
+    let on = std.time.format_date(std.time.civil_from_days(days))
+    .Some("$on ${two(rest / 3600i64)}:${two(rest / 60i64 % 60i64)}:${two(rest % 60i64)}.$ms")
+}
