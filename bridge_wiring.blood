@@ -198,11 +198,13 @@ pub layer LiveStore(
         }
     }
 
-    fn mark_chat_read(chat_jid: str, timestamp: str) {
+    fn mark_chat_read(chat_jid: str, message_ids_json: str, timestamp: str) {
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_str("type", "receipt")
         w.field_str("chat_jid", chat_jid)
+        w.key("message_ids")
+        w.raw(message_ids_json) catch { std.json.Bad { .. } => w.null() }
         w.field_bool("is_self_read", true)
         w.field_str("timestamp", timestamp)
         w.end_object()
@@ -904,8 +906,13 @@ priv fn apply_receipt(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fai
             s.store_receipt(chat_jid, sender, named, id, ts)?
         }
     }
-    if is_self_read && !ts.is_empty() {
-        s.update_chat_last_read(chat_jid, ts)?
+    if is_self_read {
+        // As Go: read up to the newest message named, not up to now, or one that arrived since
+        // would look read.
+        let read_at = s.newest_message_time(chat_jid, cursor_str_array(c, "message_ids").view_of())? ?? ts
+        if !read_at.is_empty() {
+            s.update_chat_last_read(chat_jid, read_at)?
+        }
     }
 }
 

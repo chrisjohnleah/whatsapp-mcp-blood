@@ -76,7 +76,7 @@ pub shareable service StoreBackend {
     fn get_message_context_json(message_id: str, before: u64, after: u64) -> str
     fn get_message_receipts_json(message_id: str, chat_jid: str) -> str
     fn validate_mark_read(chat_jid: str, sender_jid: str, message_ids_json: str) -> Option<str>
-    fn mark_chat_read(chat_jid: str, timestamp: str)
+    fn mark_chat_read(chat_jid: str, message_ids_json: str, timestamp: str)
     fn get_own_message_json(message_id: str, chat_jid: str) -> Option<str>
     fn mark_message_edited(message_id: str, chat_jid: str, new_text: str, edited_at: str)
     fn mark_message_revoked(message_id: str, chat_jid: str, deleted_at: str)

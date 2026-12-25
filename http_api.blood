@@ -665,7 +665,7 @@ priv fn handle_mark_read(body: str, now_ns: i64) -> http.Response needs { Engine
     if !resp.ok {
         return json_status(500u16, false, engine_error_message(resp))
     }
-    StoreBackend.mark_chat_read(req.chat_jid, read_at)
+    StoreBackend.mark_chat_read(req.chat_jid, ids_json, read_at)
     json_status(200u16, true, "Messages marked as read")
 }
 

@@ -428,3 +428,42 @@ test "a sender's profile name never replaces a saved or address-book name" {
         release_store(move store)
     }
 }
+
+test "a chat is read only up to the newest message named" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_read_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let store = std.sync.Shared.new_mutex(move st)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        let off = WebhookConfig { enabled: false }
+        let cfg = ApiConfig.new("secret-test-token-1234567890", 8080u16)
+        let auth = "Bearer secret-test-token-1234567890"
+        let s_ref = store.share()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            for n in ["10", "11", "12"] {
+                ingest_engine_event(r#"{"type":"message","id":"MN","chat_jid":"440000000001@s.whatsapp.net","sender":"440000000001","content":"x","timestamp":"2026-12-25TN:00:00Z"}"#.replace("MN", "M$n").replace("TN:", "T$n:"), store, typing, off, true, 0)
+            }
+        }
+        provide { LiveStore(s_ref), MockEngineConnected } {
+            let body = r#"{"chat_jid":"440000000001@s.whatsapp.net","message_ids":["M10"]}"#
+            let r = handle_http_request(.Post, "/api/mark-read", "", "127.0.0.1:8080", auth, body, 1_766_675_000_000_000_000, cfg, TypingStore.new())
+            assert r.status == 200u16
+            let first = StoreBackend.list_chats_json("{}")
+            assert first.contains("\"last_read_time\":\"2026-12-25T10:00:00Z\"")
+            assert first.contains("\"unread\":true")
+        }
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            // Our own phone reading: the same rule.
+            ingest_engine_event(r#"{"type":"receipt","chat_jid":"440000000001@s.whatsapp.net","sender":"440000000009","is_self_read":true,"message_ids":["M10","M11"],"timestamp":"2026-12-25T13:00:00Z"}"#, store, typing, off, true, 0)
+        }
+        let s_ref2 = store.share()
+        provide { LiveStore(s_ref2) } {
+            assert StoreBackend.list_chats_json("{}").contains("\"last_read_time\":\"2026-12-25T11:00:00Z\"")
+        }
+        release_store(move s_ref)
+        release_store(move s_ref2)
+        std.sync.Shared.release_mutex(move typing)
+        release_store(move store)
+    }
+}

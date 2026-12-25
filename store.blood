@@ -3203,6 +3203,29 @@ pub fn Store.mark_message_revoked(mut s: Store, message_id: str, chat_jid: str, 
     }
 }
 
+/// The time of the newest of these messages, if we hold any of them.
+pub fn Store.newest_message_time(mut s: Store, chat_jid: str, ids: [str]) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    if ids.len == 0 {
+        return .None
+    }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(chat_jid)]
+    let marks = ""
+    for id in ids {
+        params.push(bsqlite.OwnedVal.text(id))
+        marks = if marks.is_empty() { "?" } else { "$marks, ?" }
+    }
+    let rs = s.db.query_params(
+        "SELECT timestamp FROM messages WHERE chat_jid = ? AND id IN ($marks) ORDER BY julianday(timestamp) DESC LIMIT 1",
+        params.view_of(),
+    ) catch {
+        e => fail db_err("newest_message_time", e)
+    }
+    if rs.len() == 0 {
+        return .None
+    }
+    cell_opt_str(rs, 0, 0)
+}
+
 pub fn Store.update_chat_last_read(mut s: Store, chat_jid: str, read_at: str) needs { std.sys.Fs } fails { StoreError } {
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(chat_jid),

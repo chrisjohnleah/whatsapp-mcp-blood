@@ -116,7 +116,7 @@ pub layer MockStore: StoreBackend {
         Option.None
     }
 
-    fn mark_chat_read(_chat_jid: str, _timestamp: str) {}
+    fn mark_chat_read(_chat_jid: str, _message_ids_json: str, _timestamp: str) {}
 
     fn get_own_message_json(message_id: str, chat_jid: str) -> Option<str> {
         if message_id == "MISSING" {
