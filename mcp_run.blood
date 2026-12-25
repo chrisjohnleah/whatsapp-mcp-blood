@@ -54,6 +54,9 @@ pub layer NoStore(problem: str): StoreBackend {
     fn get_message_media_json(_message_id: str, _chat_jid: str) -> Option<str> { Option.None }
     fn get_oldest_message_json(_chat_jid: str) -> Option<str> { Option.None }
     fn get_message_sender_json(_chat_jid: str, _message_id: str) -> Option<str> { Option.None }
+    fn oldest_held_event() -> Option<str> { Option.None }
+    fn has_failed_events() -> bool { false }
+    fn get_chat_timer_json(_chat_jid: str) -> Option<str> { Option.None }
 }
 
 priv fn open_for_reading(db_path: str, whatsmeow_db_path: str) -> Store

@@ -200,12 +200,31 @@ type Engine struct {
 
 	sendMu sync.Mutex // one send at a time, so each send's time limit starts at its turn
 
+	download func(context.Context, *MediaDownloader) ([]byte, error) // nil asks WhatsApp
+
+	// downloads ends when the bridge is stopping, and every download in progress with it.
+	downloadsOnce    sync.Once
+	downloads        context.Context
+	abandonDownloads context.CancelFunc
+
 	groupNames   sync.Map                                           // group JID -> subject, since message events carry none
 	groupSubject func(*whatsmeow.Client, types.JID) (string, error) // nil asks WhatsApp
 
 	origTSMu sync.Mutex
 	origTS   map[string]time.Time
 }
+
+// stderrLog is waLog.Stdout without debug lines, on stderr.
+type stderrLog string
+
+func (l stderrLog) write(level, msg string, args []any) {
+	fmt.Fprintf(os.Stderr, "%s [%s %s] %s\n", time.Now().UTC().Format(time.RFC3339), l, level, fmt.Sprintf(msg, args...))
+}
+func (l stderrLog) Errorf(msg string, args ...any) { l.write("ERROR", msg, args) }
+func (l stderrLog) Warnf(msg string, args ...any)  { l.write("WARN", msg, args) }
+func (l stderrLog) Infof(msg string, args ...any)  { l.write("INFO", msg, args) }
+func (l stderrLog) Debugf(string, ...any)          {}
+func (l stderrLog) Sub(module string) waLog.Logger { return l + "/" + stderrLog(module) }
 
 func initEngine(configJSON string) (*Engine, error) {
 	var cfg EngineConfig
@@ -252,8 +271,8 @@ func initEngine(configJSON string) (*Engine, error) {
 		store.DeviceProps.Os = proto.String(name)
 	}
 
-	// Silent logger to protect MCP stdio stdout; callers inspect connection status & events.
-	logger := waLog.Noop
+	// whatsmeow's own lines are how a failing link is diagnosed. Stderr: stdout is MCP's.
+	var logger waLog.Logger = stderrLog("whatsmeow")
 	dsn := "file:" + cfg.WhatsAppDBPath + "?_foreign_keys=on"
 	container, err := sqlstore.New(context.Background(), "sqlite3", dsn, logger)
 	if err != nil {
@@ -381,10 +400,18 @@ func (e *Engine) PollEvent(timeoutMS int) (string, bool) {
 	return e.events.Poll(timeoutMS)
 }
 
+func (e *Engine) downloadScope() (context.Context, context.CancelFunc) {
+	e.downloadsOnce.Do(func() { e.downloads, e.abandonDownloads = context.WithCancel(context.Background()) })
+	return e.downloads, e.abandonDownloads
+}
+
 func (e *Engine) Call(action, payload string) string {
 	switch action {
 	case "disconnect":
 		// Stops intake ahead of exit; what is already queued can still be polled.
+		// Downloads are given up, or they would hold the exit past launchd's kill.
+		_, abandon := e.downloadScope()
+		abandon()
 		e.connection.close()
 		return okJSON()
 	case "reconnect":
@@ -431,7 +458,10 @@ func (e *Engine) rememberOrigTS(id string, ts time.Time) {
 	if len(e.origTS) > 4096 {
 		e.origTS = make(map[string]time.Time)
 	}
-	e.origTS[id] = ts
+	// The earliest: a second failed delivery carries a later time than the send.
+	if was, ok := e.origTS[id]; !ok || ts.Before(was) {
+		e.origTS[id] = ts
+	}
 	e.origTSMu.Unlock()
 }
 
@@ -558,6 +588,7 @@ func (e *Engine) handleEvent(client *whatsmeow.Client, evt any) {
 				exp = v.Ephemeral.DisappearingTimer
 			}
 			ev["ephemeral_expiration"] = exp
+			ev["ephemeral_setting_timestamp"] = v.Timestamp.Unix()
 		}
 		if len(v.Join) > 0 {
 			ev["participants_added"] = jidsToStrings(v.Join)
@@ -576,9 +607,18 @@ func (e *Engine) handleEvent(client *whatsmeow.Client, evt any) {
 }
 
 func (e *Engine) emitCallEvent(eventName string, meta types.BasicCallMeta, callType string, isGroup bool, reason string) {
-	chat := meta.CallCreator.ToNonAD()
+	creator := meta.CallCreator
+	if creator.IsEmpty() {
+		creator = meta.From
+	}
+	creator = creator.ToNonAD()
+	chat := creator
 	if !meta.GroupJID.IsEmpty() {
 		chat = meta.GroupJID.ToNonAD()
+		isGroup = true
+	}
+	if callType == "audio" {
+		callType = "voice"
 	}
 	ev := map[string]any{
 		"type":      "call",
@@ -586,8 +626,11 @@ func (e *Engine) emitCallEvent(eventName string, meta types.BasicCallMeta, callT
 		"timestamp": meta.Timestamp.UTC().Format(time.RFC3339),
 		"call_id":   meta.CallID,
 		"chat_jid":  chat.String(),
-		"from_jid":  meta.From.ToNonAD().String(),
+		"from_jid":  creator.String(),
 		"is_group":  isGroup,
+	}
+	if c := e.client(); c != nil && c.Store != nil && c.Store.ID != nil {
+		ev["is_from_me"] = creator.User == c.Store.ID.User
 	}
 	if callType != "" {
 		ev["call_type"] = callType
@@ -670,6 +713,12 @@ func (e *Engine) emitMessageEvent(client *whatsmeow.Client, msg *events.Message)
 			ev["reaction_target_id"] = key.GetID()
 		}
 	}
+	// The chat's disappearing-message timer. A message carrying one tells us of a timer set
+	// before we were here; a change to it arrives on its own.
+	if ctx := contextInfoOf(raw); ctx.GetEphemeralSettingTimestamp() != 0 {
+		ev["ephemeral_expiration"] = ctx.GetExpiration()
+		ev["ephemeral_setting_timestamp"] = ctx.GetEphemeralSettingTimestamp()
+	}
 	if pm := raw.GetProtocolMessage(); pm != nil {
 		switch pm.GetType() {
 		case waProto.ProtocolMessage_REVOKE:
@@ -684,9 +733,8 @@ func (e *Engine) emitMessageEvent(client *whatsmeow.Client, msg *events.Message)
 			}
 			ev["edit_text"] = extractTextContent(pm.GetEditedMessage())
 		case waProto.ProtocolMessage_EPHEMERAL_SETTING:
-			if em := pm.GetEphemeralExpiration(); em > 0 {
-				ev["ephemeral_expiration"] = em
-			}
+			ev["ephemeral_expiration"] = pm.GetEphemeralExpiration() // 0 switches it off
+			ev["ephemeral_setting_timestamp"] = cmp.Or(pm.GetEphemeralSettingTimestamp(), ts.Unix())
 		}
 	}
 
@@ -759,7 +807,6 @@ func (e *Engine) emitHistorySyncEvent(client *whatsmeow.Client, hs *events.Histo
 			chatEntry["unread_count"] = conv.GetUnreadCount()
 			chatEntry["marked_as_unread"] = conv.GetMarkedAsUnread()
 		}
-		chats = append(chats, chatEntry)
 		var newest int64
 
 		for _, m := range conv.Messages {
@@ -816,6 +863,10 @@ func (e *Engine) emitHistorySyncEvent(client *whatsmeow.Client, hs *events.Histo
 				entry["file_length"] = fileLength
 			}
 			msgs = append(msgs, entry)
+		}
+		// As Go: a conversation with nothing to keep does not become a chat.
+		if newest > 0 {
+			chats = append(chats, chatEntry)
 		}
 		// Only when WhatsApp says so: a partial sync leaves the count out, which reads as zero.
 		if newest > 0 && conv.UnreadCount != nil && conv.GetUnreadCount() == 0 && !conv.GetMarkedAsUnread() {

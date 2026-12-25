@@ -11,6 +11,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"rsc.io/qr"
 	"strings"
@@ -409,6 +410,78 @@ func TestDisconnectTakesNoMoreButKeepsTheQueue(t *testing.T) {
 	}
 }
 
+func downloadRequest() string {
+	return marshalJSON(map[string]any{"message_id": "M", "chat_jid": "120363000000000001@g.us", "media_type": "document",
+		"url": "https://x.example.net/f", "media_key": []byte{1}, "file_sha256": []byte{2},
+		"file_enc_sha256": []byte{3}, "file_length": 4096, "timestamp": "2026-12-24 10:10:10+00:00"})
+}
+
+// A stopping bridge must not wait out a download, nor start another.
+func TestDisconnectAbandonsDownloads(t *testing.T) {
+	started := make(chan struct{}, 2)
+	eng := &Engine{cfg: EngineConfig{StoreDir: t.TempDir()}, events: newEventQueue(4), connection: newConnectionManager(false)}
+	eng.download = func(ctx context.Context, _ *MediaDownloader) ([]byte, error) {
+		started <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Second):
+			return []byte("too late"), nil
+		}
+	}
+	done := make(chan string, 1)
+	go func() { done <- eng.handleDownload(downloadRequest()) }()
+	<-started
+	eng.Call("disconnect", "{}")
+	select {
+	case res := <-done:
+		if !strings.Contains(res, `"success":false`) {
+			t.Fatalf("abandoned download: %s", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("still downloading after disconnect")
+	}
+	if res := eng.handleDownload(downloadRequest()); !strings.Contains(res, `"success":false`) || len(started) != 0 {
+		t.Fatalf("a download started while stopping: %s", res)
+	}
+}
+
+// Half a file at the final name would be reported as "already downloaded" for ever after.
+func TestAFailedSaveLeavesNoHalfFile(t *testing.T) {
+	eng := &Engine{cfg: EngineConfig{StoreDir: t.TempDir()}}
+	eng.download = func(context.Context, *MediaDownloader) ([]byte, error) { return make([]byte, 4096), nil }
+
+	// The disk takes the first 1024 bytes and no more.
+	signal.Ignore(syscall.SIGXFSZ)
+	defer signal.Reset(syscall.SIGXFSZ)
+	var limit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: 1024, Max: limit.Max}); err != nil {
+		t.Fatal(err)
+	}
+	failed := eng.handleDownload(downloadRequest())
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(failed, `"success":false`) {
+		t.Fatalf("save: %s", failed)
+	}
+
+	var again struct{ Message, Path string }
+	if err := json.Unmarshal([]byte(eng.handleDownload(downloadRequest())), &again); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(again.Path)
+	if again.Message != "Media downloaded" || err != nil || info.Size() != 4096 || info.Mode().Perm() != 0o600 {
+		t.Fatalf("after a failed save: %+v %v %v", again, info, err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(again.Path), ".*")); len(left) != 0 {
+		t.Fatalf("left behind: %v", left)
+	}
+}
+
 func TestAStuckSendIsGivenUpAndTheNextGetsItsTurn(t *testing.T) {
 	defer func(d time.Duration) { sendLimit = d }(sendLimit)
 	sendLimit = 50 * time.Millisecond
@@ -553,8 +626,13 @@ func TestHistoryKeepsTheGroupAuthorAndWhatWasRead(t *testing.T) {
 			MessageTimestamp: proto.Uint64(1766570400),
 			Message:          &waE2E.Message{Conversation: proto.String("x")},
 		}}},
+	}, {
+		ID: proto.String("440000000002@s.whatsapp.net"), // nothing in it
 	}}}})
 	raw, _ := eng.events.Poll(0)
+	if strings.Contains(raw, "440000000002") {
+		t.Fatalf("an empty conversation must not become a chat: %s", raw)
+	}
 	for _, want := range []string{`"sender":"440000000001"`, `"read_up_to":"2025-12-24T10:00:00Z"`} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("missing %s in %s", want, raw)
@@ -645,5 +723,75 @@ func TestTheQRCodeIsDrawnForATerminal(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestTheDisappearingTimerComesWithTheMessage(t *testing.T) {
+	chat := types.NewJID("440000000001", types.DefaultUserServer)
+	client := whatsmeow.NewClient(&store.Device{}, waLog.Noop)
+	eng := &Engine{events: newEventQueue(8), origTS: map[string]time.Time{}}
+	sent := time.Unix(1766570400, 0)
+	saw := func(msg *waE2E.Message, want string) {
+		t.Helper()
+		eng.emitMessageEvent(client, &events.Message{
+			Info:    types.MessageInfo{ID: "M", Timestamp: sent, MessageSource: types.MessageSource{Chat: chat, Sender: chat}},
+			Message: msg,
+		})
+		if raw, ok := eng.events.Poll(0); !ok || !strings.Contains(raw, want) {
+			t.Fatalf("want %s in %s", want, raw)
+		}
+	}
+	saw(&waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("x"), ContextInfo: &waE2E.ContextInfo{
+		Expiration: proto.Uint32(86400), EphemeralSettingTimestamp: proto.Int64(2000)}}},
+		`"ephemeral_expiration":86400,"ephemeral_setting_timestamp":2000`)
+	// Switching it off says 0, and a change with no time of its own takes the message's.
+	saw(&waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{Type: waE2E.ProtocolMessage_EPHEMERAL_SETTING.Enum()}},
+		`"ephemeral_expiration":0,"ephemeral_setting_timestamp":1766570400`)
+}
+
+func TestADisappearingSendSaysItFollowsTheChatsSetting(t *testing.T) {
+	msg := &waE2E.Message{Conversation: proto.String("x")}
+	applyEphemeral(msg, 86400, 2000)
+	mode := msg.GetExtendedTextMessage().GetContextInfo().GetDisappearingMode()
+	if mode.GetInitiator() != waE2E.DisappearingMode_CHANGED_IN_CHAT || mode.Trigger == nil || mode.GetTrigger() != waE2E.DisappearingMode_CHAT_SETTING {
+		t.Fatalf("got %v", mode)
+	}
+}
+
+func TestCallEventsNameTheCallerAsGoDid(t *testing.T) {
+	eng := &Engine{events: newEventQueue(8)}
+	eng.emitCallEvent("offer", types.BasicCallMeta{
+		CallID: "C1", From: types.NewJID("440000000001", types.DefaultUserServer),
+		GroupJID: types.NewJID("120363000000000001", types.GroupServer),
+	}, "audio", false, "")
+	raw, ok := eng.events.Poll(0)
+	if !ok {
+		t.Fatal("no event")
+	}
+	for _, want := range []string{`"from_jid":"440000000001@s.whatsapp.net"`, `"chat_jid":"120363000000000001@g.us"`, `"call_type":"voice"`, `"is_group":true`} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("missing %s in %s", want, raw)
+		}
+	}
+}
+
+func TestARetriedMessageKeepsItsEarliestTime(t *testing.T) {
+	eng := &Engine{origTS: map[string]time.Time{}}
+	first := time.Unix(1766570400, 0)
+	eng.rememberOrigTS("R1", first)
+	eng.rememberOrigTS("R1", first.Add(time.Minute))
+	if got, _ := eng.takeOrigTS("R1"); !got.Equal(first) {
+		t.Fatalf("got %v, want %v", got, first)
+	}
+}
+
+func TestWhatsmeowsOwnLinesReachStderr(t *testing.T) {
+	out := stderrOf(t, func() {
+		log := stderrLog("whatsmeow").Sub("Socket")
+		log.Warnf("lost %d", 1)
+		log.Debugf("not this")
+	})
+	if !strings.Contains(out, "[whatsmeow/Socket WARN] lost 1") || strings.Contains(out, "not this") {
+		t.Fatalf("got %q", out)
 	}
 }

@@ -77,7 +77,8 @@ test "live store and event ingestion end to end" {
         provide { std.sys.SystemStdio } { provide { LiveStore(s_ref), MockEngineConnected } {
             let chats_json = StoreBackend.list_chats_json("{}")
             assert chats_json.contains("Alice")
-            assert chats_json.contains("Bob")
+            // As Go: a one-to-one chat from history is not named by the conversation.
+            assert chats_json.contains("447700900222") && !chats_json.contains("\"Bob\"")
 
             let msgs_json = StoreBackend.list_messages_json(r#"{"chat_jid":"447700900111@s.whatsapp.net","limit":10}"#)
             assert msgs_json.contains("Hello world")
@@ -567,5 +568,184 @@ test "a refused history message does not lose the ones after it" {
         }
         release_store(move s_ref)
         release_store(move store)
+    }
+}
+
+test "a chat's disappearing timer is kept and put on what we send" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_timer_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let chat = "440000000001@s.whatsapp.net"
+        // Switched on, then a late copy of an older setting, which must not undo it.
+        for event in [
+            "{\"type\":\"message\",\"id\":\"T1\",\"chat_jid\":\"440000000001@s.whatsapp.net\",\"content\":\"\",\"ephemeral_expiration\":86400,\"ephemeral_setting_timestamp\":2000}",
+            "{\"type\":\"history_sync\",\"chats\":[{\"jid\":\"440000000001@s.whatsapp.net\",\"ephemeral_expiration\":0,\"ephemeral_setting_timestamp\":1000}]}",
+        ] {
+            let done = try apply_event(mut st, event)
+            assert done is .Ok(_)
+        }
+        let store = std.sync.Shared.new_mutex(move st)
+        let s_ref = store.share()
+        provide { LiveStore(s_ref) } {
+            let req = std.json.decode<SendMessageRequest>("{\"recipient\":\"440000000001\",\"message\":\"hi\"}") catch {
+                std.json.Bad { .. } => SendMessageRequest {},
+            }
+            fill_media_quote(mut req)
+            assert req.ephemeral_expiration == 86400 && req.ephemeral_setting_timestamp == 2000
+        }
+        let s_ref2 = store.share()
+        store.with_mutex { mut s =>
+            let off = try apply_event(mut s, "{\"type\":\"group_info\",\"chat_jid\":\"440000000001@s.whatsapp.net\",\"ephemeral_expiration\":0,\"ephemeral_setting_timestamp\":3000}")
+            assert off is .Ok(_)
+        }
+        provide { LiveStore(s_ref2) } {
+            assert StoreBackend.get_chat_timer_json(chat) is .None
+        }
+        release_store(move s_ref)
+        release_store(move s_ref2)
+        release_store(move store)
+    }
+}
+
+test "hidden identity chats and senders move to their phone numbers at start-up" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_lid_")?
+        defer dir.close_quiet()
+        let map = bsqlite.Database.open_rw(dir.join("whatsapp.db")?)?
+        let made = try map.exec("CREATE TABLE whatsmeow_lid_map (lid TEXT PRIMARY KEY, pn TEXT UNIQUE NOT NULL)")
+        let filled = try map.exec("INSERT INTO whatsmeow_lid_map VALUES ('990000000001', '440000000001')")
+        bsqlite.Database.close(move map)
+        assert made is .Ok(_) && filled is .Ok(_)
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let saved = try apply_event(mut st, "{\"type\":\"history_sync\",\"messages\":[${lid_row("A", "440000000001@s.whatsapp.net")},${lid_row("A", "990000000001@lid")},${lid_row("B", "990000000001@lid")}]}")
+        assert saved is .Ok(_)
+        let moved = try st.merge_lid_identities()
+        assert moved is .Ok(2)
+        let again = try st.merge_lid_identities()
+        assert again is .Ok(0)
+        let store = std.sync.Shared.new_mutex(move st)
+        let s_ref = store.share()
+        provide { LiveStore(s_ref) } {
+            let chats = StoreBackend.list_chats_json("{}")
+            assert chats.contains("440000000001@s.whatsapp.net") && !chats.contains("@lid")
+            for id in ["A", "B"] {
+                let row = StoreBackend.get_message_sender_json("440000000001@s.whatsapp.net", id) ?? ""
+                assert row.contains("\"sender\":\"440000000001\"")
+            }
+        }
+        release_store(move s_ref)
+        release_store(move store)
+    }
+}
+
+priv fn lid_row(id: str, chat: str) -> str {
+    "{\"id\":\"$id\",\"chat_jid\":\"$chat\",\"sender\":\"990000000001\",\"content\":\"x\",\"timestamp\":\"2026-12-25T10:00:00Z\"}"
+}
+
+test "a half-written held line is set aside, and a stale rename does not undo a newer name" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_torn_")?
+        defer dir.close_quiet()
+        let db_path = dir.join("messages.db")?
+        let st = open_and_migrate(db_path, dir.join("whatsapp.db")?)?
+        let torn = "{\"type\":\"message\",\"id\":\"CUT\",\"chat_jid\":\"120363000000000001@g.us\",\"content\":\"half\""
+        let whole = "{\"type\":\"message\",\"id\":\"NEW\",\"chat_jid\":\"120363000000000001@g.us\",\"sender\":\"440000000001\",\"content\":\"x\",\"timestamp\":\"2026-12-25T12:00:00Z\"}"
+        let renamed = "{\"type\":\"group_info\",\"chat_jid\":\"120363000000000001@g.us\",\"name\":\"Current\",\"timestamp\":\"2026-12-25T12:00:00Z\"}"
+        let stale = "{\"type\":\"group_info\",\"chat_jid\":\"120363000000000001@g.us\",\"name\":\"Old\",\"timestamp\":\"2026-12-01T12:00:00Z\"}"
+        let written = try std.sys.Fs.write(pending_path(db_path), std.bytes.of_str("\n$renamed\n$torn\n$whole\n$stale\n"))
+        assert written is .Ok(_)
+        assert flush_pending(mut st)
+        let set_aside = std.sys.Fs.read_text(failed_path(db_path)) catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        assert set_aside.contains("CUT")
+        let store = std.sync.Shared.new_mutex(move st)
+        let s_ref = store.share()
+        provide { LiveStore(s_ref) } {
+            let chats = StoreBackend.list_chats_json("{}")
+            assert chats.contains("Current") && !chats.contains("\"Old\"")
+            assert StoreBackend.get_message_sender_json("120363000000000001@g.us", "CUT") is .None
+            assert StoreBackend.get_message_sender_json("120363000000000001@g.us", "NEW") is .Some(_)
+        }
+        release_store(move s_ref)
+        release_store(move store)
+    }
+}
+
+test "health says when events are waiting or were set aside" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_health_")?
+        defer dir.close_quiet()
+        let db_path = dir.join("messages.db")?
+        let st = open_and_migrate(db_path, dir.join("whatsapp.db")?)?
+        let held = try std.sys.Fs.write(pending_path(db_path), std.bytes.of_str("\n{\"type\":\"receipt\",\"timestamp\":\"2026-12-25T10:00:00Z\"}\n"))
+        let aside = try std.sys.Fs.write(failed_path(db_path), std.bytes.of_str("x"))
+        assert held is .Ok(_) && aside is .Ok(_)
+        let store = std.sync.Shared.new_mutex(move st)
+        let s_ref = store.share()
+        provide { LiveStore(s_ref), MockEngineConnected } {
+            let now = (stored_time_ns("2026-12-25T10:05:00Z") ?? 0)
+            let r = handle_http_request(.Get, "/api/health", "", "127.0.0.1:8080", "Bearer secret-test-token-1234567890", "", now, test_cfg(), TypingStore.new())
+            assert r.status == 200u16
+            assert res_body(r).contains("\"pendingAgeSeconds\":300") && res_body(r).contains("\"failedEvents\":true")
+        }
+        release_store(move s_ref)
+        release_store(move store)
+    }
+}
+
+test "a one-to-one read receipt only covers what that contact sent" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_markread_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let store = std.sync.Shared.new_mutex(move st)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        let s_ref = store.share()
+        provide { LiveStore(s_ref), http.Client.Stub(http.ClientStubConfig.empty()) } {
+            for (id, sender) in [("THEIRS", "440000000001"), ("STRAY", "440000000002")] {
+                ingest_engine_event("{\"type\":\"message\",\"id\":\"$id\",\"chat_jid\":\"440000000001@s.whatsapp.net\",\"sender\":\"$sender\",\"content\":\"x\",\"timestamp\":\"2026-12-25T12:00:00Z\"}", store, typing, WebhookConfig { enabled: false }, true, 0)
+            }
+            assert StoreBackend.validate_mark_read("440000000001@s.whatsapp.net", "", "[\"THEIRS\"]") is .None
+            assert StoreBackend.validate_mark_read("440000000001@s.whatsapp.net", "", "[\"STRAY\"]") is .Some(_)
+        }
+        release_store(move s_ref)
+        release_store(move store)
+        std.sync.Shared.release_mutex(move typing)
+    }
+}
+
+test "a stopping bridge with a locked database keeps every queued event" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("wa_drain_")?
+        defer dir.close_quiet()
+        let db_path = dir.join("messages.db")?
+        let st = open_and_migrate(db_path, dir.join("whatsapp.db")?)?
+        let store = std.sync.Shared.new_mutex(move st)
+        defer release_store(move store)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        defer std.sync.Shared.release_mutex(move typing)
+        let engine_state = std.sync.Shared.new_mutex(MockEngineState.new())
+        defer std.sync.Shared.release_mutex(move engine_state)
+        engine_state.with_mutex { mut m =>
+            for i in 0..60 {
+                m.events.push("{\"type\":\"message\",\"id\":\"Q${i}\",\"chat_jid\":\"440000000001@s.whatsapp.net\",\"sender\":\"440000000001\",\"content\":\"x\",\"timestamp\":\"2026-12-25T10:00:00Z\"}")
+            }
+        }
+        let other = bsqlite.Database.open_rw(db_path)?
+        defer bsqlite.Database.close(move other)
+        let _ = other.exec("BEGIN IMMEDIATE")?
+        // Already asked to stop: everything is drained, and the first save uses up the save window.
+        let stop = std.sync.Shared.new_atomic(true)
+        defer std.sync.Shared.release_atomic(move stop)
+        provide { MockEngine(engine_state), http.Client.Stub(http.ClientStubConfig.empty()) } {
+            run_event_loop(stop, store, typing, WebhookConfig { enabled: false }, true, false)
+        }
+        let held = std.sys.Fs.read_text(pending_path(db_path))?
+        for i in 0..60 {
+            assert held.contains("\"Q${i}\"")
+        }
     }
 }

@@ -59,14 +59,39 @@ pub layer OfflineEngine(
     options: OfflineOptions,
 ): EngineBackend needs { std.sys.Fs, std.sys.Clock } {
     let sends: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let disconnected: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
 
     fn status() -> EngineResponse {
         EngineResponse { ok: true, body: MOCK_CONNECTED_STATUS_JSON.clone() }
     }
 
     fn call(action: str, payload_json: str) -> EngineResponse {
-        if options.delay_ms > 0 && (action == "send" || action == "download") {
+        if action == "disconnect" {
+            disconnected.store(true, std.sync.Ordering.Release)
+        }
+        if options.delay_ms > 0 && action == "send" {
             std.time.sleep(std.time.millis(options.delay_ms.to_i64()))
+        }
+        // As the real engine: disconnecting gives up downloads, and no more are started.
+        if options.delay_ms > 0 && action == "download" {
+            let until = std.perf.now_ns() + options.delay_ms * 1_000_000
+            while std.perf.now_ns() < until {
+                if disconnected.load(std.sync.Ordering.Acquire) {
+                    return EngineResponse.error("download abandoned: disconnected")
+                }
+                std.time.sleep(std.time.millis(50))
+            }
+        }
+        // A `download.jpg` beside the events is what every download "fetches", and is logged.
+        let file = std.path.join(events_dir, "download.jpg")
+        if action == "download" && !events_dir.is_empty() && file_exists(file) {
+            let _ = append_line("$file.log", payload_json)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("success", true)
+            w.field_str("path", file)
+            w.end_object()
+            return EngineResponse.success(w.finish())
         }
         if action != "send" {
             return default_mock_action_response(action, true)

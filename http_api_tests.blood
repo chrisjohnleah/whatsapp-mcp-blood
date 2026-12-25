@@ -157,6 +157,12 @@ pub layer MockStore: StoreBackend {
 
     fn record_media_url(_message_id: str, _chat_jid: str, _url: str) {}
 
+    fn oldest_held_event() -> Option<str> { Option.None }
+
+    fn has_failed_events() -> bool { false }
+
+    fn get_chat_timer_json(_chat_jid: str) -> Option<str> { Option.None }
+
     fn get_message_media_json(message_id: str, chat_jid: str) -> Option<str> {
         let w = std.json.Writer.new()
         w.begin_object()
@@ -350,7 +356,7 @@ test "RestExchange works through pkg/http TestServer" {
     let typing_release = std.sync.Shared.share(typing)
     let ok = false
     let body = ""
-    provide { MockEngineConnected, MockStore, std.sys.Clock.Fixed, RestExchange(cfg, typing) } {
+    provide { MockEngineConnected, MockStore, std.sys.Clock.Fixed, std.sys.SystemStdio, RestExchange(cfg, typing) } {
         let srv_opt = try {
             Option.Some(http.TestServer.new()?)
         } catch {
@@ -513,6 +519,9 @@ test "the edit and delete time limits apply to rows in the Go bridge's time form
             let body = "{\"chat_jid\":\"440000000001@s.whatsapp.net\",\"message_id\":\"${want.1}\",\"text\":\"fixed\"}"
             let r = handle_http_request(.Post, want.0, "", "127.0.0.1:8080", "Bearer secret-test-token-1234567890", body, test_now_ns(), test_cfg(), TypingStore.new())
             assert r.status == want.2
+            if want.1 == "OLD_SUMMER" {
+                assert res_body(r).contains("15 minutes of sending, and this message was sent 30m0s ago")
+            }
         }
     }
 }
@@ -527,6 +536,51 @@ test "one refused group member is reported per person, not as a failed request" 
         let r = handle_http_request(.Post, "/api/group/participants", "", "127.0.0.1:8080", "Bearer secret-test-token-1234567890", body, test_now_ns(), test_cfg(), TypingStore.new())
         assert r.status == 200u16
         assert res_body(r).contains("\"ok\":false") && res_body(r).contains("403")
+    }
+    std.sync.Shared.release_mutex(move engine_state)
+}
+
+test "a send takes nulls, refuses a file as 403 and keeps media keys out of its reply" {
+    let cfg = test_cfg()
+    let auth = "Bearer secret-test-token-1234567890"
+    let typing = TypingStore.new()
+    let engine_state = std.sync.Shared.new_mutex(MockEngineState.new())
+    engine_state.with_mutex { mut st =>
+        st.canned.insert("send", parse_engine_response("{\"success\":true,\"message\":\"Sent\",\"id\":\"S1\",\"chat_jid\":\"440000000001@s.whatsapp.net\",\"media_type\":\"image\",\"media_key\":\"c2VjcmV0\",\"url\":\"https://example.invalid/f\"}"))
+    }
+    provide { MockEngine(engine_state), MockStore } {
+        let body = "{\"recipient\":\"440000000001\",\"message\":\"hi\",\"quoted_message_id\":null,\"media_path\":null}"
+        let r = handle_http_request(.Post, "/api/send", "", "127.0.0.1:8080", auth, body, test_now_ns(), cfg, typing)
+        assert r.status == 200u16
+        assert res_body(r).contains("\"id\":\"S1\"")
+        assert !res_body(r).contains("c2VjcmV0") && !res_body(r).contains("example.invalid")
+    }
+    engine_state.with_mutex { mut st =>
+        st.canned.insert("send", parse_engine_response("{\"success\":false,\"message\":\"outside the allowed folders\",\"blocked\":true}"))
+    }
+    provide { MockEngine(engine_state), MockStore } {
+        let body = "{\"recipient\":\"440000000001\",\"media_path\":\"/etc/hosts\"}"
+        let r = handle_http_request(.Post, "/api/send", "", "127.0.0.1:8080", auth, body, test_now_ns(), cfg, typing)
+        assert r.status == 403u16
+        assert res_body(r).contains("media_path rejected: outside the allowed folders")
+    }
+    std.sync.Shared.release_mutex(move engine_state)
+}
+
+test "a socket that dropped under a request is 503, not a fault" {
+    let engine_state = std.sync.Shared.new_mutex(MockEngineState.new())
+    engine_state.with_mutex { mut st =>
+        st.canned.insert("download", parse_engine_response("{\"success\":false,\"message\":\"WhatsApp client is not connected\"}"))
+        st.canned.insert("history", parse_engine_response("{\"success\":false,\"message\":\"Not connected to WhatsApp\"}"))
+    }
+    provide { MockEngine(engine_state), MockStore } {
+        for req in [
+            ("/api/download", "{\"message_id\":\"M1\",\"chat_jid\":\"440000000001@s.whatsapp.net\"}"),
+            ("/api/history", "{\"chat_jid\":\"440000000001@s.whatsapp.net\"}"),
+        ] {
+            let r = handle_http_request(.Post, req.0, "", "127.0.0.1:8080", "Bearer secret-test-token-1234567890", req.1, test_now_ns(), test_cfg(), TypingStore.new())
+            assert r.status == 503u16
+        }
     }
     std.sync.Shared.release_mutex(move engine_state)
 }

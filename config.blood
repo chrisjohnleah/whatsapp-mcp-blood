@@ -39,6 +39,8 @@ pub struct Config {
     pub webhook_enabled: bool,
     pub auto_download_media: bool,
     pub forward_self: bool,
+    /// `bridge --full-history-pair`: ask for the whole history when pairing afresh.
+    pub full_history_pair: bool = false,
     pub allow_own_message_changes: bool,
     pub mcp_transport: str,
     pub mcp_host: str,

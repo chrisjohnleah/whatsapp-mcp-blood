@@ -223,7 +223,8 @@ pub fn should_send_webhook_token(cfg: WebhookConfig) -> bool {
 /// `http.Client.Redirects`; callers must not wrap webhook dispatch with redirect following
 /// because redirecting would leak `X-Bridge-Token` to another host.
 pub fn build_webhook_request(cfg: WebhookConfig, body_json: str) -> http.ClientRequest {
-    let req = http.ClientRequest.post(cfg.url.clone())
+    let (url, basic) = split_basic_auth(cfg.url)
+    let req = http.ClientRequest.post(url.clone())
         .with_json_body(body_json)
         .with_timeout(http.ClientTimeout {
             connect_ms: WEBHOOK_TIMEOUT_MS,
@@ -231,12 +232,37 @@ pub fn build_webhook_request(cfg: WebhookConfig, body_json: str) -> http.ClientR
             total_ms: WEBHOOK_TIMEOUT_MS,
             idle_ms: WEBHOOK_TIMEOUT_MS,
         })
-    if should_send_webhook_token(cfg) {
-        return req.with_header("X-Bridge-Token", cfg.auth_token.clone()) catch {
-            _ => http.ClientRequest.post(cfg.url.clone()).with_json_body(body_json),
+    let authed = if basic.is_empty() {
+        req
+    } else {
+        req.with_header("Authorization", basic) catch {
+            _ => http.ClientRequest.post(url.clone()).with_json_body(body_json),
         }
     }
-    req
+    if should_send_webhook_token(cfg) {
+        return authed.with_header("X-Bridge-Token", cfg.auth_token.clone()) catch {
+            _ => http.ClientRequest.post(url.clone()).with_json_body(body_json),
+        }
+    }
+    authed
+}
+
+/// `http://name:secret@host/x` sends Basic auth, as Go's client did; this one would refuse the
+/// address. Percent escapes are sent as written.
+priv fn split_basic_auth(url: str) -> (str, str) {
+    let parts = url.split("://")
+    if parts.len() != 2u64 {
+        return (url.clone(), "")
+    }
+    let authority = parts[1].split("/")[0].clone()
+    let at = authority.split("@")
+    if at.len() != 2u64 {
+        return (url.clone(), "")
+    }
+    let user = at[0].clone()
+    let pair = if user.contains(":") { user.clone() } else { "$user:" }
+    let token = std.enc.base64_str(std.bytes.of_str(pair), std.enc.Base64.Standard)
+    (url.replace("$user@", ""), "Basic $token")
 }
 
 /// POSTs pre-encoded JSON to the configured webhook endpoint.

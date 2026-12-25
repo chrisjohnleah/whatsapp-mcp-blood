@@ -1,4 +1,5 @@
 """The time converter changes nothing without --apply, and keeps every instant."""
+import fcntl
 import os
 import sqlite3
 import subprocess
@@ -29,12 +30,25 @@ class Convert(unittest.TestCase):
             rows = lambda: db.execute("SELECT timestamp, deleted_at FROM messages ORDER BY rowid").fetchall()
             before = rows()
             self.assertIn("messages.timestamp: 1", run())
+            with open(Path(tmp, ".bridge.lock"), "w") as held:  # a running bridge holds this
+                fcntl.flock(held, fcntl.LOCK_EX)
+                with self.assertRaises(subprocess.CalledProcessError) as refused:
+                    run("--apply")
+                self.assertIn("a bridge is running", refused.exception.stderr)
+                self.assertEqual((rows(), cursor.read_text()), (before, "2026-12-25T11:45:51Z|42\n"))
+            self.assertEqual((rows(), cursor.read_text()), (before, "2026-12-25T11:45:51Z|42\n"))
+            with self.assertRaises(subprocess.CalledProcessError) as missing:
+                run("--apply", "--cursor", str(Path(tmp, "no-such-cursor")))
+            self.assertIn("nothing changed", missing.exception.stderr)
             self.assertEqual((rows(), cursor.read_text()), (before, "2026-12-25T11:45:51Z|42\n"))
             run("--apply")
             self.assertEqual(rows(), [(old, None), ("2026-07-01 12:45:51+01:00", "2026-12-25 11:00:00+00:00")])
             self.assertEqual(db.execute("SELECT last_message_time FROM chats").fetchone()[0], "2026-12-25 11:45:51+00:00")
             self.assertEqual(cursor.read_text(), "2026-12-25 11:45:51+00:00|42\n")
             self.assertIn("messages.timestamp: 0", run("--apply"))
+            with open(Path(tmp, ".bridge.lock"), "w") as held:  # the second pass, beside the new bridge
+                fcntl.flock(held, fcntl.LOCK_EX)
+                self.assertIn("applied", run("--apply", "--running"))
 
 
 if __name__ == "__main__":

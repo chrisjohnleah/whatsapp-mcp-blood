@@ -353,6 +353,9 @@ pub struct SendMessageRequest {
     pub quoted_sender_jid: str = "",
     pub quoted_content: str = "",
     pub mentions: Vec<str> = [],
+    /// Filled from the store: the chat's disappearing-message timer.
+    pub ephemeral_expiration: i64 = 0,
+    pub ephemeral_setting_timestamp: i64 = 0,
 }
 
 @derive(std.Json)
@@ -387,7 +390,7 @@ pub struct TypingPostRequest {
 @derive(std.Json)
 pub struct HistoryRequest {
     pub chat_jid: str = "",
-    pub count: u64 = 0u64,
+    pub count: i64 = 0,
 }
 
 @derive(std.Json)
@@ -443,6 +446,11 @@ priv fn json_status(status: u16, success: bool, msg: str) -> http.Response {
     }))
 }
 
+/// The engine checks the socket itself, after our own check passed: that is 503, not a fault.
+priv fn refusal_status(msg: str) -> u16 {
+    if msg.contains("ot connected") { 503u16 } else { 500u16 }
+}
+
 priv fn json_error(status: u16, msg: str) -> http.Response {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -460,14 +468,14 @@ priv fn is_valid_jid(jid: str) -> bool {
     idx > 0 && idx + 1 < jid.len()
 }
 
-priv fn clamp_history_count(count: u64) -> u64 {
-    if count == 0u64 {
+priv fn clamp_history_count(count: i64) -> u64 {
+    if count <= 0 {
         return 50u64
     }
-    if count > 500u64 {
+    if count > 500 {
         return 500u64
     }
-    count
+    count.to_u64()
 }
 
 priv fn percent_decode(s: str) -> str {
@@ -531,7 +539,7 @@ pub fn query_param(query: str, key: str) -> Option<str> {
     Option.None
 }
 
-priv fn handle_health(now_ns: i64) -> http.Response needs { EngineBackend } {
+priv fn handle_health(now_ns: i64) -> http.Response needs { EngineBackend, StoreBackend } {
     let status_resp = EngineBackend.status()
     let sb: [u8] = status_resp.body
     let c = std.json.Cursor.new(sb)
@@ -547,7 +555,8 @@ priv fn handle_health(now_ns: i64) -> http.Response needs { EngineBackend } {
         std.json.Bad { .. } => if connected { "connected" } else { "disconnected" },
     }
     let msg = c.str_or("message", "") catch { std.json.Bad { .. } => "" }
-    let last_err = c.str_or("lastError", "") catch { std.json.Bad { .. } => "" }
+    let parsed = std.json.Value.parse_bytes(sb) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let last_err = std.json.Value.get(parsed, "lastError") catch { NotFound => std.json.Value.Null }
     let health_label = if connected { "ok" } else { "disconnected" }
     let http_status = if connected { 200u16 } else { 503u16 }
     let w = std.json.Writer.new()
@@ -558,7 +567,14 @@ priv fn handle_health(now_ns: i64) -> http.Response needs { EngineBackend } {
     w.field_str("state", state)
     w.field_bool("paired", paired)
     w.field_str("message", msg)
-    w.field_str("lastError", last_err)
+    // An object with the code and message, or null: what /api/connection says.
+    w.field_raw("lastError", std.json.Value.encode(last_err)) catch { std.json.Bad { .. } => w.field_null("lastError") }
+    // For whoever watches: a queue that has stopped moving, or events set aside. The status
+    // code still says only whether WhatsApp is connected.
+    let held_since = StoreBackend.oldest_held_event()
+    let held_ns = if held_since is .Some(t) { stored_time_ns(t) ?? now_ns } else { now_ns }
+    w.field_i64("pendingAgeSeconds", std.num.max((now_ns - held_ns) / 1_000_000_000, 0))
+    w.field_bool("failedEvents", StoreBackend.has_failed_events())
     w.end_object()
     json_response(http_status, w.finish())
 }
@@ -579,10 +595,16 @@ priv fn handle_connection_reconnect() -> http.Response needs { EngineBackend } {
 /// As Go: a reply sent with a file or voice note shows the original's text, which callers seldom
 /// have, and is quoted as ours when the store says it is.
 pub fn fill_media_quote(mut req: SendMessageRequest) needs { StoreBackend } {
+    let chat = if req.recipient.contains("@") { req.recipient.clone() } else { "${req.recipient}@s.whatsapp.net" }
+    // As Go: a message sent into a chat whose messages disappear has to disappear too.
+    if StoreBackend.get_chat_timer_json(chat) is .Some(timer) {
+        let t = std.json.Cursor.new(std.bytes.of_str(timer))
+        req.ephemeral_expiration = t.i64_or("ephemeral_expiration", 0) catch { std.json.Bad { .. } => 0 }
+        req.ephemeral_setting_timestamp = t.i64_or("ephemeral_setting_timestamp", 0) catch { std.json.Bad { .. } => 0 }
+    }
     if req.media_path.is_empty() || req.quoted_message_id.is_empty() {
         return
     }
-    let chat = if req.recipient.contains("@") { req.recipient.clone() } else { "${req.recipient}@s.whatsapp.net" }
     let .Some(found) = StoreBackend.get_message_sender_json(chat, req.quoted_message_id) else { return }
     let c = std.json.Cursor.new(std.bytes.of_str(found))
     if req.quoted_content.is_empty() {
@@ -594,8 +616,40 @@ pub fn fill_media_quote(mut req: SendMessageRequest) needs { StoreBackend } {
     }
 }
 
+/// Go read a `null` member as not given; this decoder refuses one, so drop them first.
+priv fn without_nulls(body: str) -> str {
+    let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => return body.clone() }
+    let .Object { keys, values } = v else { return body.clone() }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for i in 0..keys.len() {
+        if !std.json.Value.is_null(values[i].clone()) {
+            // The value was just parsed, so it cannot be refused here.
+            w.field_raw(keys[i], std.json.Value.encode(values[i].clone())) catch { std.json.Bad { .. } => return body.clone() }
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// The reply to a send, without the media link and keys: callers print replies to their logs.
+priv fn send_reply(engine_body: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(engine_body))
+    if (c.str_or("media_type", "") catch { std.json.Bad { .. } => "" }).is_empty() {
+        return engine_body.clone()
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("success", true)
+    for key in ["message", "id", "chat_jid", "sender", "timestamp"] {
+        w.field_str(key, c.str_or(key, "") catch { std.json.Bad { .. } => "" })
+    }
+    w.end_object()
+    w.finish()
+}
+
 priv fn handle_send(body: str) -> http.Response needs { EngineBackend, StoreBackend } {
-    let req = std.json.decode<SendMessageRequest>(body) catch {
+    let req = std.json.decode<SendMessageRequest>(without_nulls(body)) catch {
         std.json.Bad { .. } => return plain_error(400u16, "Invalid request format"),
     }
     if req.recipient.trim().is_empty() {
@@ -611,11 +665,15 @@ priv fn handle_send(body: str) -> http.Response needs { EngineBackend, StoreBack
     let resp = EngineBackend.call("send", std.json.encode(req))
     let sent = std.json.Cursor.new(std.bytes.of_str(resp.body))
     if !resp.ok || !(sent.bool_or("success", true) catch { std.json.Bad { .. } => true }) {
+        // A file outside the allowed folders is a refusal, not a fault.
+        if !req.media_path.is_empty() && (sent.bool_or("blocked", false) catch { std.json.Bad { .. } => false }) {
+            return json_status(403u16, false, "media_path rejected: ${engine_error_message(resp)}")
+        }
         return json_status(500u16, false, engine_error_message(resp))
     }
     // whatsmeow emits no event for a message this client sent itself, so it is saved here or never.
     StoreBackend.record_sent_message(resp.body, req.message, req.quoted_message_id)
-    json_response(200u16, resp.body)
+    json_response(200u16, send_reply(resp.body))
 }
 
 priv fn handle_mark_read(body: str, now_ns: i64) -> http.Response needs { EngineBackend, StoreBackend } {
@@ -706,6 +764,20 @@ priv fn handle_react(body: str) -> http.Response needs { EngineBackend } {
     json_response(200u16, resp.body)
 }
 
+/// Fetches a message's file, keeping the link WhatsApp renewed if the old one had expired.
+pub fn download_media(req: DownloadMediaRequest) -> EngineResponse needs { EngineBackend, StoreBackend } {
+    let payload = match StoreBackend.get_message_media_json(req.message_id, req.chat_jid) {
+        .Some(meta) => meta,
+        .None => std.json.encode(req),
+    }
+    let resp = EngineBackend.call("download", payload)
+    let renewed = std.json.Cursor.new(std.bytes.of_str(resp.body)).str_or("refreshed_url", "") catch { std.json.Bad { .. } => "" }
+    if !renewed.is_empty() {
+        StoreBackend.record_media_url(req.message_id, req.chat_jid, renewed)
+    }
+    resp
+}
+
 priv fn handle_download(body: str) -> http.Response needs { EngineBackend, StoreBackend } {
     if !EngineBackend.is_connected() {
         return json_status(503u16, false, "WhatsApp client is not connected. Please wait for reconnection.")
@@ -716,17 +788,10 @@ priv fn handle_download(body: str) -> http.Response needs { EngineBackend, Store
     if req.message_id.is_empty() || req.chat_jid.is_empty() {
         return plain_error(400u16, "Message ID and Chat JID are required")
     }
-    let payload = match StoreBackend.get_message_media_json(req.message_id, req.chat_jid) {
-        .Some(meta) => meta,
-        .None => std.json.encode(req),
-    }
-    let resp = EngineBackend.call("download", payload)
-    let renewed = std.json.Cursor.new(std.bytes.of_str(resp.body)).str_or("refreshed_url", "") catch { std.json.Bad { .. } => "" }
-    if !renewed.is_empty() {
-        StoreBackend.record_media_url(req.message_id, req.chat_jid, renewed)
-    }
+    let resp = download_media(req)
     if !resp.ok {
-        return json_status(500u16, false, "Failed to download media: ${engine_error_message(resp)}")
+        let why = engine_error_message(resp)
+        return json_status(refusal_status(why), false, "Failed to download media: $why")
     }
     json_response(200u16, resp.body)
 }
@@ -802,7 +867,8 @@ priv fn handle_history(body: str) -> http.Response needs { EngineBackend, StoreB
     w.end_object()
     let resp = EngineBackend.call("history", w.finish())
     if !resp.ok {
-        return json_status(500u16, false, engine_error_message(resp))
+        let why = engine_error_message(resp)
+        return json_status(refusal_status(why), false, why)
     }
     json_response(200u16, resp.body)
 }
@@ -820,6 +886,53 @@ pub fn stored_time_ns(stored: str) -> Option<i64> {
     }
     let parsed = std.time.parse_rfc3339(t) catch { std.Malformed { .. } => return .None }
     .Some(parsed.ns)
+}
+
+/// One line per attempt to edit or delete a sent message, with the text it had, as Go logged.
+priv fn audited_own_message(body: str, revoke: bool, now_ns: i64) -> http.Response needs { EngineBackend, StoreBackend, std.sys.Stdio } {
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
+    let message_id = c.str_or("message_id", "") catch { std.json.Bad { .. } => "" }
+    // Read first: a delete takes the text with it.
+    let old_text = if StoreBackend.get_own_message_json(message_id, chat_jid) is .Some(own) {
+        std.json.Cursor.new(std.bytes.of_str(own)).str_or("content", "") catch { std.json.Bad { .. } => "" }
+    } else {
+        ""
+    }
+    let res = handle_own_message(body, revoke, now_ns)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("time", format_ns_rfc3339(now_ns))
+    w.field_str("action", if revoke { "delete" } else { "edit" })
+    w.field_str("chat_jid", chat_jid)
+    w.field_str("message_id", message_id)
+    w.field_str("old_text", old_text)
+    w.field_str("new_text", if revoke { "" } else { c.str_or("text", "") catch { std.json.Bad { .. } => "" } })
+    w.field_u64("status", res.status.to_u64())
+    w.end_object()
+    std.sys.Stdio.eprintln("[own-message-audit] ${w.finish()}")
+    res
+}
+
+/// One line per attempt to change a group, as Go logged.
+priv fn audited_group(path: str, body: str, now_ns: i64, move res: http.Response) -> http.Response needs { std.sys.Stdio } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("time", format_ns_rfc3339(now_ns))
+    w.field_str("action", path)
+    w.field_str("request", body)
+    w.field_u64("status", res.status.to_u64())
+    w.end_object()
+    std.sys.Stdio.eprintln("[group-admin-audit] ${w.finish()}")
+    res
+}
+
+/// A length of time to the minute, written as Go writes durations: "16m0s", "49h2m0s".
+priv fn go_minutes(ns: i64) -> str {
+    let minutes = (ns + 30_000_000_000) / 60_000_000_000
+    let hours = minutes / 60
+    let rest = minutes % 60
+    if hours > 0 { "${hours}h${rest}m0s" } else { "${rest}m0s" }
 }
 
 priv fn handle_own_message(
@@ -856,13 +969,12 @@ priv fn handle_own_message(
         return plain_error(400u16, "The new text is the same as the current text")
     }
     let window = if revoke { REVOKE_WINDOW_NS } else { EDIT_WINDOW_NS }
-    let too_old = match stored_time_ns(sent_ts) {
-        .Some(sent_ns) => now_ns - sent_ns > window
-        .None => true
-    }
-    if too_old {
+    let sent_ns = stored_time_ns(sent_ts)
+    let age = if sent_ns is .Some(at) { now_ns - at } else { 0 }
+    if sent_ns is .None || age > window {
         let label = if revoke { "2 days" } else { "15 minutes" }
-        return plain_error(409u16, "Too late: WhatsApp allows this within $label of sending")
+        let ago = if sent_ns is .Some(_) { ", and this message was sent ${go_minutes(age)} ago" } else { "" }
+        return plain_error(409u16, "Too late: WhatsApp allows this within $label of sending$ago")
     }
     if !EngineBackend.is_connected() {
         return plain_error(503u16, "Not connected to WhatsApp")
@@ -929,41 +1041,42 @@ priv fn handle_group_profile(body: str) -> http.Response needs { EngineBackend, 
 
 priv fn handle_group_create(body: str) -> http.Response needs { EngineBackend } {
     let req = std.json.decode<GroupCreateRequest>(body) catch {
-        std.json.Bad { .. } => return plain_error(400u16, "Invalid request format"),
+        std.json.Bad { .. } => return json_error(400u16, "Invalid request format"),
     }
     let name = req.name.trim()
     if name.is_empty() || name.len() > 400u64 {
-        return plain_error(400u16, "Group name must be non-empty and <= 100 characters")
+        return json_error(400u16, "Group name must be non-empty and <= 100 characters")
     }
     if has_internal_protocol(name) {
         return json_error(403u16, "outbound blocked: internal protocol")
     }
     if req.participants.len() > 256u64 {
-        return plain_error(400u16, "Too many participants (max 256)")
+        return json_error(400u16, "Too many participants (max 256)")
     }
     if !EngineBackend.is_connected() || !EngineBackend.is_paired() {
         return json_error(503u16, "Not connected to WhatsApp")
     }
     let resp = EngineBackend.call("group_create", std.json.encode(req))
     if !resp.ok {
-        return json_error(500u16, engine_error_message(resp))
+        let why = engine_error_message(resp)
+        return json_error(refusal_status(why), why)
     }
     json_response(200u16, resp.body)
 }
 
 priv fn handle_group_participants(body: str) -> http.Response needs { EngineBackend } {
     let req = std.json.decode<GroupParticipantsRequest>(body) catch {
-        std.json.Bad { .. } => return plain_error(400u16, "Invalid request format"),
+        std.json.Bad { .. } => return json_error(400u16, "Invalid request format"),
     }
     let action = std.text.ascii_lower_str(req.action.trim())
     if action != "add" && action != "remove" && action != "promote" && action != "demote" {
-        return plain_error(400u16, "action must be add, remove, promote or demote")
+        return json_error(400u16, "action must be add, remove, promote or demote")
     }
     if !is_group_jid(req.jid) {
-        return plain_error(400u16, "A group JID ending in @g.us is required")
+        return json_error(400u16, "A group JID ending in @g.us is required")
     }
     if req.participants.is_empty() || req.participants.len() > 256u64 {
-        return plain_error(400u16, "participants must contain 1..256 entries")
+        return json_error(400u16, "participants must contain 1..256 entries")
     }
     if !EngineBackend.is_connected() || !EngineBackend.is_paired() {
         return json_error(503u16, "Not connected to WhatsApp")
@@ -971,21 +1084,22 @@ priv fn handle_group_participants(body: str) -> http.Response needs { EngineBack
     let resp = EngineBackend.call("group_participants", std.json.encode(req))
     // Someone refused is still an answer: 200 with ok:false and each person's result.
     if !resp.ok && !resp.body.contains("\"results\":") {
-        return json_error(500u16, engine_error_message(resp))
+        let why = engine_error_message(resp)
+        return json_error(refusal_status(why), why)
     }
     json_response(200u16, resp.body)
 }
 
 priv fn handle_group_name(body: str) -> http.Response needs { EngineBackend } {
     let req = std.json.decode<GroupNameRequest>(body) catch {
-        std.json.Bad { .. } => return plain_error(400u16, "Invalid request format"),
+        std.json.Bad { .. } => return json_error(400u16, "Invalid request format"),
     }
     if !is_group_jid(req.jid) {
-        return plain_error(400u16, "A group JID ending in @g.us is required")
+        return json_error(400u16, "A group JID ending in @g.us is required")
     }
     let name = req.name.trim()
     if name.is_empty() || name.len() > 400u64 {
-        return plain_error(400u16, "Group name must be non-empty and <= 100 characters")
+        return json_error(400u16, "Group name must be non-empty and <= 100 characters")
     }
     if has_internal_protocol(name) {
         return json_error(403u16, "outbound blocked: internal protocol")
@@ -995,7 +1109,8 @@ priv fn handle_group_name(body: str) -> http.Response needs { EngineBackend } {
     }
     let resp = EngineBackend.call("group_name", std.json.encode(req))
     if !resp.ok {
-        return json_error(500u16, engine_error_message(resp))
+        let why = engine_error_message(resp)
+        return json_error(refusal_status(why), why)
     }
     json_response(200u16, resp.body)
 }
@@ -1139,7 +1254,7 @@ priv fn rest_reply(
     mut req: http.Request,
     cfg: ApiConfig,
     typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
-) -> http.Response needs { EngineBackend, StoreBackend, std.sys.Clock } {
+) -> http.Response needs { EngineBackend, StoreBackend, std.sys.Clock, std.sys.Stdio } {
     let host = req.header("host") ?? ""
     let auth = req.header("authorization") ?? ""
     let auth_status = auth_check(host, auth, cfg.token, cfg.allowed_hosts.view_of())
@@ -1190,18 +1305,22 @@ priv fn rest_reply(
     } else {
         match (path, method) {
             ("/api/connection/reconnect", .Post) => handle_connection_reconnect(),
-            ("/api/send", .Post) => handle_send(body),
+            ("/api/send", .Post) => {
+                // Who asked, for working out later where a message came from.
+                std.sys.Stdio.eprintln("whatsapp-mcp-blood: /api/send user_agent=${req.header("user-agent") ?? ""}")
+                handle_send(body)
+            }
             ("/api/mark-read", .Post) => handle_mark_read(body, now_ns),
             ("/api/react", .Post) => handle_react(body),
             ("/api/download", .Post) => handle_download(body),
             ("/api/typing", .Post) => handle_typing_post(body),
             ("/api/history", .Post) => handle_history(body),
-            ("/api/edit", .Post) => handle_own_message(body, false, now_ns),
-            ("/api/revoke", .Post) => handle_own_message(body, true, now_ns),
+            ("/api/edit", .Post) => audited_own_message(body, false, now_ns),
+            ("/api/revoke", .Post) => audited_own_message(body, true, now_ns),
             ("/api/group-profile", .Post) => handle_group_profile(body),
-            ("/api/group/create", .Post) => handle_group_create(body),
-            ("/api/group/participants", .Post) => handle_group_participants(body),
-            ("/api/group/name", .Post) => handle_group_name(body),
+            ("/api/group/create", .Post) => audited_group(path, body, now_ns, move handle_group_create(body)),
+            ("/api/group/participants", .Post) => audited_group(path, body, now_ns, move handle_group_participants(body)),
+            ("/api/group/name", .Post) => audited_group(path, body, now_ns, move handle_group_name(body)),
             _ => plain_error(404u16, "Not found"),
         }
     }
@@ -1212,7 +1331,7 @@ priv fn rest_reply(
 pub layer RestExchange(
     cfg: ApiConfig,
     typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
-): http.Exchange needs { EngineBackend, StoreBackend, std.sys.Clock } {
+): http.Exchange needs { EngineBackend, StoreBackend, std.sys.Clock, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_rest_routes(mut b)?
     }
@@ -1226,7 +1345,7 @@ pub layer RestExchange(
 pub layer RestWorker(
     cfg: ApiConfig,
     typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
-): http.WorkerHandler needs { EngineBackend, StoreBackend, std.sys.Clock } {
+): http.WorkerHandler needs { EngineBackend, StoreBackend, std.sys.Clock, std.sys.Stdio } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         http.Outcome.Reply(rest_reply(mut req, cfg, typing))
     }
@@ -1251,6 +1370,7 @@ pub fn serve_rest_api(
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
+    std.sys.Stdio,
     std.tasks.Tasks,
 } {
     try {

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -102,6 +103,10 @@ func (c *connectionManager) emitLocked() {
 }
 
 func (c *connectionManager) setLocked(state, message, code string) {
+	// The log is where a dropped line is diagnosed: say each change once.
+	if state != c.status.State {
+		fmt.Fprintf(os.Stderr, "wa_engine: %s connection %s %s\n", time.Now().UTC().Format(time.RFC3339), state, code)
+	}
 	c.status.State = state
 	c.status.Connected = state == "connected"
 	c.status.Message = message

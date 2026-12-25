@@ -36,7 +36,7 @@ func resolveMediaRoots(configured []string) ([]string, error) {
 				continue
 			}
 			if !filepath.IsAbs(raw) {
-				return nil, fmt.Errorf("media_roots entries must be absolute paths, got %q", raw)
+				return nil, fmt.Errorf("WHATSAPP_MEDIA_ROOTS entries must be absolute paths, got %q", raw)
 			}
 			resolved, err := canonicalizePath(raw)
 			if err != nil {
@@ -45,7 +45,7 @@ func resolveMediaRoots(configured []string) ([]string, error) {
 			roots = append(roots, resolved)
 		}
 		if len(roots) == 0 {
-			return nil, errors.New("media_roots is set but contains no valid entries")
+			return nil, errors.New("WHATSAPP_MEDIA_ROOTS is set but contains no valid entries")
 		}
 		return roots, nil
 	}
@@ -523,6 +523,21 @@ func waMediaTypeFromCategory(mediaType string) (whatsmeow.MediaType, error) {
 	default:
 		return "", fmt.Errorf("unsupported media type: %s", mediaType)
 	}
+}
+
+// writeWholeFile puts data at path only once all of it is on disk, so a stop or a full disk never
+// leaves half a file that looks downloaded.
+func writeWholeFile(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".download-*") // owner only
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name()) // already gone once renamed
+	_, err = f.Write(data)
+	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 // savedUnderSenderName finds a file saved under the name the sender gave it. Two messages can

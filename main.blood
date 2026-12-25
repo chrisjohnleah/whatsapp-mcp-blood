@@ -8,6 +8,7 @@ priv fn usage_text() -> str {
 
     Usage:
       whatsapp-mcp-blood bridge [--offline]   Start REST API bridge (+ whatsmeow engine)
+          --full-history-pair                  When pairing afresh, ask for the whole history
       whatsapp-mcp-blood mcp [--offline]      Start MCP stdio server (reads SQLite, calls bridge HTTP)
       whatsapp-mcp-blood serve [--offline]    Unified single-binary MCP stdio + whatsmeow engine
       whatsapp-mcp-blood --version            Print version
@@ -65,7 +66,7 @@ priv fn make_engine_init_config(cfg: Config) -> EngineInitConfig {
         whatsapp_db_path: cfg.whatsmeow_db_path.clone(),
         store_dir: store_dir_for_db(cfg.whatsmeow_db_path),
         device_name: cfg.device_name.clone(),
-        full_history_pair: false,
+        full_history_pair: cfg.full_history_pair,
         auto_download_media: cfg.auto_download_media,
         media_roots: cfg.media_roots.clone(),
         private_files: [
@@ -77,7 +78,7 @@ priv fn make_engine_init_config(cfg: Config) -> EngineInitConfig {
     }
 }
 
-priv fn release_store(move s: std.sync.Shared<std.sync.Mutex<Store>>) needs { std.sys.Fs } {
+pub fn release_store(move s: std.sync.Shared<std.sync.Mutex<Store>>) needs { std.sys.Fs } {
     std.sync.Shared.release_mutex_with(move s) { move st =>
         st.close()
     }
@@ -113,6 +114,16 @@ priv fn port_is_free(port: u16) -> bool needs { std.sys.Net } {
     }
 }
 
+/// As Go: a port that is set and wrong stops the bridge, rather than it starting somewhere else.
+priv fn port_is_wrong() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let raw = (std.sys.Env.var("WHATSAPP_BRIDGE_PORT") ?? "").trim()
+    if raw.is_empty() || parse_env_port(raw, 0u16) != 0u16 {
+        return false
+    }
+    std.sys.Stdio.eprintln("whatsapp-mcp-blood: invalid WHATSAPP_BRIDGE_PORT=$raw, must be 1-65535")
+    true
+}
+
 priv fn run_bridge_mode(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, WaEngineC } {
     under_bridge_lock(cfg) { => run_bridge_locked(cfg, offline) }
 }
@@ -130,6 +141,7 @@ priv fn run_bridge_locked(cfg: Config, offline: bool) -> u8 needs { std.sys.Host
             return 1u8
         },
     }
+    merge_lid_identities_logged(mut st)
     let store = std.sync.Shared.new_mutex(move st)
     let typing = std.sync.Shared.new_mutex(TypingStore.new())
     let api_cfg = ApiConfig.new(token_res.token, cfg.bridge_port)
@@ -179,11 +191,11 @@ priv fn run_bridge_locked(cfg: Config, offline: bool) -> u8 needs { std.sys.Host
         if offline {
             let script = OfflineScript.from_env()
             provide { OfflineEngine(script.events_dir.clone(), script.send_log.clone(), script.options) } {
-                serve_bridge(api_cfg, wh_cfg, cfg.forward_self, move s_run, move t_run)
+                serve_bridge(api_cfg, wh_cfg, cfg.forward_self, cfg.auto_download_media, move s_run, move t_run)
             }
         } else {
             provide { NativeWaEngine } {
-                serve_bridge(api_cfg, wh_cfg, cfg.forward_self, move s_run, move t_run)
+                serve_bridge(api_cfg, wh_cfg, cfg.forward_self, cfg.auto_download_media, move s_run, move t_run)
             }
         }
     }
@@ -207,6 +219,7 @@ priv fn serve_bridge(
     api_cfg: ApiConfig,
     wh_cfg: WebhookConfig,
     forward_self: bool,
+    auto_download: bool,
     move store: std.sync.Shared<std.sync.Mutex<Store>>,
     move typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
 ) -> Result<(), str> needs { EngineBackend, std.sys.Host, std.tasks.Tasks, http.Client } {
@@ -219,7 +232,7 @@ priv fn serve_bridge(
     let stop_api = stop_flag.share()
     let res = scope {
         let ev_task = fork {
-            run_event_loop(stop_loop, s_loop, t_loop, wh_cfg, forward_self)
+            run_event_loop(stop_loop, s_loop, t_loop, wh_cfg, forward_self, auto_download)
         }
         let srv: Result<(), str> = provide {
             LiveStore(s_api),
@@ -290,6 +303,7 @@ priv fn run_serve_locked(cfg: Config, offline: bool) -> u8 needs { std.sys.Host,
             return 1u8
         },
     }
+    merge_lid_identities_logged(mut st)
     let store = std.sync.Shared.new_mutex(move st)
     let typing = std.sync.Shared.new_mutex(TypingStore.new())
     let mcp_cfg = McpConfig.from_env()
@@ -359,9 +373,10 @@ priv fn run_serve_locked(cfg: Config, offline: bool) -> u8 needs { std.sys.Host,
         let stop_loop = stop_flag.share()
         let s_mcp = store.share()
         let forward_self = cfg.forward_self
+        let auto_download = cfg.auto_download_media
         let r = scope {
             let ev_task = fork {
-                run_event_loop(stop_loop, s_loop, t_loop, wh_cfg, forward_self)
+                run_event_loop(stop_loop, s_loop, t_loop, wh_cfg, forward_self, auto_download)
             }
             let srv = provide { LiveStore(s_mcp) } {
                 try serve_mcp_stdio(mcp_cfg)
@@ -409,8 +424,13 @@ pub fn main() -> u8 needs { std.sys.Host } {
             },
             "bridge" => {
                 let cfg = load_config()
+                for a in args.view_of() {
+                    if a == "--full-history-pair" {
+                        cfg.full_history_pair = true
+                    }
+                }
                 let offline = offline_requested(args.view_of())
-                run_bridge_mode(cfg, offline)
+                if port_is_wrong() { 1u8 } else { run_bridge_mode(cfg, offline) }
             },
             "mcp" => {
                 let cfg = load_config()
@@ -420,7 +440,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             "serve" => {
                 let cfg = load_config()
                 let offline = offline_requested(args.view_of())
-                run_serve_mode(cfg, offline)
+                if port_is_wrong() { 1u8 } else { run_serve_mode(cfg, offline) }
             },
             _ => {
                 std.sys.Stdio.eprintln("Unknown command: $cmd\n")

@@ -6,6 +6,8 @@
 The database lock is held by a separate process using real SQLite. Every path, port and
 token is a throwaway one, and the environment is built from scratch.
 """
+import base64
+import contextlib
 import fcntl
 import json
 import os
@@ -58,10 +60,12 @@ def message(msg_id, content, **extra):
 class Hooks(ThreadingHTTPServer):
     def __init__(self, hang=False):
         self.seen = []
+        self.auth = []
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
+                outer.auth.append(self.headers.get("Authorization"))
                 outer.seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
                 if hang:
                     time.sleep(60)  # takes the webhook and never answers
@@ -272,6 +276,18 @@ class LockedDatabase(Base):
         self.until(lambda: self.rows("SELECT 1 FROM messages WHERE id='AFTER'"), 30, "message")
         self.assertFalse(os.path.exists(self.db + ".failed"))
 
+    def test_health_does_not_wait_for_the_database(self):
+        self.start()
+        self.lock(10)
+        self.emit(message("HELD", "x"))
+        self.until(lambda: self.waiting_events() == 0, 5, "the event taken from the engine")
+        time.sleep(0.3)  # its save is now waiting for the database, holding the store
+        began = time.time()
+        self.assertEqual(self.api("GET", "/health", timeout=20)[0], 200)
+        took = time.time() - began
+        self.assertFalse(os.path.exists(self.db + ".pending"), "the save had already given up")
+        self.assertLess(took, 1.0, "health waited behind the store")
+
     def test_start_up_waits_for_a_writer(self):
         self.start_under_lock("immediate")
 
@@ -355,6 +371,13 @@ class OneBridge(Base):
         self.assertIn("another bridge", self.refused(WHATSAPP_BRIDGE_PORT=str(free_port())))
         self.api("GET", "/health")
 
+    def test_serve_is_refused_too(self):
+        self.start()
+        out = subprocess.run([BIN, "serve", "--offline"], cwd=self.tmp, env=dict(self.env, WHATSAPP_BRIDGE_PORT=str(free_port())),
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(out.returncode, 0, out.stderr)
+        self.assertIn("another bridge", out.stderr)
+
     def test_the_go_bridges_lock_is_honoured(self):
         with open(os.path.join(self.tmp, "store", ".bridge.lock"), "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -365,6 +388,193 @@ class OneBridge(Base):
             holder.bind(("127.0.0.1", self.port))
             holder.listen()
             self.assertIn("is in use", self.refused())
+
+
+class Webhooks(Base):
+    def test_only_what_the_go_bridge_forwarded_is_posted(self):
+        self.env["FORWARD_SELF"] = "false"
+        self.start()
+        link = dict(url="https://example.invalid/f")
+        ours = message("OURS", "from us")
+        ours["is_from_me"] = True
+        self.emit(ours)
+        status = message("STATUS", "a status post")
+        status["chat_jid"] = "status@broadcast"
+        self.emit(status)
+        self.emit(message("DOC", "", media_type="document", filename="a.pdf", **link))
+        self.emit(message("NOTARGET", "", is_reaction=True, reaction_emoji="x", reaction_target_id=""))
+        self.emit(message("REPLY", "yes", quoted_message_id="OURS"))
+        self.until(lambda: any(h.get("messageId") == "REPLY" for h in self.hooks.seen), 20, "the reply's webhook")
+        self.assertEqual([h.get("messageId") for h in self.hooks.seen], ["REPLY"])
+        self.assertIs(self.hooks.seen[0].get("quotedIsFromMe"), True)
+
+
+class Parity(Base):
+    def test_a_wrong_port_stops_the_bridge(self):
+        env = dict(self.env, WHATSAPP_BRIDGE_PORT="0")
+        done = subprocess.run([BIN, "bridge", "--offline"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("invalid WHATSAPP_BRIDGE_PORT", done.stderr)
+
+    def test_a_webhook_address_with_a_password_sends_basic_auth(self):
+        self.env["WEBHOOK_URL"] = self.env["WEBHOOK_URL"].replace("//", "//name:pass@", 1)
+        self.start()
+        self.emit(message("AUTH", "hello"))
+        self.until(lambda: self.hooks.seen, 20, "the webhook")
+        self.assertEqual(self.hooks.auth[0], "Basic " + base64.b64encode(b"name:pass").decode())
+
+
+class Clocks(Base):
+    def test_each_time_is_stored_with_that_days_offset(self):
+        self.env["TZ"] = "Europe/London"
+        self.start()
+        sent = {"SUMMER": "2026-10-25T00:59:00Z", "WINTER": "2026-10-25T01:01:00Z",
+                "STILL_WINTER": "2027-03-28T00:59:00Z", "SPRUNG": "2027-03-28T01:01:00Z"}
+        for msg_id, at in sent.items():
+            self.emit(dict(message(msg_id, "x"), timestamp=at))
+        self.until(lambda: len(self.rows("SELECT id FROM messages")) == 4, 20, "four messages")
+        self.assertEqual(dict(self.rows("SELECT id, CAST(timestamp AS TEXT) FROM messages")), {
+            "SUMMER": "2026-10-25 01:59:00+01:00", "WINTER": "2026-10-25 01:01:00+00:00",
+            "STILL_WINTER": "2027-03-28 00:59:00+00:00", "SPRUNG": "2027-03-28 02:01:00+01:00"})
+
+
+class Names(Base):
+    def book(self, *rows):
+        db = sqlite3.connect(os.path.join(self.tmp, "store", "whatsapp.db"), timeout=10)
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS whatsmeow_contacts (our_jid TEXT, their_jid TEXT,"
+                       " first_name TEXT, full_name TEXT, push_name TEXT, business_name TEXT)")
+            db.executemany("INSERT INTO whatsmeow_contacts VALUES ('440000000000@s.whatsapp.net', ?, '', ?, ?, '')", rows)
+        db.close()
+
+    def say(self, msg_id, chat, **extra):
+        self.emit(dict(message(msg_id, "x", **extra), chat_jid=chat))
+        self.until(lambda: self.rows("SELECT 1 FROM messages WHERE id=?", msg_id), 20, msg_id)
+
+    def name(self, chat):
+        return self.rows("SELECT COALESCE(name, '') FROM chats WHERE jid=?", chat)[0][0]
+
+    def test_chats_are_named_as_the_go_bridge_named_them(self):
+        blank, hidden, synced = ("440000000002@s.whatsapp.net", "999000000000001@lid", "440000000003@s.whatsapp.net")
+        os.makedirs(os.path.join(self.tmp, "store"), exist_ok=True)
+        self.book((blank, "", "  "), (hidden, "Hidden Person", ""))
+        self.start()
+        self.say("BLANK", blank, push_name="   ")
+        self.assertEqual(self.name(blank), "440000000002")
+        self.say("HIDDEN", hidden)
+        self.assertEqual(self.name(hidden), "Hidden Person")
+        self.emit(dict(type="history_sync", chats=[dict(jid=synced, name="From History")], messages=[
+            dict(id="H1", chat_jid=synced, sender="440000000003", content="old",
+                 timestamp="2026-12-24T10:00:00Z", is_from_me=False)]))
+        self.until(lambda: self.rows("SELECT 1 FROM messages WHERE id='H1'"), 20, "history")
+        self.book((synced, "Booked Later", ""))
+        self.say("LATER", synced)
+        self.assertEqual(self.name(synced), "Booked Later")
+
+    def test_a_chat_we_open_by_sending_has_no_name_yet(self):
+        self.start()
+        status, body = self.api("POST", "/send", {"recipient": "440000000004@s.whatsapp.net", "message": "hello"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.name("440000000004@s.whatsapp.net"), "")
+
+
+class OwnMessages(Base):
+    def test_each_edit_and_delete_leaves_an_audit_line(self):
+        self.start()
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.emit(dict(message("MINE", "first words"), is_from_me=True, timestamp=now))
+        self.until(lambda: self.rows("SELECT 1 FROM messages WHERE id='MINE'"), 20, "our message")
+        for path, extra in (("/edit", {"text": "second words"}), ("/revoke", {})):
+            self.assertEqual(self.api("POST", path, dict(extra, chat_jid=CHAT, message_id="MINE"))[0], 200)
+        mark = "[own-message-audit] "
+        lines = [json.loads(line.split(mark, 1)[1]) for line in self.logs().splitlines() if mark in line]
+        self.assertEqual([(a["action"], a["old_text"], a["new_text"], a["status"]) for a in lines],
+                         [("edit", "first words", "second words", 200), ("delete", "second words", "", 200)])
+
+
+class Calls(Base):
+    def test_a_call_ends_missed_ended_or_rejected(self):
+        self.start()
+
+        def call(call_id, event, second):
+            self.emit(dict(type="call", event=event, call_id=call_id, chat_jid=CHAT, from_jid="440000000001",
+                           call_type="voice", timestamp=f"2026-12-25T10:00:{second:02d}Z"))
+
+        for call_id, middle in (("MISSED", None), ("ENDED", "accept"), ("REFUSED", "reject")):
+            call(call_id, "offer", 0)
+            if middle:
+                call(call_id, middle, 5)
+            call(call_id, "offer", 9)  # a repeated offer changes nothing
+            call(call_id, "terminate", 30)
+        call("UNKNOWN", "accept", 1)
+        self.emit(message("AFTER", "done"))
+        self.until(lambda: self.rows("SELECT 1 FROM messages WHERE id='AFTER'"), 20, "the last event")
+        got = {r[0]: r[1:] for r in self.rows("SELECT call_id, result, duration_sec FROM calls")}
+        self.assertEqual(got, {"MISSED": ("missed", 30), "ENDED": ("ended", 30), "REFUSED": ("rejected", 30)})
+
+
+class Media(Base):
+    PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+
+    def arrive(self, **env):
+        self.env.update(env)
+        with open(os.path.join(self.events, "download.jpg"), "wb") as f:
+            f.write(self.PNG)
+        self.start()
+        link = dict(url="https://example.invalid/f")
+        status = message("STATUS", "", media_type="document", filename="s.pdf", **link)
+        self.emit(dict(status, chat_jid="status@broadcast"))  # as Go: never downloaded
+        self.emit(message("DOC", "", media_type="document", filename="a.pdf", **link))
+        self.emit(message("PIC", "", media_type="image", filename="a.jpg", **link))
+        self.until(lambda: any(h.get("messageId") == "PIC" for h in self.hooks.seen), 20, "the picture's webhook")
+        return next(h for h in self.hooks.seen if h.get("messageId") == "PIC")
+
+    def fetched(self):
+        """The message ids asked for: one line of the log each."""
+        path = os.path.join(self.events, "download.jpg.log")
+        lines = self.read(path).splitlines() if os.path.exists(path) else []
+        return sorted(json.loads(line)["message_id"] for line in lines if line)
+
+    def test_files_are_fetched_and_a_picture_goes_in_its_webhook(self):
+        hook = self.arrive()
+        self.assertEqual(base64.b64decode(hook["mediaBase64"]), self.PNG)
+        self.assertEqual(hook["mimeType"], "image/png")
+        self.until(lambda: {"DOC", "PIC"} <= set(self.fetched()), 10, "both files fetched")
+        time.sleep(1)
+        self.assertEqual(self.fetched(), ["DOC", "PIC"])
+
+    def test_switched_off_nothing_is_fetched(self):
+        hook = self.arrive(WHATSAPP_AUTO_DOWNLOAD_MEDIA="false")
+        self.assertNotIn("mediaBase64", hook)
+        self.assertEqual(self.fetched(), [])
+
+
+class SlowDownloads(Base):
+    delay_ms = 3000
+
+    def test_documents_are_fetched_three_at_a_time(self):
+        log = os.path.join(self.events, "download.jpg.log")
+        with open(os.path.join(self.events, "download.jpg"), "wb") as f:
+            f.write(Media.PNG)
+        self.start()
+        began = time.time()
+        for i in range(3):
+            self.emit(message(f"D{i}", "", media_type="document", filename="a.pdf", url="https://example.invalid/f"))
+        self.until(lambda: os.path.exists(log) and self.read(log).count('"message_id"') == 3, 20, "three files")
+        self.assertLess(time.time() - began, 6, "fetched one at a time")
+
+
+class StartUp(Base):
+    def test_hidden_identities_are_merged(self):
+        self.start()
+        self.stop()
+        with contextlib.closing(sqlite3.connect(os.path.join(self.tmp, "store", "whatsapp.db"))) as db, db:
+            db.execute("CREATE TABLE whatsmeow_lid_map (lid TEXT PRIMARY KEY, pn TEXT UNIQUE NOT NULL)")
+            db.execute("INSERT INTO whatsmeow_lid_map VALUES ('990000000001', '440000000001')")
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("INSERT INTO chats (jid) VALUES ('990000000001@lid')")
+        self.start()
+        self.assertEqual(self.rows("SELECT jid FROM chats"), [("440000000001@s.whatsapp.net",)])
 
 
 class HangingWebhook(Base):
@@ -422,6 +632,32 @@ class Stopping(Base):
             self.api("POST", "/send", {"recipient": CHAT, "message": text})
         except OSError:
             pass
+
+    def test_downloads_in_progress_are_abandoned(self):
+        with open(os.path.join(self.events, "download.jpg"), "wb") as f:
+            f.write(Media.PNG)
+        self.start()
+        link = dict(url="https://example.invalid/f")
+        # A picture is fetched for its webhook, documents beside it, and one more on request.
+        self.emit(message("PIC", "", media_type="image", filename="a.jpg", **link))
+        for i in range(5):
+            self.emit(message(f"SDOC{i}", "", media_type="document", filename="a.pdf", **link))
+        self.until(lambda: self.saved_rows() == 5, 10, "the media rows")
+
+        def ask():
+            with contextlib.suppress(OSError):
+                self.api("POST", "/download", {"message_id": "SDOC4", "chat_jid": CHAT})
+
+        threading.Thread(target=ask, daemon=True).start()
+        time.sleep(1)
+        for i in range(20):
+            self.emit(message(f"SLATE{i:02d}", "queued"))
+        began = time.time()
+        self.proc.send_signal(signal.SIGTERM)
+        self.assertEqual(self.proc.wait(19), 0, self.logs())
+        self.assertLess(time.time() - began, 10, "waited for downloads")
+        self.assertEqual(self.saved_rows(), 25, self.logs())
+        self.assertNotIn("auto-download of SDOC4", self.logs(), "a queued file was started while stopping")
 
 
 class Build(unittest.TestCase):
