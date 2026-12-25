@@ -45,11 +45,12 @@ pub layer NoStore(problem: str): StoreBackend {
     fn get_message_context_json(_message_id: str, _before: u64, _after: u64) -> str { unreadable_store(problem) }
     fn get_message_receipts_json(_message_id: str, _chat_jid: str) -> str { unreadable_store(problem) }
     fn validate_mark_read(_chat_jid: str, _sender_jid: str, _message_ids_json: str) -> Option<str> { Option.None }
-    fn mark_chat_read(_chat_jid: str, _timestamp: str) {}
+    fn mark_chat_read(_chat_jid: str, _message_ids_json: str, _timestamp: str) {}
     fn get_own_message_json(_message_id: str, _chat_jid: str) -> Option<str> { Option.None }
     fn mark_message_edited(_message_id: str, _chat_jid: str, _new_text: str, _edited_at: str) {}
     fn mark_message_revoked(_message_id: str, _chat_jid: str, _deleted_at: str) {}
     fn record_sent_message(_sent_json: str, _content: str, _quoted_message_id: str) {}
+    fn record_media_url(_message_id: str, _chat_jid: str, _url: str) {}
     fn get_message_media_json(_message_id: str, _chat_jid: str) -> Option<str> { Option.None }
     fn get_oldest_message_json(_chat_jid: str) -> Option<str> { Option.None }
     fn get_message_sender_json(_chat_jid: str, _message_id: str) -> Option<str> { Option.None }

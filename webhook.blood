@@ -3,8 +3,8 @@ namespace whatsapp_mcp_blood
 /// Maximum file size (10 MB) that will be base64-encoded into `mediaBase64`.
 pub const MAX_MEDIA_BASE64_BYTES: u64 = 10_485_760u64
 
-/// Outbound webhook HTTP timeout in milliseconds (30 seconds).
-pub const WEBHOOK_TIMEOUT_MS: u64 = 30_000u64
+/// Outbound webhook HTTP timeout in milliseconds (10 seconds, inside launchd's 20s to stop).
+pub const WEBHOOK_TIMEOUT_MS: u64 = 10_000u64
 
 /// Webhook payload matching `whatsapp-bridge/webhook.go` `WebhookPayload`.
 @derive(std.Json, std.Eq)

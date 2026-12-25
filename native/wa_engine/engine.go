@@ -1,20 +1,24 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -35,6 +39,23 @@ type EngineConfig struct {
 	FullHistoryPair   bool     `json:"full_history_pair"`
 	AutoDownloadMedia *bool    `json:"auto_download_media"`
 	MediaRoots        []string `json:"media_roots"`
+	PrivateFiles      []string `json:"private_files"`
+}
+
+// lockDown keeps the message history, session keys and token to their owner: folders and files
+// already there are tightened, and the umask covers whatever is made later.
+func lockDown(dirs, files []string) {
+	syscall.Umask(0o077)
+	for _, dir := range dirs {
+		if filepath.Clean(dir) != "." { // never the folder somebody happened to start us in
+			_ = os.Chmod(dir, 0o700)
+		}
+	}
+	for _, file := range files {
+		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+			_ = os.Chmod(file+suffix, 0o600) // most of these do not exist
+		}
+	}
 }
 
 func (c EngineConfig) autoDownload() bool {
@@ -177,6 +198,11 @@ type Engine struct {
 	stopped      atomic.Bool
 	handlerID    atomic.Uint32
 
+	sendMu sync.Mutex // one send at a time, so each send's time limit starts at its turn
+
+	groupNames   sync.Map                                           // group JID -> subject, since message events carry none
+	groupSubject func(*whatsmeow.Client, types.JID) (string, error) // nil asks WhatsApp
+
 	origTSMu sync.Mutex
 	origTS   map[string]time.Time
 }
@@ -206,6 +232,8 @@ func initEngine(configJSON string) (*Engine, error) {
 			return nil, fmt.Errorf("create whatsapp_db_path dir %q: %w", dbDir, err)
 		}
 	}
+
+	lockDown([]string{cfg.StoreDir, filepath.Dir(cfg.WhatsAppDBPath)}, append(cfg.PrivateFiles, cfg.WhatsAppDBPath))
 
 	mediaRoots, err := resolveMediaRoots(cfg.MediaRoots)
 	if err != nil {
@@ -355,6 +383,10 @@ func (e *Engine) PollEvent(timeoutMS int) (string, bool) {
 
 func (e *Engine) Call(action, payload string) string {
 	switch action {
+	case "disconnect":
+		// Stops intake ahead of exit; what is already queued can still be polled.
+		e.connection.close()
+		return okJSON()
 	case "reconnect":
 		e.connection.reconnect()
 		return marshalJSON(e.connection.snapshot())
@@ -418,11 +450,47 @@ func (e *Engine) writeQRPNG(code string) {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(filepath.Join(e.cfg.StoreDir, "qr.png"), q.PNG(), 0o600)
+	path := filepath.Join(e.cfg.StoreDir, "qr.png")
+	_ = os.WriteFile(path, q.PNG(), 0o600)
+	// stderr, never stdout: stdout can be the MCP protocol. Drawn only for a person at a terminal.
+	if info, err := os.Stderr.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
+		drawQR(os.Stderr, q)
+	}
+	fmt.Fprintf(os.Stderr, "wa_engine: scan the QR code with WhatsApp (Linked devices) to pair; also saved as %s\n", path)
+}
+
+// drawQR draws the code in half blocks, light on a dark terminal, two rows of modules a line.
+func drawQR(w io.Writer, q *qr.Code) {
+	dark := func(x, y int) int {
+		if x >= 0 && y >= 0 && x < q.Size && y < q.Size && q.Black(x, y) {
+			return 1
+		}
+		return 0
+	}
+	blocks := [4]string{"█", "▀", "▄", " "} // by (top dark, bottom dark)
+	for y := -2; y < q.Size+2; y += 2 {
+		line := ""
+		for x := -2; x < q.Size+2; x++ {
+			line += blocks[dark(x, y)*2+dark(x, y+1)]
+		}
+		fmt.Fprintln(w, line)
+	}
 }
 
 func (e *Engine) handleEvent(client *whatsmeow.Client, evt any) {
 	switch v := evt.(type) {
+	case *events.Connected:
+		// Marked available, as the Go bridge did, or WhatsApp sends no typing notices
+		// (events.ChatPresence). It can also quieten the phone's own notifications, so
+		// WHATSAPP_ALWAYS_ONLINE=false leaves presence alone.
+		switch strings.ToLower(strings.TrimSpace(os.Getenv("WHATSAPP_ALWAYS_ONLINE"))) {
+		case "false", "0", "no", "off":
+			return
+		}
+		if err := client.SendPresence(context.Background(), types.PresenceAvailable); err != nil {
+			fmt.Fprintf(os.Stderr, "wa_engine: cannot mark this device available, so no typing notices: %v\n", err)
+		}
+
 	case *events.UndecryptableMessage:
 		e.rememberOrigTS(v.Info.ID, v.Info.Timestamp)
 
@@ -482,6 +550,7 @@ func (e *Engine) handleEvent(client *whatsmeow.Client, evt any) {
 		}
 		if v.Name != nil {
 			ev["name"] = v.Name.Name
+			e.groupNames.Store(v.JID.String(), v.Name.Name)
 		}
 		if v.Ephemeral != nil {
 			exp := uint32(0)
@@ -529,6 +598,35 @@ func (e *Engine) emitCallEvent(eventName string, meta types.BasicCallMeta, callT
 	e.events.Push(marshalJSON(ev))
 }
 
+// groupName is a group's subject, looked up once: without it a group first seen in a message
+// stays nameless. A failed lookup is tried again with the next message.
+func (e *Engine) groupName(client *whatsmeow.Client, jid types.JID) string {
+	if jid.Server != types.GroupServer {
+		return ""
+	}
+	if name, ok := e.groupNames.Load(jid.String()); ok {
+		return name.(string)
+	}
+	lookup := e.groupSubject
+	if lookup == nil {
+		lookup = func(client *whatsmeow.Client, jid types.JID) (string, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			info, err := client.GetGroupInfo(ctx, jid)
+			if err != nil {
+				return "", err
+			}
+			return info.Name, nil
+		}
+	}
+	name, err := lookup(client, jid)
+	if err != nil || name == "" {
+		return ""
+	}
+	e.groupNames.Store(jid.String(), name)
+	return name
+}
+
 func (e *Engine) emitMessageEvent(client *whatsmeow.Client, msg *events.Message) {
 	if msg == nil || msg.Message == nil {
 		return
@@ -561,6 +659,9 @@ func (e *Engine) emitMessageEvent(client *whatsmeow.Client, msg *events.Message)
 		"push_name":  msg.Info.PushName,
 		"content":    extractTextContent(raw),
 	}
+	if name := e.groupName(client, chat); name != "" {
+		ev["chat_name"] = name
+	}
 
 	if rxn := raw.GetReactionMessage(); rxn != nil {
 		ev["is_reaction"] = true
@@ -587,6 +688,28 @@ func (e *Engine) emitMessageEvent(client *whatsmeow.Client, msg *events.Message)
 				ev["ephemeral_expiration"] = em
 			}
 		}
+	}
+
+	// Current phone clients send an edit as a SecretEncryptedMessage, encrypted with the
+	// original message's secret. Nothing else of that type is a message of its own.
+	if enc := msg.Message.GetSecretEncryptedMessage(); enc != nil {
+		if enc.GetSecretEncType() != waE2E.SecretEncryptedMessage_MESSAGE_EDIT {
+			return
+		}
+		targetID := enc.GetTargetMessageKey().GetID()
+		edited, err := client.DecryptSecretEncryptedMessage(context.Background(), msg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "wa_engine: cannot decrypt the edit of message %s: %v\n", targetID, err)
+			return
+		}
+		if p := edited.GetProtocolMessage(); p.GetType() == waE2E.ProtocolMessage_MESSAGE_EDIT {
+			edited = p.GetEditedMessage()
+		}
+		ev["is_edit"] = true
+		ev["edit_target_id"] = targetID
+		ev["edit_text"] = extractTextContent(edited)
+		e.events.Push(marshalJSON(ev))
+		return
 	}
 
 	mediaType, filename, rawURL, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(raw, ts, msg.Info.ID)
@@ -628,7 +751,7 @@ func (e *Engine) emitHistorySyncEvent(client *whatsmeow.Client, hs *events.Histo
 		chatJID := resolved.String()
 		chatEntry := map[string]any{
 			"jid":                         chatJID,
-			"name":                        conv.GetName(),
+			"name":                        cmp.Or(conv.GetName(), e.groupName(client, resolved)),
 			"ephemeral_expiration":        conv.GetEphemeralExpiration(),
 			"ephemeral_setting_timestamp": conv.GetEphemeralSettingTimestamp(),
 		}
@@ -637,6 +760,7 @@ func (e *Engine) emitHistorySyncEvent(client *whatsmeow.Client, hs *events.Histo
 			chatEntry["marked_as_unread"] = conv.GetMarkedAsUnread()
 		}
 		chats = append(chats, chatEntry)
+		var newest int64
 
 		for _, m := range conv.Messages {
 			if m == nil || m.Message == nil {
@@ -654,9 +778,15 @@ func (e *Engine) emitHistorySyncEvent(client *whatsmeow.Client, hs *events.Histo
 			if key != nil {
 				msgID = key.GetID()
 				fromMe = key.GetFromMe()
+				// A group's author is on the message itself; the key's field is an old fallback.
+				// In a one-to-one chat the sender is the chat.
+				p := ""
+				if jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer && jid.Server != types.NewsletterServer {
+					p = cmp.Or(m.Message.GetParticipant(), key.GetParticipant())
+				}
 				if fromMe && client.Store != nil && client.Store.ID != nil {
 					sender = client.Store.ID.User
-				} else if p := key.GetParticipant(); p != "" {
+				} else if p != "" {
 					if pj, err := types.ParseJID(p); err == nil {
 						sender = resolveUserJID(client, pj, types.EmptyJID).User
 					}
@@ -667,6 +797,7 @@ func (e *Engine) emitHistorySyncEvent(client *whatsmeow.Client, hs *events.Histo
 			if content == "" && mediaType == "" {
 				continue
 			}
+			newest = max(newest, tsSec)
 			entry := map[string]any{
 				"id":         msgID,
 				"chat_jid":   chatJID,
@@ -685,6 +816,10 @@ func (e *Engine) emitHistorySyncEvent(client *whatsmeow.Client, hs *events.Histo
 				entry["file_length"] = fileLength
 			}
 			msgs = append(msgs, entry)
+		}
+		// Only when WhatsApp says so: a partial sync leaves the count out, which reads as zero.
+		if newest > 0 && conv.UnreadCount != nil && conv.GetUnreadCount() == 0 && !conv.GetMarkedAsUnread() {
+			chatEntry["read_up_to"] = time.Unix(newest, 0).UTC().Format(time.RFC3339)
 		}
 	}
 	e.events.Push(marshalJSON(map[string]any{

@@ -6,9 +6,11 @@
 The database lock is held by a separate process using real SQLite. Every path, port and
 token is a throwaway one, and the environment is built from scratch.
 """
+import fcntl
 import json
 import os
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -54,13 +56,15 @@ def message(msg_id, content, **extra):
 
 
 class Hooks(ThreadingHTTPServer):
-    def __init__(self):
+    def __init__(self, hang=False):
         self.seen = []
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 outer.seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                if hang:
+                    time.sleep(60)  # takes the webhook and never answers
                 self.send_response(200)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -74,6 +78,7 @@ class Hooks(ThreadingHTTPServer):
 
 class Base(unittest.TestCase):
     delay_ms = 0
+    hang_hooks = False
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="wa-mp-")
@@ -84,7 +89,7 @@ class Base(unittest.TestCase):
         self.log = os.path.join(self.tmp, "bridge.log")
         os.makedirs(os.path.dirname(self.db))
         os.makedirs(self.events)
-        self.hooks = Hooks()
+        self.hooks = Hooks(self.hang_hooks)
         self.addCleanup(self.hooks.server_close)
         self.addCleanup(self.hooks.shutdown)
         self.port = free_port()
@@ -333,6 +338,98 @@ class VerySlowDownload(Base):
         result = json.loads(out.splitlines()[0])["result"]
         self.assertFalse(result.get("isError"), out)
         self.assertIn("/tmp/wa/photo.jpg", result["content"][0]["text"])
+
+
+class OneBridge(Base):
+    """A second bridge on the same session would knock the first off WhatsApp."""
+
+    def refused(self, **env):
+        out = subprocess.run([BIN, "bridge", "--offline"], cwd=self.tmp, env=dict(self.env, **env),
+                             capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("engine started", out.stderr)
+        return out.stderr
+
+    def test_a_second_bridge_on_the_same_store_stops_before_connecting(self):
+        self.start()
+        self.assertIn("another bridge", self.refused(WHATSAPP_BRIDGE_PORT=str(free_port())))
+        self.api("GET", "/health")
+
+    def test_the_go_bridges_lock_is_honoured(self):
+        with open(os.path.join(self.tmp, "store", ".bridge.lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("another bridge", self.refused())
+
+    def test_a_taken_port_stops_it_before_connecting(self):
+        with socket.socket() as holder:
+            holder.bind(("127.0.0.1", self.port))
+            holder.listen()
+            self.assertIn("is in use", self.refused())
+
+
+class HangingWebhook(Base):
+    hang_hooks = True
+
+    def test_events_are_saved_and_the_post_is_given_up(self):
+        self.start()
+        for i in range(10):
+            self.emit(message(f"H{i}", "x"))
+        self.until(lambda: len(self.rows("SELECT 1 FROM messages WHERE id LIKE 'H%'")) == 10, 5,
+                   "rows, while the first webhook still hangs")
+        self.until(lambda: len(self.hooks.seen) >= 2, 15, "the first POST to time out and the next to go")
+
+
+class Stopping(Base):
+    """launchd sends SIGTERM and kills 20s later. Events still queued were already acknowledged
+    to WhatsApp, so whatever is not on disk by then is gone."""
+    delay_ms = 30_000  # only sends and downloads are slow
+
+    def burst_then_stop(self, locked_for):
+        self.start()
+        self.lock(locked_for)
+        for i in range(40):
+            self.emit(message(f"S{i:02d}", "queued"))
+        time.sleep(0.5)  # the first is being saved, the rest wait in the engine
+        self.assertGreater(self.waiting_events(), 30)
+        self.proc.send_signal(signal.SIGTERM)
+        self.assertEqual(self.proc.wait(19), 0, self.logs())
+        self.assertEqual(self.waiting_events(), 0, self.logs())
+
+    def saved_rows(self):
+        return len(self.rows("SELECT 1 FROM messages WHERE id LIKE 'S%'"))
+
+    def test_the_queue_is_saved_on_sigterm(self):
+        self.burst_then_stop(3)
+        self.assertEqual(self.saved_rows(), 40)
+
+    def test_with_the_database_locked_it_is_held_on_disk(self):
+        self.burst_then_stop(25)
+        with open(self.db + ".pending") as f:
+            held = sum(1 for line in f if '"S' in line)
+        self.assertEqual(held, 40)
+        self.start()
+        self.until(lambda: self.saved_rows() == 40, 20, "replay after the restart")
+
+    def test_a_slow_send_does_not_delay_it(self):
+        self.start()
+        threading.Thread(target=lambda: self.try_send("slow"), daemon=True).start()
+        time.sleep(0.5)
+        self.proc.send_signal(signal.SIGTERM)
+        self.until(lambda: "saved 0 queued events" in self.logs(), 8, "intake to stop while the send hangs")
+
+    def try_send(self, text):
+        try:
+            self.api("POST", "/send", {"recipient": CHAT, "message": text})
+        except OSError:
+            pass
+
+
+class Build(unittest.TestCase):
+    def test_a_changed_engine_source_rebuilds_the_archive(self):
+        for source in ("native/wa_engine/handlers.go", "native/wa_engine/go.mod"):
+            plan = subprocess.run(["make", "-n", "-W", source, "build"], cwd=REPO,
+                                  capture_output=True, text=True, check=True).stdout
+            self.assertIn("build.sh", plan, source)
 
 
 if __name__ == "__main__":

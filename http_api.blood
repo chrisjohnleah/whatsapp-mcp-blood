@@ -146,49 +146,58 @@ priv fn starts_with_ci(line: str, prefix: str) -> bool {
     std.text.ascii_lower_str(line).starts_with(std.text.ascii_lower_str(prefix))
 }
 
-priv fn line_has_label(trimmed_lower: str, label: str) -> bool {
-    if !trimmed_lower.starts_with(label) {
-        return false
-    }
-    let rest = trimmed_lower[label.len()..trimmed_lower.len()].trim()
-    rest.starts_with(":")
+/// `name`, then any blank space (Go's `\s*`, so it may run onto the next line), then `next`.
+priv fn follows(text: str, name: str, next: str) -> bool {
+    text.starts_with(name) && std.text.trim_start_view(text[name.len()..text.len()]).starts_with(next)
 }
 
-/// Blocks staff-wake footers and fake MCP tool call text matching `internalProtocolRe`.
+priv fn starts_with_word(text: str, word: str) -> bool {
+    if !text.starts_with(word) {
+        return false
+    }
+    if text.len() == word.len() {
+        return true
+    }
+    let b = text.byte(word.len())
+    !((b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8)
+}
+
+/// A staff-wake footer label at the very start of a line. "SENT:" needs a whole yes or no, so
+/// "Sent: November invoice" is an ordinary message.
+priv fn starts_wake_footer(line: str) -> bool {
+    if follows(line, "wake_result", ":")
+        || follows(line, "verified", ":")
+        || follows(line, "open_items", ":")
+        || follows(line, "artifacts", ":")
+        || follows(line, "objective", ":")
+        || follows(line, "evidence", ":")
+    {
+        return true
+    }
+    if !follows(line, "sent", ":") {
+        return false
+    }
+    let colon = std.text.trim_start_view(line[4..line.len()])
+    let value = std.text.trim_start_view(colon[1..colon.len()])
+    starts_with_word(value, "yes") || starts_with_word(value, "no")
+}
+
+/// Blocks staff-wake footers and fake MCP tool call text, as Go's `internalProtocolRe`.
 pub fn has_internal_protocol(message: str) -> bool {
     let lower = std.text.ascii_lower_str(message)
-    if lower.contains("whatsapp-business__") {
+    if lower.contains("whatsapp-business__") || lower.contains("whatsapp__send") {
         return true
     }
-    if lower.contains("whatsapp__send") {
-        return true
-    }
-    if lower.contains("send_message(") {
-        return true
-    }
-    if lower.contains("quoted_message_id=") {
-        return true
-    }
-    let lines = lower.lines()
-    for raw_line in lines {
-        let line = raw_line.trim()
-        if line_has_label(line, "wake_result")
-            || line_has_label(line, "verified")
-            || line_has_label(line, "open_items")
-            || line_has_label(line, "artifacts")
-            || line_has_label(line, "objective")
-            || line_has_label(line, "evidence")
-        {
+    for i in 0..lower.len() {
+        // A line start, or an ASCII first letter, is always a safe place to cut the text.
+        if (i == 0 || lower.byte(i - 1) == 10u8) && starts_wake_footer(lower[i..lower.len()]) {
             return true
         }
-        if line_has_label(line, "sent") {
-            let after_colon = line[line.find(":") catch { NotFound => line.len() }..line.len()]
-            if after_colon.len() > 1 {
-                let val = after_colon[1..after_colon.len()].trim()
-                if val.starts_with("yes") || val.starts_with("no") {
-                    return true
-                }
-            }
+        if lower.byte(i) == 115u8 && follows(lower[i..lower.len()], "send_message", "(") {
+            return true
+        }
+        if lower.byte(i) == 113u8 && follows(lower[i..lower.len()], "quoted_message_id", "=") {
+            return true
         }
     }
     false
@@ -567,6 +576,24 @@ priv fn handle_connection_reconnect() -> http.Response needs { EngineBackend } {
     json_no_store_response(200u16, resp.body)
 }
 
+/// As Go: a reply sent with a file or voice note shows the original's text, which callers seldom
+/// have, and is quoted as ours when the store says it is.
+pub fn fill_media_quote(mut req: SendMessageRequest) needs { StoreBackend } {
+    if req.media_path.is_empty() || req.quoted_message_id.is_empty() {
+        return
+    }
+    let chat = if req.recipient.contains("@") { req.recipient.clone() } else { "${req.recipient}@s.whatsapp.net" }
+    let .Some(found) = StoreBackend.get_message_sender_json(chat, req.quoted_message_id) else { return }
+    let c = std.json.Cursor.new(std.bytes.of_str(found))
+    if req.quoted_content.is_empty() {
+        req.quoted_content = c.str_or("content", "") catch { std.json.Bad { .. } => "" }
+    }
+    let sender = c.str_or("sender", "") catch { std.json.Bad { .. } => "" }
+    if req.quoted_sender_jid.is_empty() && !sender.is_empty() && (c.bool_or("is_from_me", false) catch { std.json.Bad { .. } => false }) {
+        req.quoted_sender_jid = if sender.contains("@") { sender } else { "$sender@s.whatsapp.net" }
+    }
+}
+
 priv fn handle_send(body: str) -> http.Response needs { EngineBackend, StoreBackend } {
     let req = std.json.decode<SendMessageRequest>(body) catch {
         std.json.Bad { .. } => return plain_error(400u16, "Invalid request format"),
@@ -580,6 +607,7 @@ priv fn handle_send(body: str) -> http.Response needs { EngineBackend, StoreBack
     if has_internal_protocol(req.message) {
         return json_status(403u16, false, "outbound blocked: internal protocol")
     }
+    fill_media_quote(mut req)
     let resp = EngineBackend.call("send", std.json.encode(req))
     let sent = std.json.Cursor.new(std.bytes.of_str(resp.body))
     if !resp.ok || !(sent.bool_or("success", true) catch { std.json.Bad { .. } => true }) {
@@ -637,7 +665,7 @@ priv fn handle_mark_read(body: str, now_ns: i64) -> http.Response needs { Engine
     if !resp.ok {
         return json_status(500u16, false, engine_error_message(resp))
     }
-    StoreBackend.mark_chat_read(req.chat_jid, read_at)
+    StoreBackend.mark_chat_read(req.chat_jid, ids_json, read_at)
     json_status(200u16, true, "Messages marked as read")
 }
 
@@ -693,6 +721,10 @@ priv fn handle_download(body: str) -> http.Response needs { EngineBackend, Store
         .None => std.json.encode(req),
     }
     let resp = EngineBackend.call("download", payload)
+    let renewed = std.json.Cursor.new(std.bytes.of_str(resp.body)).str_or("refreshed_url", "") catch { std.json.Bad { .. } => "" }
+    if !renewed.is_empty() {
+        StoreBackend.record_media_url(req.message_id, req.chat_jid, renewed)
+    }
     if !resp.ok {
         return json_status(500u16, false, "Failed to download media: ${engine_error_message(resp)}")
     }
@@ -775,6 +807,21 @@ priv fn handle_history(body: str) -> http.Response needs { EngineBackend, StoreB
     json_response(200u16, resp.body)
 }
 
+/// A stored message time in either form: the Go bridge wrote "2026-12-25 13:07:18+00:00", Blood
+/// has written RFC 3339. One without a zone is UTC, as Go's driver read it.
+pub fn stored_time_ns(stored: str) -> Option<i64> {
+    if stored.len() < 19 {
+        return .None
+    }
+    let t = if stored.byte(10) == 32u8 { "${stored[0..10]}T${stored[11..stored.len()]}" } else { stored.clone() }
+    let tail = t[19..t.len()]
+    if !tail.contains("Z") && !tail.contains("+") && !tail.contains("-") {
+        t = "${t}Z"
+    }
+    let parsed = std.time.parse_rfc3339(t) catch { std.Malformed { .. } => return .None }
+    .Some(parsed.ns)
+}
+
 priv fn handle_own_message(
     body: str,
     revoke: bool,
@@ -808,15 +855,14 @@ priv fn handle_own_message(
     if !revoke && content == req.text {
         return plain_error(400u16, "The new text is the same as the current text")
     }
-    if !sent_ts.is_empty() {
-        let parsed = std.time.parse_rfc3339(sent_ts) catch {
-            std.Malformed { .. } => std.time.Timestamp { ns: now_ns },
-        }
-        let window = if revoke { REVOKE_WINDOW_NS } else { EDIT_WINDOW_NS }
-        if now_ns - parsed.ns > window {
-            let label = if revoke { "2 days" } else { "15 minutes" }
-            return plain_error(409u16, "Too late: WhatsApp allows this within $label of sending")
-        }
+    let window = if revoke { REVOKE_WINDOW_NS } else { EDIT_WINDOW_NS }
+    let too_old = match stored_time_ns(sent_ts) {
+        .Some(sent_ns) => now_ns - sent_ns > window
+        .None => true
+    }
+    if too_old {
+        let label = if revoke { "2 days" } else { "15 minutes" }
+        return plain_error(409u16, "Too late: WhatsApp allows this within $label of sending")
     }
     if !EngineBackend.is_connected() {
         return plain_error(503u16, "Not connected to WhatsApp")
@@ -861,9 +907,22 @@ priv fn handle_group_profile(body: str) -> http.Response needs { EngineBackend, 
     if from_me {
         return plain_error(404u16, "Human group message required")
     }
-    let resp = EngineBackend.call("group_profile", body)
+    let member = sc.str_or("sender", "") catch { std.json.Bad { .. } => "" }
+    if member.is_empty() {
+        return plain_error(400u16, "Member unavailable")
+    }
+    // As Go: the photo asked for is the author's, and only while they are still in the group. The
+    // engine does both only when told who the author is.
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("chat_jid", req.chat_jid)
+    w.field_str("sender_jid", member)
+    w.end_object()
+    let resp = EngineBackend.call("group_profile", w.finish())
     if !resp.ok {
-        return plain_error(503u16, engine_error_message(resp))
+        let reason = engine_error_message(resp)
+        let status = if reason == "Current group member required" { 403u16 } else if reason == "invalid sender_jid" { 400u16 } else { 503u16 }
+        return plain_error(status, reason)
     }
     json_response(200u16, resp.body)
 }
@@ -910,7 +969,8 @@ priv fn handle_group_participants(body: str) -> http.Response needs { EngineBack
         return json_error(503u16, "Not connected to WhatsApp")
     }
     let resp = EngineBackend.call("group_participants", std.json.encode(req))
-    if !resp.ok {
+    // Someone refused is still an answer: 200 with ok:false and each person's result.
+    if !resp.ok && !resp.body.contains("\"results\":") {
         return json_error(500u16, engine_error_message(resp))
     }
     json_response(200u16, resp.body)
@@ -1180,7 +1240,9 @@ const REST_QUEUE: u64 = 256
 pub fn serve_rest_api(
     cfg: ApiConfig,
     typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> Result<(), str> needs {
+    std.sys.Signals,
     EngineBackend,
     StoreBackend,
     http.Ticker,
@@ -1200,15 +1262,21 @@ pub fn serve_rest_api(
         let sc = http.ServerConfig {
             addr: http.LOOPBACK,
             port: cfg.port,
+            drain_ms: 3000,
         }
+        // launchd stops the bridge with SIGTERM: finish up instead of dying with events queued.
+        let signals = std.sys.Signals.open([.Term, .Int])?
+        defer { let _ = try signals.close() }
         let (server, handle) = http.BoundServer.bind(move sc)?
         defer handle.release()
         provide { RestWorker(cfg, typing) } {
             scope {
                 let workers = fork { pool.run() }
                 let served: Option<()> = provide { http.WorkerLane.FromPool(pool), RestExchange(cfg, typing) } {
-                    try server.run()
+                    try server.run_on_signals(signals)
                 }
+                // Before waiting for the workers: a slow send must not delay saving the queue.
+                stop.with { a => a.store(true, std.sync.Ordering.Release) }
                 // Close before joining, or the workers never finish.
                 pool.close()
                 std.tasks.Task.join_ok<()>(move workers)

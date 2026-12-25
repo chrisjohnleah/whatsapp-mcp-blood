@@ -21,7 +21,15 @@ priv fn judged_by_status(action: str) -> bool {
 /// its replies are read as a 200, except such a failure, which the body alone
 /// would hide.
 priv fn ask_bridge(action: str, payload: str) -> Answer needs { EngineBackend } {
-    let resp = EngineBackend.call(action, payload)
+    read_answer(action, EngineBackend.call(action, payload))
+}
+
+/// For what `serve` mode must also save itself: send, edit and revoke.
+priv fn ask_and_record(cfg: McpConfig, action: str, payload: str) -> Answer needs { StoreBackend, EngineBackend } {
+    read_answer(action, call_and_record(cfg, action, payload))
+}
+
+priv fn read_answer(action: str, resp: EngineResponse) -> Answer {
     if resp.body.starts_with("{\"bridge_status\":") {
         let status = member(resp.body, "bridge_status") ?? ""
         let code = std.json.Cursor.new(std.bytes.of_str(status)).as_i64() catch { std.json.Bad { .. } => 0i64 }
@@ -286,7 +294,7 @@ priv fn send_message_result(args: std.json.Cursor, cfg: McpConfig) -> str
         w.raw(mentions) catch { std.json.Bad { .. } => w.null() }
     }
     w.end_object()
-    sent_reply(ask_bridge("send", w.finish()))
+    sent_reply(ask_and_record(cfg, "send", w.finish()))
 }
 
 priv fn media_payload(recipient: str, media_path: str, caption: str, qid: str, quoted_sender: str) -> str {
@@ -339,7 +347,7 @@ priv fn send_file_result(args: std.json.Cursor, cfg: McpConfig) -> str
         return blocked(reason)
     }
     let quoted_sender = str_arg(args, "quoted_sender_jid")
-    sent_reply(ask_bridge("send", media_payload(recipient, media_path, caption, qid, quoted_sender)))
+    sent_reply(ask_and_record(cfg, "send", media_payload(recipient, media_path, caption, qid, quoted_sender)))
 }
 
 priv fn send_audio_result(args: std.json.Cursor, cfg: McpConfig) -> str
@@ -370,7 +378,7 @@ priv fn send_audio_result(args: std.json.Cursor, cfg: McpConfig) -> str
         }
     }
     let quoted_sender = str_arg(args, "quoted_sender_jid")
-    let answer = ask_bridge("send", media_payload(recipient, path, "", qid, quoted_sender))
+    let answer = ask_and_record(cfg, "send", media_payload(recipient, path, "", qid, quoted_sender))
     if !ready {
         remove_quietly(path)
     }
@@ -446,7 +454,7 @@ priv fn change_own_message(
         w.field_str("text", new_text)
     }
     w.end_object()
-    let a = ask_bridge(action, w.finish())
+    let a = ask_and_record(cfg, action, w.finish())
     if !a.unreached.is_empty() {
         return refused("Request error: ${a.unreached}")
     }

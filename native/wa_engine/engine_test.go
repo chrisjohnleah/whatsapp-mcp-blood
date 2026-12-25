@@ -1,17 +1,33 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	"io"
 	"os"
 	"path/filepath"
+	"rsc.io/qr"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	"go.mau.fi/whatsmeow/util/gcmutil"
+	"go.mau.fi/whatsmeow/util/hkdfutil"
+	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestInitStatusUnknownActionAndStop(t *testing.T) {
@@ -163,20 +179,37 @@ func TestSendRejectsOutsideMediaAndInternalProtocolOffline(t *testing.T) {
 	}
 }
 
-func TestEventQueueOverflowIsLoggedAndHoldsALongStall(t *testing.T) {
+func stderrOf(t *testing.T, f func()) string {
 	old := os.Stderr
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
 	os.Stderr = w
-	q := newEventQueue(1)
-	q.Push("a")
-	q.Push("b")
-	os.Stderr = old
+	defer func() { os.Stderr = old }()
+	f()
 	_ = w.Close()
 	logged, _ := io.ReadAll(r)
-	if !strings.Contains(string(logged), "event queue full, 1 events LOST") {
+	return string(logged)
+}
+
+// Offline, so the attempt itself is what shows: it fails and says so.
+func TestConnectingMarksTheDeviceAvailable(t *testing.T) {
+	client := whatsmeow.NewClient(&store.Device{}, waLog.Noop)
+	eng := &Engine{events: newEventQueue(4)}
+	logged := stderrOf(t, func() { eng.handleEvent(client, &events.Connected{}) })
+	if !strings.Contains(logged, "cannot mark this device available") {
+		t.Fatalf("presence was never sent: %q", logged)
+	}
+}
+
+func TestEventQueueOverflowIsLoggedAndHoldsALongStall(t *testing.T) {
+	q := newEventQueue(1)
+	logged := stderrOf(t, func() {
+		q.Push("a")
+		q.Push("b")
+	})
+	if !strings.Contains(logged, "event queue full, 1 events LOST") {
 		t.Fatalf("a drop was silent: %q", logged)
 	}
 
@@ -278,6 +311,8 @@ func TestSendFailureSaysWhenDeliveryIsUnknown(t *testing.T) {
 		whatsmeow.ErrMessageTimedOut,
 		whatsmeow.ErrIQTimedOut,
 		&whatsmeow.DisconnectedError{Action: "message send"},
+		&whatsmeow.DisconnectedError{Action: "message send (retry)"},
+		context.DeadlineExceeded,
 	} {
 		if got := sendFailureMessage(err); !strings.HasPrefix(got, "Delivery unknown") {
 			t.Errorf("%v: %q", err, got)
@@ -290,6 +325,325 @@ func TestSendFailureSaysWhenDeliveryIsUnknown(t *testing.T) {
 	} {
 		if got := sendFailureMessage(err); !strings.HasPrefix(got, "Error sending message") {
 			t.Errorf("%v: %q", err, got)
+		}
+	}
+}
+
+// oneSecret is the message secret of a single original message.
+type oneSecret struct {
+	store.MsgSecretStore
+	secret []byte
+	sender types.JID
+}
+
+func (o oneSecret) GetMessageSecret(context.Context, types.JID, types.JID, types.MessageID) ([]byte, types.JID, error) {
+	return o.secret, o.sender, nil
+}
+
+func TestEncryptedEditBecomesAnEditEvent(t *testing.T) {
+	group := types.NewJID("120363000000000001", types.GroupServer)
+	sender := types.NewJID("440000000001", types.DefaultUserServer)
+	secret := bytes.Repeat([]byte{7}, 32)
+	plain, err := proto.Marshal(&waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+		Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+		EditedMessage: &waE2E.Message{Conversation: proto.String("the new wording")},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// WhatsApp's derivation: original id, original sender, editor, use case.
+	key := hkdfutil.SHA256(secret, nil, []byte("ORIG"+sender.String()+sender.String()+"Message Edit"), 32)
+	iv := bytes.Repeat([]byte{1}, 12)
+	sealed, err := gcmutil.Encrypt(key, iv, plain, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := whatsmeow.NewClient(&store.Device{MsgSecrets: oneSecret{secret: secret, sender: sender}}, waLog.Noop)
+	eng := &Engine{events: newEventQueue(4), origTS: map[string]time.Time{}}
+	edit := func(kind waE2E.SecretEncryptedMessage_SecretEncType, payload []byte) *events.Message {
+		return &events.Message{
+			Info: types.MessageInfo{ID: "E1", MessageSource: types.MessageSource{Chat: group, Sender: sender, IsGroup: true}},
+			Message: &waE2E.Message{SecretEncryptedMessage: &waE2E.SecretEncryptedMessage{
+				SecretEncType:    kind.Enum(),
+				TargetMessageKey: &waCommon.MessageKey{ID: proto.String("ORIG"), RemoteJID: proto.String(group.String()), Participant: proto.String(sender.String())},
+				EncIV:            iv,
+				EncPayload:       payload,
+			}},
+		}
+	}
+
+	eng.emitMessageEvent(client, edit(waE2E.SecretEncryptedMessage_MESSAGE_EDIT, sealed))
+	raw, ok := eng.events.Poll(0)
+	if !ok {
+		t.Fatal("no event for an encrypted edit")
+	}
+	var ev map[string]any
+	if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+		t.Fatal(err)
+	}
+	if ev["is_edit"] != true || ev["edit_target_id"] != "ORIG" || ev["edit_text"] != "the new wording" {
+		t.Fatalf("not reported as an edit: %v", ev)
+	}
+
+	// One that will not decrypt, and other secret types, are not messages: nothing is stored.
+	eng.emitMessageEvent(client, edit(waE2E.SecretEncryptedMessage_MESSAGE_EDIT, []byte("rubbish-rubbish-rubbish")))
+	eng.emitMessageEvent(client, edit(waE2E.SecretEncryptedMessage_EVENT_EDIT, sealed))
+	if raw, ok := eng.events.Poll(0); ok {
+		t.Fatalf("unexpected event: %s", raw)
+	}
+}
+
+func TestDisconnectTakesNoMoreButKeepsTheQueue(t *testing.T) {
+	disconnected := false
+	eng := &Engine{events: newEventQueue(4), connection: newConnectionManager(false)}
+	eng.connection.disconnect = func() { disconnected = true }
+	eng.events.Push("queued")
+	if res := eng.Call("disconnect", "{}"); !strings.Contains(res, `"ok":true`) {
+		t.Fatalf("disconnect: %s", res)
+	}
+	if !disconnected {
+		t.Fatal("still connected")
+	}
+	if item, ok := eng.PollEvent(0); !ok || item != "queued" {
+		t.Fatalf("the queue was lost: %q %v", item, ok)
+	}
+}
+
+func TestAStuckSendIsGivenUpAndTheNextGetsItsTurn(t *testing.T) {
+	defer func(d time.Duration) { sendLimit = d }(sendLimit)
+	sendLimit = 50 * time.Millisecond
+	eng := &Engine{}
+	stuck := func(ctx context.Context) (whatsmeow.SendResponse, error) {
+		<-ctx.Done() // the answer to a resend that never comes
+		return whatsmeow.SendResponse{}, ctx.Err()
+	}
+	results := make(chan error)
+	for range 3 {
+		go func() {
+			_, err := eng.boundedSend(stuck)
+			results <- err
+		}()
+	}
+	for range 3 {
+		select {
+		case err := <-results:
+			if got := sendFailureMessage(err); !strings.HasPrefix(got, "Delivery unknown") {
+				t.Errorf("%q", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("a stuck send blocks the others")
+		}
+	}
+	src, err := os.ReadFile("handlers.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, unbounded := range []string{"SendMessage(context.Background()", "SendPeerMessage(context.Background()"} {
+		if bytes.Contains(src, []byte(unbounded)) {
+			t.Errorf("handlers.go sends without a time limit: %s", unbounded)
+		}
+	}
+}
+
+func TestAGroupMessageCarriesTheGroupsName(t *testing.T) {
+	group := types.NewJID("120363000000000001", types.GroupServer)
+	sender := types.NewJID("440000000001", types.DefaultUserServer)
+	client := whatsmeow.NewClient(&store.Device{}, waLog.Noop)
+	asked := 0
+	eng := &Engine{events: newEventQueue(8), origTS: map[string]time.Time{}}
+	eng.groupSubject = func(*whatsmeow.Client, types.JID) (string, error) {
+		asked++
+		return "First name", nil
+	}
+	named := func(want string) {
+		t.Helper()
+		eng.emitMessageEvent(client, &events.Message{
+			Info:    types.MessageInfo{ID: "M", MessageSource: types.MessageSource{Chat: group, Sender: sender, IsGroup: true}},
+			Message: &waE2E.Message{Conversation: proto.String("x")},
+		})
+		raw, ok := eng.events.Poll(0)
+		if !ok || !strings.Contains(raw, `"chat_name":"`+want+`"`) {
+			t.Fatalf("want %q in %s", want, raw)
+		}
+	}
+	named("First name")
+	named("First name")
+	if asked != 1 {
+		t.Fatalf("asked %d times", asked)
+	}
+	eng.handleEvent(client, &events.GroupInfo{JID: group, Name: &types.GroupName{Name: "Renamed"}})
+	eng.events.Poll(0)
+	named("Renamed")
+}
+
+func TestEachMessagesDownloadHasItsOwnFile(t *testing.T) {
+	dir := t.TempDir()
+	eng := &Engine{cfg: EngineConfig{StoreDir: dir}}
+	chat := "120363000000000001@g.us"
+	chatDir := filepath.Join(dir, chat)
+	if err := os.MkdirAll(chatDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(chatDir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	download := func(id, body string) map[string]any {
+		sum := sha256.Sum256([]byte(body))
+		payload := marshalJSON(map[string]any{"message_id": id, "chat_jid": chat, "media_type": "document",
+			"filename": "quote.pdf", "timestamp": "2026-12-24 10:10:10+00:00", "file_sha256": sum[:]})
+		out := map[string]any{}
+		if err := json.Unmarshal([]byte(eng.handleDownload(payload)), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	write("document_20261224_101010_OLD", "old bridge")
+	write("quote.pdf", "saved since the switch")
+	for id, body := range map[string]string{"OLD": "old bridge", "NEW": "saved since the switch"} {
+		got := download(id, body)
+		want := map[string]string{"OLD": "document_20261224_101010_OLD", "NEW": "quote.pdf"}[id]
+		if got["success"] != true || got["filename"] != want {
+			t.Fatalf("%s: %v", id, got)
+		}
+	}
+	// A third file of the same name is not either of them.
+	if got := download("OTHER", "a different quote"); got["success"] == true {
+		t.Fatalf("another message's file was returned: %v", got)
+	}
+}
+
+func TestContactCardsKeepTheirNumbersAndWhatTheyReplyTo(t *testing.T) {
+	for _, c := range []struct{ name, vcard, want string }{
+		{"Ann", "BEGIN:VCARD\nitem1.TEL;waid=1:+44 0000 000001\nitem1.X-ABLabel:Mobile\nEND:VCARD", "Ann (+44 0000 000001)"},
+		{"Ann", "TEL;type=CELL:+44 0000\r\n  000001\r\nTEL;type=WORK:+44 0000 000002", "Ann (+44 0000 000001, +44 0000 000002)"},
+		{"Ann", "TEL;VALUE=uri:tel:+440000000001", "Ann (+440000000001)"},
+		{"", "item1.TEL:+440000000001", " (+440000000001)"},
+		{"Ann", "FN:Ann", "Ann"},
+		{"", "FN:", ""},
+	} {
+		if got := formatContactContent(c.name, c.vcard); got != c.want {
+			t.Errorf("%q: got %q, want %q", c.vcard, got, c.want)
+		}
+	}
+	info := &waE2E.ContextInfo{StanzaID: proto.String("ORIG"), Participant: proto.String("440000000001@s.whatsapp.net"),
+		QuotedMessage: &waE2E.Message{Conversation: proto.String("quoted")}, MentionedJID: []string{"440000000001@s.whatsapp.net"}}
+	for _, m := range []*waE2E.Message{
+		{ContactMessage: &waE2E.ContactMessage{ContextInfo: info}},
+		{ContactsArrayMessage: &waE2E.ContactsArrayMessage{ContextInfo: info}},
+	} {
+		if id, _, text := extractQuotedMessageInfo(m); id != "ORIG" || text != "quoted" || len(extractMentionedJIDs(m)) != 1 {
+			t.Errorf("a reply made with a card lost its context: %q %q", id, text)
+		}
+	}
+}
+
+func TestHistoryKeepsTheGroupAuthorAndWhatWasRead(t *testing.T) {
+	client := whatsmeow.NewClient(&store.Device{}, waLog.Noop)
+	eng := &Engine{events: newEventQueue(8), origTS: map[string]time.Time{}}
+	eng.groupSubject = func(*whatsmeow.Client, types.JID) (string, error) { return "", errors.New("offline") }
+	group := "120363000000000001@g.us"
+	eng.emitHistorySyncEvent(client, &events.HistorySync{Data: &waHistorySync.HistorySync{Conversations: []*waHistorySync.Conversation{{
+		ID:          proto.String(group),
+		UnreadCount: proto.Uint32(0),
+		Messages: []*waHistorySync.HistorySyncMsg{{Message: &waWeb.WebMessageInfo{
+			Key:              &waCommon.MessageKey{ID: proto.String("H1"), RemoteJID: proto.String(group)},
+			Participant:      proto.String("440000000001@s.whatsapp.net"),
+			MessageTimestamp: proto.Uint64(1766570400),
+			Message:          &waE2E.Message{Conversation: proto.String("x")},
+		}}},
+	}}}})
+	raw, _ := eng.events.Poll(0)
+	for _, want := range []string{`"sender":"440000000001"`, `"read_up_to":"2025-12-24T10:00:00Z"`} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("missing %s in %s", want, raw)
+		}
+	}
+}
+
+func TestTheStoreIsKeptToItsOwner(t *testing.T) {
+	old := syscall.Umask(0)
+	defer syscall.Umask(old)
+	dir := filepath.Join(t.TempDir(), "store")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	messages := filepath.Join(dir, "messages.db")
+	for _, f := range []string{messages, messages + "-wal", filepath.Join(dir, ".bridge-token")} {
+		if err := os.WriteFile(f, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := marshalJSON(map[string]any{
+		"store_dir": dir, "whatsapp_db_path": filepath.Join(dir, "whatsapp.db"),
+		"private_files": []string{messages, filepath.Join(dir, ".bridge-token")},
+	})
+	if _, err := initEngine(config); err != nil {
+		t.Fatal(err)
+	}
+	later := filepath.Join(dir, "later")
+	if err := os.WriteFile(later, nil, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]os.FileMode{
+		dir: 0o700, messages: 0o600, messages + "-wal": 0o600, later: 0o600,
+		filepath.Join(dir, ".bridge-token"): 0o600, filepath.Join(dir, "whatsapp.db"): 0o600,
+	} {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != want {
+			t.Errorf("%s: %v %v, want %v", filepath.Base(path), info.Mode().Perm(), err, want)
+		}
+	}
+}
+
+func TestPresenceCanBeSwitchedOff(t *testing.T) {
+	client := whatsmeow.NewClient(&store.Device{}, waLog.Noop) // cannot send, so an attempt complains
+	attempted := func(setting string) bool {
+		t.Setenv("WHATSAPP_ALWAYS_ONLINE", setting)
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		real := os.Stderr
+		os.Stderr = w
+		(&Engine{}).handleEvent(client, &events.Connected{})
+		os.Stderr = real
+		w.Close()
+		out, _ := io.ReadAll(r)
+		return strings.Contains(string(out), "cannot mark this device available")
+	}
+	if !attempted("") || !attempted("true") {
+		t.Fatal("online is the default, as it was")
+	}
+	if attempted("false") || attempted("0") {
+		t.Fatal("presence was still sent")
+	}
+}
+
+func TestTheQRCodeIsDrawnForATerminal(t *testing.T) {
+	q, err := qr.Encode("2@not-a-real-pairing-code", qr.L)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	drawQR(&out, q)
+	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	if len(lines) != (q.Size+5)/2 {
+		t.Fatalf("%d lines for %d modules", len(lines), q.Size)
+	}
+	// Read the drawing back: every module must be where the code has it.
+	shades := map[rune][2]bool{'█': {false, false}, '▀': {false, true}, '▄': {true, false}, ' ': {true, true}}
+	for i, line := range lines {
+		cells := []rune(line)
+		for x := 0; x < q.Size; x++ {
+			got := shades[cells[x+2]]
+			for half := 0; half < 2; half++ {
+				y := i*2 - 2 + half
+				if y >= 0 && y < q.Size && got[half] != q.Black(x, y) {
+					t.Fatalf("module %d,%d drawn wrong", x, y)
+				}
+			}
 		}
 	}
 }

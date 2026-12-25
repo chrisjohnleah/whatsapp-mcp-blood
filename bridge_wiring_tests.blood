@@ -167,6 +167,7 @@ test "a sent message is saved as ours, with its quote and media" {
         let dir = std.test.TempDir.with_prefix("wa_sent_")?
         defer dir.close_quiet()
         let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let at0 = st.db_time("2026-12-25T11:45:51Z")
         let store = std.sync.Shared.new_mutex(move st)
         let typing = TypingStore.new()
         let cfg = test_cfg()
@@ -184,7 +185,7 @@ test "a sent message is saved as ours, with its quote and media" {
 
                 let own = StoreBackend.get_own_message_json("S1", chat) ?? ""
                 assert own.contains("Done.")
-                assert own.contains("2026-12-25T11:45:51Z")
+                assert own.contains(at0)
                 let pic = StoreBackend.get_own_message_json("S2", chat) ?? ""
                 assert pic.contains("PIC of it")
                 assert pic.contains("image")
@@ -193,6 +194,376 @@ test "a sent message is saved as ours, with its quote and media" {
                 assert all.contains("ASK1")
                 assert !all.contains("NOPE")
             }
+        }
+        release_store(move s_ref)
+        release_store(move store)
+    }
+}
+
+test "a send the bridge dies under is delivery unknown, one it never got is a plain failure" {
+    provide { std.sys.Stdio.Capture(), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { HttpBridgeEngine("http://127.0.0.1:1/api", "") } {
+            // An unmatched request fails in transit, as when the bridge is killed mid-send.
+            let resp = EngineBackend.call("send", "{}")
+            assert !resp.ok
+            assert resp.body.contains("Delivery unknown")
+            // Edits can safely be repeated, so they keep the plain error.
+            assert !EngineBackend.call("edit", "{}").body.contains("Delivery unknown")
+        }
+    }
+    let refused = http.StubRoute.err(.Post, http.StubMatch.Any, http.RequestError.Connect { detail: "refused" })
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(move refused)) } {
+        provide { HttpBridgeEngine("http://127.0.0.1:1/api", "") } {
+            let resp = EngineBackend.call("send", "{}")
+            // Never reached: the tools turn this into the Python server's "Request error".
+            assert resp.body.contains("bridge_unreached")
+            assert !resp.body.contains("Delivery unknown")
+        }
+    }
+}
+
+test "protocol traffic with nothing to show does not move a chat or create one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_empty_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let at0 = st.db_time("2026-12-25T10:00:00Z")
+        let at1 = st.db_time("2026-12-25T11:00:00Z")
+        let at2 = st.db_time("2026-12-25T12:00:00Z")
+        let store = std.sync.Shared.new_mutex(move st)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        let off = WebhookConfig { enabled: false }
+        let s_ref = store.share()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            ingest_engine_event(r#"{"type":"message","id":"A","chat_jid":"120363000000000001@g.us","sender":"440000000001","content":"hello","timestamp":"2026-12-25T10:00:00Z"}"#, store, typing, off, true, 0)
+            ingest_engine_event(r#"{"type":"message","id":"B","chat_jid":"120363000000000001@g.us","sender":"440000000001","content":"","timestamp":"2026-12-25T11:00:00Z"}"#, store, typing, off, true, 0)
+            ingest_engine_event(r#"{"type":"message","id":"C","chat_jid":"440000000009@s.whatsapp.net","sender":"440000000009","timestamp":"2026-12-25T11:00:00Z"}"#, store, typing, off, true, 0)
+            ingest_engine_event(r#"{"type":"history_sync","messages":[{"id":"D","chat_jid":"120363000000000001@g.us","sender":"440000000001","content":"","timestamp":"2026-12-25T12:00:00Z"}]}"#, store, typing, off, true, 0)
+        }
+        provide { LiveStore(s_ref) } {
+            let chats = StoreBackend.list_chats_json("{}")
+            assert chats.contains(at0)
+            assert !chats.contains(at1)
+            assert !chats.contains(at2)
+            assert !chats.contains("440000000009")
+        }
+        release_store(move s_ref)
+        std.sync.Shared.release_mutex(move typing)
+        release_store(move store)
+    }
+}
+
+priv fn body_of(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone(),
+        .Bytes(bs) => std.text.from_utf8_slice(bs.view_of()) catch { std.Malformed { .. } => "" },
+        _ => "",
+    }
+}
+
+/// Answers `send` with the payload it was given.
+layer EchoEngine: EngineBackend {
+    fn status() -> EngineResponse {
+        EngineResponse { ok: true, body: "{}" }
+    }
+    fn call(_action: str, payload_json: str) -> EngineResponse {
+        EngineResponse { ok: true, body: payload_json.clone() }
+    }
+    fn poll_event(_timeout_ms: i32) -> Option<str> {
+        Option.None
+    }
+    fn is_connected() -> bool {
+        true
+    }
+    fn is_paired() -> bool {
+        true
+    }
+}
+
+test "a file or voice reply quotes the original's text, and ours as ours" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_quote_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let store = std.sync.Shared.new_mutex(move st)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        let off = WebhookConfig { enabled: false }
+        let s_ref = store.share()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            ingest_engine_event(r#"{"type":"message","id":"THEIRS","chat_jid":"120363000000000001@g.us","sender":"440000000001","content":"their question","timestamp":"2026-12-25T10:00:00Z"}"#, store, typing, off, true, 0)
+            ingest_engine_event(r#"{"type":"message","id":"MINE","chat_jid":"440000000001@s.whatsapp.net","sender":"440000000002","content":"our answer","is_from_me":true,"timestamp":"2026-12-25T10:00:00Z"}"#, store, typing, off, true, 0)
+        }
+        provide { LiveStore(s_ref), EchoEngine } {
+            let auth = "Bearer secret-test-token-1234567890"
+            let theirs = body_of(handle_http_request(.Post, "/api/send", "", "127.0.0.1:8080", auth, r#"{"recipient":"120363000000000001@g.us","media_path":"/x/a.ogg","quoted_message_id":"THEIRS","quoted_sender_jid":"440000000001@s.whatsapp.net"}"#, test_now_ns(), test_cfg(), TypingStore.new()))
+            assert theirs.contains("\"quoted_content\":\"their question\"")
+            let mine = body_of(handle_http_request(.Post, "/api/send", "", "127.0.0.1:8080", auth, r#"{"recipient":"440000000001","media_path":"/x/a.pdf","quoted_message_id":"MINE"}"#, test_now_ns(), test_cfg(), TypingStore.new()))
+            assert mine.contains("our answer")
+            assert mine.contains("\"quoted_sender_jid\":\"440000000002@s.whatsapp.net\"")
+        }
+        release_store(move s_ref)
+        std.sync.Shared.release_mutex(move typing)
+        release_store(move store)
+    }
+}
+
+test "a reaction is kept against its message without moving the chat" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_react_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let store = std.sync.Shared.new_mutex(move st)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        let off = WebhookConfig { enabled: false }
+        let s_ref = store.share()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            ingest_engine_event(r#"{"type":"message","id":"A","chat_jid":"120363000000000001@g.us","sender":"440000000001","content":"hello","timestamp":"2026-12-25T10:00:00Z"}"#, store, typing, off, true, 0)
+            ingest_engine_event(r#"{"type":"message","id":"R1","chat_jid":"120363000000000001@g.us","sender":"440000000002","is_reaction":true,"reaction_emoji":"OK","reaction_target_id":"A","timestamp":"2026-12-25T11:00:00Z"}"#, store, typing, off, true, 0)
+            ingest_engine_event(r#"{"type":"message","id":"R2","chat_jid":"120363000000000001@g.us","sender":"440000000002","is_reaction":true,"reaction_emoji":"","reaction_target_id":"A","timestamp":"2026-12-25T11:01:00Z"}"#, store, typing, off, true, 0)
+        }
+        provide { LiveStore(s_ref) } {
+            let all = StoreBackend.list_messages_json(r#"{"chat_jid":"120363000000000001@g.us","limit":10}"#)
+            assert all.contains("\"reaction_to_message_id\":\"A\"")
+            assert all.contains("R1") && all.contains("R2")
+            assert !StoreBackend.list_chats_json("{}").contains("2026-12-25T11:0")
+        }
+        release_store(move s_ref)
+        std.sync.Shared.release_mutex(move typing)
+        release_store(move store)
+    }
+}
+
+test "delivered receipts are kept by name and other receipt types are not" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_receipt_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let at0 = st.db_time("2026-12-25T10:00:00Z")
+        let at1 = st.db_time("2026-12-25T09:00:00Z")
+        // As saved before this was fixed.
+        let store = std.sync.Shared.new_mutex(move st)
+        assert store.with_mutex { mut s => (try s.store_receipt("120363000000000001@g.us", "440000000003", "", "A", "2026-12-25T09:00:00Z")) is .Ok(_) }
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        let off = WebhookConfig { enabled: false }
+        let s_ref = store.share()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            ingest_engine_event(r#"{"type":"receipt","chat_jid":"120363000000000001@g.us","sender":"440000000001","receipt_type":"","message_ids":["A"],"timestamp":"2026-12-25T10:00:00Z"}"#, store, typing, off, true, 0)
+            ingest_engine_event(r#"{"type":"receipt","chat_jid":"120363000000000001@g.us","sender":"440000000002","receipt_type":"retry","message_ids":["A"],"timestamp":"2026-12-25T10:00:00Z"}"#, store, typing, off, true, 0)
+        }
+        provide { LiveStore(s_ref) } {
+            let got = StoreBackend.get_message_receipts_json("A", "120363000000000001@g.us")
+            assert got.contains("\"delivered_at\":\"${at0}\"")
+            assert got.contains("\"delivered_at\":\"${at1}\"")
+            assert got.contains("\"status\":\"delivered\"")
+            assert !got.contains("440000000002")
+        }
+        release_store(move s_ref)
+        std.sync.Shared.release_mutex(move typing)
+        release_store(move store)
+    }
+}
+
+test "a new group takes the name its message carries, and keeps it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_group_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let store = std.sync.Shared.new_mutex(move st)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        let off = WebhookConfig { enabled: false }
+        let s_ref = store.share()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            ingest_engine_event(r#"{"type":"message","id":"A","chat_jid":"120363000000000001@g.us","sender":"440000000001","content":"one","chat_name":"Crew","timestamp":"2026-12-25T10:00:00Z"}"#, store, typing, off, true, 0)
+            // As a replayed event from before a rename would be.
+            ingest_engine_event(r#"{"type":"message","id":"B","chat_jid":"120363000000000001@g.us","sender":"440000000001","content":"two","chat_name":"Old name","timestamp":"2026-12-25T10:01:00Z"}"#, store, typing, off, true, 0)
+        }
+        provide { LiveStore(s_ref) } {
+            let chats = StoreBackend.list_chats_json("{}")
+            assert chats.contains("\"Crew\"")
+            assert !chats.contains("Old name")
+        }
+        release_store(move s_ref)
+        std.sync.Shared.release_mutex(move typing)
+        release_store(move store)
+    }
+}
+
+priv fn contacts_db(path: str) needs { std.sys.Fs } fails { StoreError } {
+    let db = bsqlite.Database.open_rw(path) catch {
+        e => fail db_err("open contacts", e)
+    }
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("""
+        CREATE TABLE whatsmeow_contacts (our_jid TEXT, their_jid TEXT, first_name TEXT, full_name TEXT, push_name TEXT, business_name TEXT);
+        INSERT INTO whatsmeow_contacts VALUES ('440000000009@s.whatsapp.net', '440000000002@s.whatsapp.net', 'Book', 'Book Name', 'Own Choice', '');
+    """) catch {
+        e => fail db_err("fill contacts", e)
+    }
+}
+
+test "a sender's profile name never replaces a saved or address-book name" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_names_")?
+        defer dir.close_quiet()
+        let wa_path = dir.join("whatsapp.db")?
+        contacts_db(wa_path)?
+        let st = open_and_migrate(dir.join("messages.db")?, wa_path)?
+        let store = std.sync.Shared.new_mutex(move st)
+        assert store.with_mutex { mut s => (try s.store_chat("440000000001@s.whatsapp.net", "Saved Client", "")) is .Ok(_) }
+        assert store.with_mutex { mut s => (try s.store_chat("120363000000000001@g.us", "Current Group", "")) is .Ok(_) }
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        let off = WebhookConfig { enabled: false }
+        let s_ref = store.share()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            for n in ["1", "2", "3"] {
+                ingest_engine_event(r#"{"type":"message","id":"ID","chat_jid":"44000000000N@s.whatsapp.net","sender":"44000000000N","push_name":"Self Chosen N","content":"x","timestamp":"2026-12-25T10:00:00Z"}"#.replace("ID", n).replace("N@", "$n@").replace("\"44000000000N\"", "\"44000000000$n\"").replace("Chosen N", "Chosen $n"), store, typing, off, true, 0)
+            }
+            ingest_engine_event(r#"{"type":"message","id":"4","chat_jid":"440000000004@s.whatsapp.net","sender":"440000000009","content":"x","is_from_me":true,"timestamp":"2026-12-25T10:00:00Z"}"#, store, typing, off, true, 0)
+            ingest_engine_event(r#"{"type":"message","id":"5","chat_jid":"120363000000000001@g.us","sender":"440000000001","push_name":"Chosen 1","content":"x","timestamp":"2026-12-25T10:00:00Z"}"#, store, typing, off, true, 0)
+            ingest_engine_event(r#"{"type":"history_sync","chats":[{"jid":"440000000001@s.whatsapp.net","name":"Conv Name"},{"jid":"440000000002@s.whatsapp.net","name":"Conv Name"},{"jid":"120363000000000001@g.us","name":"Old Group"}],"messages":[]}"#, store, typing, off, true, 0)
+        }
+        provide { LiveStore(s_ref) } {
+            let chats = StoreBackend.list_chats_json("{}")
+            assert chats.contains("\"Saved Client\"") && chats.contains("\"Book Name\"") && chats.contains("\"Current Group\"")
+            assert chats.contains("\"Self Chosen 3\"")
+            assert chats.contains("\"name\":\"440000000004\"")
+            assert !chats.contains("Chosen 1") && !chats.contains("Chosen 2")
+            assert !chats.contains("Conv Name") && !chats.contains("Old Group")
+        }
+        release_store(move s_ref)
+        std.sync.Shared.release_mutex(move typing)
+        release_store(move store)
+    }
+}
+
+test "a chat is read only up to the newest message named" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_read_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let at0 = st.db_time("2026-12-25T10:00:00Z")
+        let at1 = st.db_time("2026-12-25T11:00:00Z")
+        let store = std.sync.Shared.new_mutex(move st)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        let off = WebhookConfig { enabled: false }
+        let cfg = ApiConfig.new("secret-test-token-1234567890", 8080u16)
+        let auth = "Bearer secret-test-token-1234567890"
+        let s_ref = store.share()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            for n in ["10", "11", "12"] {
+                ingest_engine_event(r#"{"type":"message","id":"MN","chat_jid":"440000000001@s.whatsapp.net","sender":"440000000001","content":"x","timestamp":"2026-12-25TN:00:00Z"}"#.replace("MN", "M$n").replace("TN:", "T$n:"), store, typing, off, true, 0)
+            }
+        }
+        provide { LiveStore(s_ref), MockEngineConnected } {
+            let body = r#"{"chat_jid":"440000000001@s.whatsapp.net","message_ids":["M10"]}"#
+            let r = handle_http_request(.Post, "/api/mark-read", "", "127.0.0.1:8080", auth, body, 1_766_675_000_000_000_000, cfg, TypingStore.new())
+            assert r.status == 200u16
+            let first = StoreBackend.list_chats_json("{}")
+            assert first.contains("\"last_read_time\":\"${at0}\"")
+            assert first.contains("\"unread\":true")
+        }
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            // Our own phone reading: the same rule.
+            ingest_engine_event(r#"{"type":"receipt","chat_jid":"440000000001@s.whatsapp.net","sender":"440000000009","is_self_read":true,"message_ids":["M10","M11"],"timestamp":"2026-12-25T13:00:00Z"}"#, store, typing, off, true, 0)
+        }
+        let s_ref2 = store.share()
+        provide { LiveStore(s_ref2) } {
+            assert StoreBackend.list_chats_json("{}").contains("\"last_read_time\":\"${at1}\"")
+        }
+        release_store(move s_ref)
+        release_store(move s_ref2)
+        std.sync.Shared.release_mutex(move typing)
+        release_store(move store)
+    }
+}
+
+test "a renewed media link is saved, even when the download then fails" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_url_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let store = std.sync.Shared.new_mutex(move st)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        let off = WebhookConfig { enabled: false }
+        let engine_state = std.sync.Shared.new_mutex(MockEngineState.new())
+        engine_state.with_mutex { mut m =>
+            m.canned.insert("download", parse_engine_response(r#"{"success":false,"message":"gone","refreshed_url":"/v/renewed"}"#))
+        }
+        let s_ref = store.share()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            ingest_engine_event(r#"{"type":"message","id":"A","chat_jid":"440000000001@s.whatsapp.net","sender":"440000000001","media_type":"image","url":"https://old.invalid/x","timestamp":"2026-12-25T10:00:00Z"}"#, store, typing, off, true, 0)
+        }
+        provide { LiveStore(s_ref), MockEngine(engine_state) } {
+            let r = handle_http_request(.Post, "/api/download", "", "127.0.0.1:8080", "Bearer secret-test-token-1234567890", r#"{"message_id":"A","chat_jid":"440000000001@s.whatsapp.net"}"#, 0, ApiConfig.new("secret-test-token-1234567890", 8080u16), TypingStore.new())
+            assert r.status == 500u16
+            assert (StoreBackend.get_message_media_json("A", "440000000001@s.whatsapp.net") ?? "").contains("renewed")
+        }
+        release_store(move s_ref)
+        std.sync.Shared.release_mutex(move engine_state)
+        std.sync.Shared.release_mutex(move typing)
+        release_store(move store)
+    }
+}
+
+test "a chat WhatsApp reports as read comes out of history read" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_hist_read_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let store = std.sync.Shared.new_mutex(move st)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        let off = WebhookConfig { enabled: false }
+        let s_ref = store.share()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            ingest_engine_event(r#"{"type":"history_sync","chats":[{"jid":"440000000001@s.whatsapp.net","name":"A","read_up_to":"2026-12-25T10:00:00Z"}],"messages":[{"id":"H","chat_jid":"440000000001@s.whatsapp.net","sender":"440000000001","content":"x","timestamp":"2026-12-25T10:00:00Z"}]}"#, store, typing, off, true, 0)
+        }
+        provide { LiveStore(s_ref) } {
+            assert StoreBackend.list_chats_json("{}").contains("\"unread\":false")
+        }
+        release_store(move s_ref)
+        std.sync.Shared.release_mutex(move typing)
+        release_store(move store)
+    }
+}
+
+test "message times are stored as the Go bridge wrote them" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_time_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let shown = st.db_time("2026-12-25T11:45:51Z")
+        assert shown.len() == 25 && shown.byte(10) == 32u8
+        assert (stored_time_ns(shown) ?? 0) == (stored_time_ns("2026-12-25T11:45:51Z") ?? 1)
+        // Already in that form, or not a time at all: left alone.
+        assert st.db_time(shown) == shown
+        assert st.db_time("") == ""
+        release_store(move std.sync.Shared.new_mutex(move st))
+    }
+}
+
+priv fn refusal_row(id: str, text: str) -> str {
+    "{\"id\":\"$id\",\"chat_jid\":\"440000000001@s.whatsapp.net\",\"sender\":\"440000000001\",\"content\":\"$text\",\"timestamp\":\"2026-12-25T10:00:00Z\"}"
+}
+
+test "a refused history message does not lose the ones after it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_refused_")?
+        defer dir.close_quiet()
+        // A table that will not take one particular message.
+        let db = bsqlite.Database.open_rw(dir.join("messages.db")?)?
+        let made = try db.exec("CREATE TABLE messages (id TEXT, chat_jid TEXT, sender TEXT, content TEXT CHECK (content != 'NO'), timestamp TIMESTAMP, is_from_me BOOLEAN, media_type TEXT, filename TEXT, url TEXT, media_key BLOB, file_sha256 BLOB, file_enc_sha256 BLOB, file_length INTEGER, quoted_message_id TEXT, PRIMARY KEY (id, chat_jid))")
+        bsqlite.Database.close(move db)
+        assert made is .Ok(_)
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let event = "{\"type\":\"history_sync\",\"messages\":[${refusal_row("A", "one")},${refusal_row("B", "NO")},${refusal_row("C", "three")}]}"
+        let outcome = try apply_event(mut st, event)
+        assert outcome is .Err(_)
+        let store = std.sync.Shared.new_mutex(move st)
+        let s_ref = store.share()
+        provide { LiveStore(s_ref) } {
+            assert StoreBackend.get_message_sender_json("440000000001@s.whatsapp.net", "A") is .Some(_)
+            assert StoreBackend.get_message_sender_json("440000000001@s.whatsapp.net", "C") is .Some(_)
+            assert StoreBackend.get_message_sender_json("440000000001@s.whatsapp.net", "B") is .None
         }
         release_store(move s_ref)
         release_store(move store)

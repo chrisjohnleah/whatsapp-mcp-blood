@@ -29,6 +29,8 @@ pub struct EngineInitConfig {
     pub full_history_pair: bool = false,
     pub auto_download_media: bool = true,
     pub media_roots: Vec<str> = [],
+    /// Files the engine keeps to their owner, besides its own session database.
+    pub private_files: Vec<str> = [],
 }
 
 /// Connection status snapshot matching `GET /api/connection` and `wa_engine_status()`.
@@ -76,12 +78,14 @@ pub shareable service StoreBackend {
     fn get_message_context_json(message_id: str, before: u64, after: u64) -> str
     fn get_message_receipts_json(message_id: str, chat_jid: str) -> str
     fn validate_mark_read(chat_jid: str, sender_jid: str, message_ids_json: str) -> Option<str>
-    fn mark_chat_read(chat_jid: str, timestamp: str)
+    fn mark_chat_read(chat_jid: str, message_ids_json: str, timestamp: str)
     fn get_own_message_json(message_id: str, chat_jid: str) -> Option<str>
     fn mark_message_edited(message_id: str, chat_jid: str, new_text: str, edited_at: str)
     fn mark_message_revoked(message_id: str, chat_jid: str, deleted_at: str)
     /// Saves a message this client just sent. `sent_json` is the engine's `send` reply.
     fn record_sent_message(sent_json: str, content: str, quoted_message_id: str)
+    /// Saves the link WhatsApp renewed for a file that had expired.
+    fn record_media_url(message_id: str, chat_jid: str, url: str)
     fn get_message_media_json(message_id: str, chat_jid: str) -> Option<str>
     fn get_oldest_message_json(chat_jid: str) -> Option<str>
     fn get_message_sender_json(chat_jid: str, message_id: str) -> Option<str>
@@ -104,6 +108,13 @@ pub fn parse_engine_response(raw: str) -> EngineResponse {
     let c = std.json.Cursor.new(std.bytes.of_str(raw))
     let ok_opt = c.opt_bool("ok") catch {
         std.json.Bad { .. } => return EngineResponse.error("invalid JSON from engine"),
+    }
+    // Send, mark-read, download and typing report failure as "success": false.
+    let success = c.bool_or("success", true) catch {
+        std.json.Bad { .. } => true,
+    }
+    if !success {
+        return EngineResponse { ok: false, body: raw.clone() }
     }
     match ok_opt {
         .Some(false) => EngineResponse { ok: false, body: raw.clone() },
@@ -255,6 +266,7 @@ priv fn default_mock_action_response(action: str, connected: bool) -> EngineResp
     }
     match action {
         "send" => EngineResponse.success("{\"success\":true,\"message\":\"Message sent\"}"),
+        "disconnect" => EngineResponse.success("{\"ok\":true}"),
         "mark_read" => EngineResponse.success("{\"success\":true,\"message\":\"Messages marked as read\"}"),
         "react" => EngineResponse.success("{\"ok\":true}"),
         "download" => EngineResponse.success("{\"success\":true,\"message\":\"Successfully downloaded image media\",\"filename\":\"photo.jpg\",\"path\":\"/tmp/wa/photo.jpg\"}"),

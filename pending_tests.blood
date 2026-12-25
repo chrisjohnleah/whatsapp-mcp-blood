@@ -40,6 +40,9 @@ test "events a locked database refuses are held on disk and saved in order" {
             assert flush_pending(mut s)
             // The edit must follow the message it edits.
             assert content_of(mut s, "A")? == "edited"
+            // An edit with no new text never blanks a message.
+            save_event(mut s, "{\"type\":\"message\",\"chat_jid\":\"120363000000000001@g.us\",\"sender\":\"440000000001\",\"is_edit\":true,\"edit_target_id\":\"A\",\"edit_text\":\"\",\"timestamp\":\"2026-12-25T10:05:00Z\"}")
+            assert content_of(mut s, "A")? == "edited"
             assert !std.sys.Fs.exists(pending_path(db_path))?
             true
         }

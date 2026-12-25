@@ -25,7 +25,9 @@ Kept on purpose, because this server does better (counted as "explained"):
   * a search with non-ASCII letters ignores their case too: every Python hit is
     still found, and every extra one contains the words;
   * "%" and "_" in a chat or contact search mean themselves, not wildcards: every
-    hit is one of Python's and contains the words.
+    hit is one of Python's and contains the words;
+  * a send the bridge hangs up on says delivery is unknown, not "Request error",
+    because the message may be out and a second send would repeat it.
 Over http and sse the same requests go to both, and status, body, content type,
 Location, Allow and whether a session id comes back are compared. Treated as
 the same there:
@@ -690,6 +692,18 @@ def over_the_network(command, env, cwd, transport):
     return rows_seen
 
 
+def unsure_delivery(tool, old, new):
+    """Python's "Request error" for a send the bridge dropped, against ours."""
+    if tool not in ("send_message", "send_file", "send_audio_message"):
+        return False
+    one, other = old.get("result", {}), new.get("result", {})
+    left, right = one.get("structuredContent") or {}, other.get("structuredContent") or {}
+    return (list(left) == list(right) and left.get("success") is False and right.get("success") is False
+            and one.get("isError") == other.get("isError")
+            and left.get("message", "").startswith("Request error: ")
+            and right.get("message", "").startswith("Delivery unknown: "))
+
+
 def once(seen):
     """The requests, with an immediately repeated typing read counted once."""
     return [one for i, one in enumerate(seen) if not (i and one == seen[i - 1] and one[0] == "GET")]
@@ -755,7 +769,9 @@ def main():
             if same(left, right):
                 return
             tool = label.split()[0]
-            if tool == "get_contact" and lid_resolved(left, right):
+            if unsure_delivery(tool, left, right):
+                explained["dropped send reads as delivery unknown"] += 1
+            elif tool == "get_contact" and lid_resolved(left, right):
                 explained["get_contact through the LID map"] += 1
             elif tool in EXTRA and extra_fields_only(tool, left, right):
                 explained[f"{tool} extra fields"] += 1

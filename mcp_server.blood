@@ -37,6 +37,8 @@ pub struct McpConfig {
     pub media_roots: Vec<str> = [],
     /// Why the messages database cannot be read just now, or "". Set per call.
     pub store_problem: str = "",
+    /// True in `serve` mode, where no bridge saves what this client sends, edits or deletes.
+    pub records_changes: bool = false,
 }
 
 pub fn McpConfig.default() -> McpConfig {
@@ -136,6 +138,33 @@ priv fn run_send_hook(
         .Some(m) => Result<str, str>.Ok(m),
         .None => Result<str, str>.Ok(message.clone()),
     }
+}
+
+priv fn quote_filled(payload: str) -> str needs { StoreBackend } {
+    let req = std.json.decode<SendMessageRequest>(payload) catch { std.json.Bad { .. } => return payload.clone() }
+    fill_media_quote(mut req)
+    std.json.encode(req)
+}
+
+/// Calls the engine and, in `serve` mode, saves what was done: whatsmeow emits no event for
+/// a change this client made itself.
+priv fn call_and_record(cfg: McpConfig, action: str, args: str) -> EngineResponse needs { StoreBackend, EngineBackend } {
+    // The REST bridge fills a file reply's quote; in `serve` mode that falls to us.
+    let payload = if cfg.records_changes && action == "send" { quote_filled(args) } else { args }
+    let resp = EngineBackend.call(action, payload)
+    if !cfg.records_changes || !resp.ok {
+        return resp
+    }
+    let asked = std.json.Cursor.new(std.bytes.of_str(payload))
+    let done = std.json.Cursor.new(std.bytes.of_str(resp.body))
+    match action {
+        // A send that failed has no id and is not saved.
+        "send" => StoreBackend.record_sent_message(resp.body, str_arg(asked, "message"), str_arg(asked, "quoted_message_id")),
+        "edit" => StoreBackend.mark_message_edited(str_arg(asked, "message_id"), str_arg(asked, "chat_jid"), str_arg(asked, "text"), str_arg(done, "timestamp")),
+        "revoke" => StoreBackend.mark_message_revoked(str_arg(asked, "message_id"), str_arg(asked, "chat_jid"), str_arg(done, "timestamp")),
+        _ => (),
+    }
+    resp
 }
 
 priv fn write_id_raw(mut w: std.json.Writer, id_json: str) {

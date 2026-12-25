@@ -116,7 +116,7 @@ pub layer MockStore: StoreBackend {
         Option.None
     }
 
-    fn mark_chat_read(_chat_jid: str, _timestamp: str) {}
+    fn mark_chat_read(_chat_jid: str, _message_ids_json: str, _timestamp: str) {}
 
     fn get_own_message_json(message_id: str, chat_jid: str) -> Option<str> {
         if message_id == "MISSING" {
@@ -124,6 +124,16 @@ pub layer MockStore: StoreBackend {
         }
         if message_id == "OLD_MSG" {
             return Option.Some("{\"id\":\"OLD_MSG\",\"content\":\"old text\",\"media_type\":\"\",\"timestamp\":\"2020-01-01T00:00:00Z\"}")
+        }
+        for row in [
+            ("OLD_SPACE", "2020-01-01 00:00:00+00:00"),
+            ("OLD_NAIVE", "2020-01-01 00:00:00"),
+            ("OLD_SUMMER", "2026-12-24 12:30:00+01:00"),
+            ("NEW_SUMMER", "2026-12-24 12:50:00+01:00"),
+        ] {
+            if message_id == row.0 {
+                return Option.Some("{\"content\":\"old text\",\"media_type\":\"\",\"timestamp\":\"${row.1}\"}")
+            }
         }
         if message_id == "MEDIA_MSG" {
             return Option.Some("{\"id\":\"MEDIA_MSG\",\"content\":\"\",\"media_type\":\"image\",\"timestamp\":\"2026-12-24T11:55:00Z\"}")
@@ -144,6 +154,8 @@ pub layer MockStore: StoreBackend {
     fn mark_message_revoked(_message_id: str, _chat_jid: str, _deleted_at: str) {}
 
     fn record_sent_message(_sent_json: str, _content: str, _quoted_message_id: str) {}
+
+    fn record_media_url(_message_id: str, _chat_jid: str, _url: str) {}
 
     fn get_message_media_json(message_id: str, chat_jid: str) -> Option<str> {
         let w = std.json.Writer.new()
@@ -418,4 +430,103 @@ test "wa_ffi parses engine responses and exposes 7 C-ABI symbols" {
     assert parse_engine_response("{\"ok\":true}").ok
     assert !parse_engine_response("{\"ok\":false,\"error\":\"boom\"}").ok
     assert engine_error_message(parse_engine_response("{\"ok\":false,\"error\":\"boom\"}")) == "boom"
+}
+
+test "the send check refuses what the Go bridge refused, and nothing else" {
+    for leak in [
+        "WAKE_RESULT: handled\nSENT: yes\nwhatsapp-business__send_message(content=\"hi\")",
+        "Done.\nSENT: yes",
+        "sent : NO.",
+        "Sent:\n yes",
+        "VERIFIED : build",
+        "Evidence:",
+        "call send_message (x)",
+        "quoted_message_id = 3A",
+        "éé\nOpen_Items: none",
+    ] {
+        assert has_internal_protocol(leak)
+    }
+    for ordinary in [
+        "Got it. Glad that sorted it.\n\n- Webby",
+        "Sent: November invoice",
+        "Sent: notes from Tuesday",
+        "SENT: not yet",
+        "Sent: yesterday",
+        "  Verified: by the fitter",
+        "The door is verified: all good",
+        "Sent: the quote, no charge",
+    ] {
+        assert !has_internal_protocol(ordinary)
+    }
+}
+
+test "an action the engine refused is not reported as done" {
+    let cfg = test_cfg()
+    let auth = "Bearer secret-test-token-1234567890"
+    let typing = TypingStore.new()
+    let engine_state = std.sync.Shared.new_mutex(MockEngineState.new())
+    engine_state.with_mutex { mut st =>
+        for action in ["mark_read", "typing", "download", "react"] {
+            st.canned.insert(action.clone(), parse_engine_response("{\"success\":false,\"message\":\"refused by WhatsApp\"}"))
+        }
+    }
+    provide { MockEngine(engine_state), MockStore } {
+        for req in [
+            ("/api/mark-read", "{\"chat_jid\":\"440000000001@s.whatsapp.net\",\"message_ids\":[\"M1\"]}"),
+            ("/api/typing", "{\"recipient\":\"440000000001\",\"is_typing\":true}"),
+            ("/api/download", "{\"message_id\":\"M1\",\"chat_jid\":\"440000000001@s.whatsapp.net\"}"),
+            ("/api/react", "{\"recipient\":\"440000000001@s.whatsapp.net\",\"message_id\":\"M1\",\"emoji\":\"x\"}"),
+        ] {
+            let r = handle_http_request(.Post, req.0, "", "127.0.0.1:8080", auth, req.1, test_now_ns(), cfg, typing)
+            assert r.status == 500u16
+            assert res_body(r).contains("refused by WhatsApp")
+        }
+    }
+    std.sync.Shared.release_mutex(move engine_state)
+}
+
+test "a group photo is asked for the message's author, who must still be a member" {
+    let engine_state = std.sync.Shared.new_mutex(MockEngineState.new())
+    let seen = std.sync.Shared.share(engine_state)
+    engine_state.with_mutex { mut st =>
+        st.canned.insert("group_profile", parse_engine_response("{\"error\":\"Current group member required\"}"))
+    }
+    provide { MockEngine(engine_state), MockStore } {
+        let r = handle_http_request(.Post, "/api/group-profile", "", "127.0.0.1:8080", "Bearer secret-test-token-1234567890", "{\"chat_jid\":\"120363000000000001@g.us\",\"message_id\":\"M1\"}", test_now_ns(), test_cfg(), TypingStore.new())
+        assert r.status == 403u16
+    }
+    assert seen.with_mutex { st => st.calls.len() == 1 && st.calls[0].payload_json.contains("\"sender_jid\":\"12025551234@s.whatsapp.net\"") }
+    std.sync.Shared.release_mutex(move seen)
+    std.sync.Shared.release_mutex(move engine_state)
+}
+
+test "the edit and delete time limits apply to rows in the Go bridge's time format" {
+    provide { MockEngineConnected, MockStore } {
+        for want in [
+            ("/api/edit", "OLD_SPACE", 409u16),
+            ("/api/edit", "OLD_NAIVE", 409u16),
+            ("/api/edit", "OLD_SUMMER", 409u16),
+            ("/api/edit", "NEW_SUMMER", 200u16),
+            ("/api/revoke", "OLD_SPACE", 409u16),
+            ("/api/revoke", "NEW_SUMMER", 200u16),
+        ] {
+            let body = "{\"chat_jid\":\"440000000001@s.whatsapp.net\",\"message_id\":\"${want.1}\",\"text\":\"fixed\"}"
+            let r = handle_http_request(.Post, want.0, "", "127.0.0.1:8080", "Bearer secret-test-token-1234567890", body, test_now_ns(), test_cfg(), TypingStore.new())
+            assert r.status == want.2
+        }
+    }
+}
+
+test "one refused group member is reported per person, not as a failed request" {
+    let engine_state = std.sync.Shared.new_mutex(MockEngineState.new())
+    engine_state.with_mutex { mut st =>
+        st.canned.insert("group_participants", parse_engine_response("{\"ok\":false,\"results\":[{\"jid\":\"440000000001@s.whatsapp.net\",\"error\":403}]}"))
+    }
+    provide { MockEngine(engine_state), MockStore } {
+        let body = "{\"jid\":\"120363000000000001@g.us\",\"action\":\"add\",\"participants\":[\"440000000001\"]}"
+        let r = handle_http_request(.Post, "/api/group/participants", "", "127.0.0.1:8080", "Bearer secret-test-token-1234567890", body, test_now_ns(), test_cfg(), TypingStore.new())
+        assert r.status == 200u16
+        assert res_body(r).contains("\"ok\":false") && res_body(r).contains("403")
+    }
+    std.sync.Shared.release_mutex(move engine_state)
 }

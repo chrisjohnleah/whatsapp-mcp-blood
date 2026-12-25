@@ -182,6 +182,40 @@ class Guards(unittest.TestCase):
         [refused] = self.call(edit, serve)
         self.assertNotEqual(allowed, refused)
 
+    def test_serve_mode_saves_what_it_sends(self):
+        [sent] = self.call(CHANGES[:1], ("serve", "--offline"))
+        self.assertIn("Message sent", sent)
+        db = sqlite3.connect(self.env["WHATSAPP_DB_PATH"])
+        self.addCleanup(db.close)
+        rows = db.execute("SELECT chat_jid, content, is_from_me FROM messages WHERE id != 'OWN1'").fetchall()
+        self.assertEqual(rows, [(GROUP, "text", 1)])
+
+    def test_serve_mode_saves_an_edit_and_a_delete(self):
+        # The offline engine sends no time back, so only the change itself is looked for.
+        for tool, arguments, query in [
+            ("edit_message", {"chat_jid": GROUP, "message_id": "OWN1", "new_text": "new"},
+             "content = 'new' AND edited_at IS NOT NULL"),
+            ("delete_message", {"chat_jid": GROUP, "message_id": "OWN1"}, "deleted_at IS NOT NULL"),
+        ]:
+            self.call([(tool, arguments)], ("serve", "--offline"), WA_ALLOW_OWN_MESSAGE_CHANGES="1")
+            db = sqlite3.connect(self.env["WHATSAPP_DB_PATH"])
+            found = db.execute(f"SELECT 1 FROM messages WHERE id = 'OWN1' AND {query}").fetchall()
+            db.close()
+            self.assertEqual(found, [(1,)], tool)
+
+    def test_serve_mode_fills_a_file_replys_quote(self):
+        db = sqlite3.connect(self.env["WHATSAPP_DB_PATH"])
+        self.addCleanup(db.close)
+        with db:
+            db.execute("INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me) "
+                       "VALUES ('IN1', ?, ?, 'their words', '2026-12-25 10:00:00+00:00', 0)", (GROUP, ONE[0]))
+        log = os.path.join(self.tmp, "sends.jsonl")
+        # A file must exist to be sent, so the one made above is used.
+        reply = {"recipient": GROUP, "media_path": os.path.join(MEDIA, "pic.jpg"), "quoted_message_id": "IN1"}
+        self.call([("send_file", reply)], ("serve", "--offline"), WA_MOCK_SEND_LOG=log)
+        with open(log) as f:
+            self.assertEqual(json.loads(f.read())["quoted_content"], "their words")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

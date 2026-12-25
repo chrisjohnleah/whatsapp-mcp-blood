@@ -54,6 +54,13 @@ pub fn save_event(mut s: Store, event_json: str) needs { std.sys.Fs, std.sys.Std
     }
 }
 
+/// Holds an event without trying the database first: quicker, for a bridge that must stop now.
+pub fn hold_event(mut s: Store, event_json: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if !append_line(pending_path(s.db_path), event_json) {
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: EVENT LOST: ${pending_path(s.db_path)} cannot be written")
+    }
+}
+
 /// Saving an event twice is harmless, so a replay that stops half way simply starts over.
 /// Stops at the first error that another try might get past, and returns it.
 priv fn replay_events(mut s: Store, text: str) -> Option<StoreError> needs { std.sys.Fs, std.sys.Stdio } {

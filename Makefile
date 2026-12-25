@@ -10,7 +10,8 @@ all: engine build
 engine:
 	cd $(ENGINE_DIR) && bash build.sh
 
-$(ENGINE_LIB):
+# Without these prerequisites `make build` relinks an old archive and leaves engine changes out.
+$(ENGINE_LIB): $(wildcard $(ENGINE_DIR)/*.go) $(ENGINE_DIR)/go.mod $(ENGINE_DIR)/go.sum $(ENGINE_DIR)/build.sh
 	cd $(ENGINE_DIR) && bash build.sh
 
 build: $(ENGINE_LIB)
@@ -25,6 +26,8 @@ process-test: $(ENGINE_LIB)
 	WA_SEND_DISABLED=1 python3 tests/multiprocess_test.py
 	python3 -B tests/mcp_guards_test.py
 	python3 -B tests/mcp_parity_test.py
+	python3 -B tests/repair_chat_names_test.py
+	python3 -B tests/convert_message_times_test.py
 
 check:
 	$(BLOOD) check

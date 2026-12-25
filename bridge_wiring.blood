@@ -200,11 +200,13 @@ pub layer LiveStore(
         }
     }
 
-    fn mark_chat_read(chat_jid: str, timestamp: str) {
+    fn mark_chat_read(chat_jid: str, message_ids_json: str, timestamp: str) {
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_str("type", "receipt")
         w.field_str("chat_jid", chat_jid)
+        w.key("message_ids")
+        w.raw(message_ids_json) catch { std.json.Bad { .. } => w.null() }
         w.field_bool("is_self_read", true)
         w.field_str("timestamp", timestamp)
         w.end_object()
@@ -253,6 +255,17 @@ pub layer LiveStore(
         w.field_bool("is_revoke", true)
         w.field_str("revoke_target_id", message_id)
         w.field_str("timestamp", deleted_at)
+        w.end_object()
+        save_locked(store, w.finish())
+    }
+
+    fn record_media_url(message_id: str, chat_jid: str, url: str) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("type", "media_url")
+        w.field_str("id", message_id)
+        w.field_str("chat_jid", chat_jid)
+        w.field_str("url", url)
         w.end_object()
         save_locked(store, w.finish())
     }
@@ -345,6 +358,7 @@ pub layer LiveStore(
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_str("sender", meta.sender)
+        w.field_str("content", meta.content)
         w.field_bool("is_from_me", meta.is_from_me)
         w.end_object()
         Option.Some(w.finish())
@@ -464,6 +478,31 @@ priv fn http_bridge_request(
     try http.Client.execute(authed)
 }
 
+/// False only when the request cannot have got to the bridge.
+priv fn may_have_reached_bridge(e: http.ClientError) -> bool {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } | .Dns { .. } | .Tls { .. } | .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure => false,
+            .Timeout { phase } => match phase {
+                .Connect => false,
+                _ => true,
+            },
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+/// The wording callers already look for before they send anything a second time.
+priv fn delivery_unknown(why: str) -> EngineResponse {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("success", false)
+    w.field_str("message", "Delivery unknown: the bridge stopped answering, so the message may have been sent. Check the chat before sending it again ($why)")
+    w.end_object()
+    EngineResponse { ok: false, body: w.finish() }
+}
+
 /// `EngineBackend` layer forwarding actions to a running bridge over localhost HTTP.
 pub layer HttpBridgeEngine(
     api_url: str,
@@ -514,7 +553,11 @@ pub layer HttpBridgeEngine(
                 }
                 bridge_reply(resp.status, body)
             },
-            .Err(e) => unreached(requests_error(url, e)),
+            .Err(e) => if action == "send" && may_have_reached_bridge(e) {
+                delivery_unknown(e.describe())
+            } else {
+                unreached(requests_error(url, e))
+            },
         }
     }
 
@@ -807,6 +850,13 @@ priv fn notify_message_event(
     let _ = dispatch_message_webhook(wh_cfg, payload)
 }
 
+priv fn name_group(mut s: Store, chat_jid: str, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
+    let subject = c.str_or("chat_name", "") catch { std.json.Bad { .. } => "" }
+    if is_group_jid(chat_jid) && !subject.is_empty() {
+        s.name_group_if_unnamed(chat_jid, subject)?
+    }
+}
+
 priv fn apply_message(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
     let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
     if chat_jid.is_empty() {
@@ -829,24 +879,51 @@ priv fn apply_message(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fai
     if is_edit {
         let target_id = c.str_or("edit_target_id", "") catch { std.json.Bad { .. } => "" }
         let edit_text = c.str_or("edit_text", "") catch { std.json.Bad { .. } => "" }
-        if !target_id.is_empty() {
+        // As Go: an edit with no new text never blanks the message.
+        if !target_id.is_empty() && !edit_text.is_empty() {
             let _ = s.update_message_edit(target_id, chat_jid, edit_text, ts, is_from_me, sender)?
         }
         return
     }
 
+    let push_name = c.str_or("push_name", "") catch { std.json.Bad { .. } => "" }
+    let chat_name = if is_group_jid(chat_jid) {
+        ""
+    } else {
+        s.dm_name_to_store(chat_jid, if is_from_me { "" } else { push_name })?
+    }
+
+    // As Go: a reaction is kept as its own row, the emoji as content ("" means removed) and the
+    // message it is on in `filename`. It names the chat without moving it: not a new message.
     if c.bool_or("is_reaction", false) catch { std.json.Bad { .. } => false } {
+        let target_id = c.str_or("reaction_target_id", "") catch { std.json.Bad { .. } => "" }
+        if !target_id.is_empty() {
+            let reaction = build_msg_input_from_cursor(c)
+            reaction.content = c.str_or("reaction_emoji", "") catch { std.json.Bad { .. } => "" }
+            reaction.media_type = "reaction"
+            reaction.filename = target_id
+            reaction.quoted_message_id = ""
+            s.store_chat(chat_jid, chat_name, "")?
+            name_group(mut s, chat_jid, c)?
+            s.store_message(reaction)?
+        }
         return
     }
 
-    let push_name = c.str_or("push_name", "") catch { std.json.Bad { .. } => "" }
-    let chat_name = if !is_group_jid(chat_jid) && !is_from_me { push_name } else { "" }
     let input = build_msg_input_from_cursor(c)
+    // Protocol traffic carries nothing to show and must not move the chat up or mark it unread.
+    if input.content.is_empty() && input.media_type.is_empty() {
+        return
+    }
     s.store_chat(chat_jid, chat_name, ts)?
+    name_group(mut s, chat_jid, c)?
     s.store_message(input)?
 }
 
 priv fn apply_history_sync(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
+    // One refused message must not lose the ones after it: carry on, and report it at the end,
+    // which sets the event aside. Anything a retry might get past (a lock) stops here.
+    let refused: Option<StoreError> = .None
     if (c.opt_field("chats") catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(chats) {
         if (chats.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
             loop {
@@ -855,7 +932,20 @@ priv fn apply_history_sync(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs 
                 let jid = ch.str_or("jid", "") catch { std.json.Bad { .. } => "" }
                 let name = ch.str_or("name", "") catch { std.json.Bad { .. } => "" }
                 if !jid.is_empty() {
-                    s.store_chat(jid, name, "")?
+                    // A name already chosen or in the address book wins over the conversation's.
+                    let kept = if !is_group_jid(jid) {
+                        s.dm_name_to_store(jid, name)?
+                    } else if s.chat_needs_name(jid)? {
+                        name
+                    } else {
+                        ""
+                    }
+                    s.store_chat(jid, kept, "")?
+                    // Set by the engine when WhatsApp reports nothing unread.
+                    let read_up_to = ch.str_or("read_up_to", "") catch { std.json.Bad { .. } => "" }
+                    if !read_up_to.is_empty() {
+                        s.update_chat_last_read(jid, read_up_to)?
+                    }
                 }
             }
         }
@@ -866,12 +956,23 @@ priv fn apply_history_sync(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs 
                 let next = msgs.next_elem() catch { std.json.Bad { .. } => break }
                 let .Some(mc) = next else { break }
                 let input = build_msg_input_from_cursor(mc)
-                if !input.chat_jid.is_empty() && !input.id.is_empty() {
-                    s.store_chat(input.chat_jid, "", input.timestamp)?
-                    s.store_message(input)?
+                if !input.chat_jid.is_empty() && !input.id.is_empty() && !(input.content.is_empty() && input.media_type.is_empty()) {
+                    let saved = try {
+                        s.store_chat(input.chat_jid, "", input.timestamp)?
+                        s.store_message(input)?
+                    }
+                    if saved is .Err(e) {
+                        if !(e is .Rejected) {
+                            fail e
+                        }
+                        refused = .Some(e)
+                    }
                 }
             }
         }
+    }
+    if refused is .Some(e) {
+        fail e
     }
 }
 
@@ -885,35 +986,47 @@ priv fn apply_receipt(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fai
     if chat_jid.is_empty() {
         return
     }
-    for id in ids {
-        s.store_receipt(chat_jid, sender, kind, id, ts)?
+    // whatsmeow's "delivered" type is the empty string. As Go: only other people's delivered,
+    // read and played receipts are kept.
+    let named = if kind.is_empty() { "delivered" } else { kind }
+    let is_from_me = c.bool_or("is_from_me", false) catch { std.json.Bad { .. } => false }
+    if !is_self_read && !is_from_me && (named == "delivered" || named == "read" || named == "played") {
+        for id in ids {
+            s.store_receipt(chat_jid, sender, named, id, ts)?
+        }
     }
-    if is_self_read && !ts.is_empty() {
-        s.update_chat_last_read(chat_jid, ts)?
+    if is_self_read {
+        // As Go: read up to the newest message named, not up to now, or one that arrived since
+        // would look read.
+        let read_at = s.newest_message_time(chat_jid, cursor_str_array(c, "message_ids").view_of())? ?? ts
+        if !read_at.is_empty() {
+            s.update_chat_last_read(chat_jid, read_at)?
+        }
     }
 }
 
-priv fn ingest_typing_event(
-    c: std.json.Cursor,
-    typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
-    wh_cfg: WebhookConfig,
-    now_ns: i64,
-) needs { http.Client } {
+/// True when the typing state changed, which is what the webhook reports.
+priv fn keep_typing_event(c: std.json.Cursor, typing: std.sync.Shared<std.sync.Mutex<TypingStore>>, now_ns: i64) -> bool {
     let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
     let sender_jid = c.str_or("sender_jid", "") catch { std.json.Bad { .. } => "" }
     let is_typing = c.bool_or("is_typing", false) catch { std.json.Bad { .. } => false }
     let media = c.str_or("media", "") catch { std.json.Bad { .. } => "" }
     if chat_jid.is_empty() || sender_jid.is_empty() {
-        return
+        return false
     }
-    let changed = typing.with_mutex { mut ts =>
+    typing.with_mutex { mut ts =>
         ts.cleanup(now_ns)
         ts.update(chat_jid, sender_jid, is_typing, media, now_ns)
     }
-    if changed {
-        let payload = build_typing_webhook(chat_jid, sender_jid, is_typing, media, now_ns / 1_000_000_000)
-        let _ = dispatch_typing_webhook(wh_cfg, payload)
-    }
+}
+
+priv fn notify_typing_event(c: std.json.Cursor, wh_cfg: WebhookConfig, now_ns: i64) needs { http.Client } {
+    let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
+    let sender_jid = c.str_or("sender_jid", "") catch { std.json.Bad { .. } => "" }
+    let is_typing = c.bool_or("is_typing", false) catch { std.json.Bad { .. } => false }
+    let media = c.str_or("media", "") catch { std.json.Bad { .. } => "" }
+    let payload = build_typing_webhook(chat_jid, sender_jid, is_typing, media, now_ns / 1_000_000_000)
+    let _ = dispatch_typing_webhook(wh_cfg, payload)
 }
 
 priv fn apply_call(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
@@ -969,6 +1082,11 @@ pub fn apply_event(mut s: Store, event_json: str) needs { std.sys.Fs } fails { S
         "receipt" => apply_receipt(mut s, c)?,
         "call" => apply_call(mut s, c)?,
         "group_info" => apply_group_info(mut s, c)?,
+        "media_url" => s.update_media_url(
+            c.str_or("id", "") catch { std.json.Bad { .. } => "" },
+            c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" },
+            c.str_or("url", "") catch { std.json.Bad { .. } => "" },
+        )?,
         _ => (),
     }
 }
@@ -977,7 +1095,48 @@ priv fn save_locked(store: std.sync.Shared<std.sync.Mutex<Store>>, event_json: s
     store.with_mutex { mut s => save_event(mut s, event_json) }
 }
 
-/// Processes a single normalized JSON event from `wa_engine_poll_event`.
+/// The store half of one engine event. True when the webhook should hear of it.
+priv fn keep_engine_event(
+    event_json: str,
+    store: std.sync.Shared<std.sync.Mutex<Store>>,
+    typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
+    now_ns: i64,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if event_json.trim().is_empty() {
+        return false
+    }
+    let c = std.json.Cursor.new(std.bytes.of_str(event_json))
+    let ev_type = c.str_or("type", "") catch {
+        std.json.Bad { .. } => return false,
+    }
+    match ev_type {
+        "message" => {
+            save_locked(store, event_json)
+            true
+        },
+        "history_sync" | "receipt" | "call" | "group_info" => {
+            save_locked(store, event_json)
+            false
+        },
+        "typing" => keep_typing_event(c, typing, now_ns),
+        _ => false,
+    }
+}
+
+/// The webhook half, for an event `keep_engine_event` answered true for.
+priv fn post_engine_event(event_json: str, wh_cfg: WebhookConfig, forward_self: bool, now_ns: i64) needs { http.Client } {
+    let c = std.json.Cursor.new(std.bytes.of_str(event_json))
+    let ev_type = c.str_or("type", "") catch {
+        std.json.Bad { .. } => return,
+    }
+    match ev_type {
+        "message" => notify_message_event(c, wh_cfg, forward_self),
+        "typing" => notify_typing_event(c, wh_cfg, now_ns),
+        _ => (),
+    }
+}
+
+/// Processes a single normalized JSON event from `wa_engine_poll_event`, webhook included.
 pub fn ingest_engine_event(
     event_json: str,
     store: std.sync.Shared<std.sync.Mutex<Store>>,
@@ -986,45 +1145,98 @@ pub fn ingest_engine_event(
     forward_self: bool,
     now_ns: i64,
 ) needs { std.sys.Fs, std.sys.Stdio, http.Client } {
-    if event_json.trim().is_empty() {
-        return
-    }
-    let c = std.json.Cursor.new(std.bytes.of_str(event_json))
-    let ev_type = c.str_or("type", "") catch {
-        std.json.Bad { .. } => return,
-    }
-    match ev_type {
-        "message" => {
-            save_locked(store, event_json)
-            notify_message_event(c, wh_cfg, forward_self)
-        },
-        "history_sync" | "receipt" | "call" | "group_info" => save_locked(store, event_json),
-        "typing" => ingest_typing_event(c, typing, wh_cfg, now_ns),
-        _ => (),
+    if keep_engine_event(event_json, store, typing, now_ns) {
+        post_engine_event(event_json, wh_cfg, forward_self, now_ns)
     }
 }
 
-/// Continuously polls `EngineBackend.poll_event` and ingests events until `stop` becomes true.
+/// Webhooks waiting to be posted. Past this, new ones are dropped; the rows are already saved.
+const WEBHOOK_QUEUE: u64 = 1000
+/// How long a stopping bridge goes on posting what is queued.
+const WEBHOOK_STOP_NS: u64 = 3_000_000_000
+
+/// Posts queued webhooks beside the event path, so a slow or hanging receiver holds nothing up.
+priv fn post_webhooks(queued: std.sync.Channel<str>, wh_cfg: WebhookConfig, forward_self: bool) needs { std.sys.Stdio, std.sys.Clock, http.Client } {
+    let give_up: u64 = 0
+    let unsent: u64 = 0
+    loop {
+        let ev = queued.recv() catch { std.sync.ChannelClosed { .. } => break }
+        if queued.is_closed() {
+            if give_up == 0 {
+                give_up = std.perf.now_ns() + WEBHOOK_STOP_NS
+            }
+            if std.perf.now_ns() >= give_up {
+                unsent += 1
+                continue
+            }
+        }
+        post_engine_event(ev, wh_cfg, forward_self, std.sys.Clock.wall().ns)
+    }
+    if unsent > 0 {
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: stopping with $unsent webhooks not posted (the messages are saved)")
+    }
+}
+
+/// How long a stopping bridge saves queued events to the database before writing the rest to
+/// the pending file. launchd kills it 20s after asking it to stop.
+const STOP_SAVE_NS: u64 = 5_000_000_000
+
+priv fn take_event(
+    ev: str,
+    store: std.sync.Shared<std.sync.Mutex<Store>>,
+    typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
+    queued: std.sync.Channel<str>,
+    post: bool,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if keep_engine_event(ev, store, typing, std.sys.Clock.wall().ns) && post && queued.try_send(ev.clone()) is .Err(_) {
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: webhook queue full, a webhook was dropped (the message is saved)")
+    }
+}
+
+/// Continuously polls `EngineBackend.poll_event` and ingests events until `stop` becomes true,
+/// then disconnects and saves what is still queued.
 pub fn run_event_loop(
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     store: std.sync.Shared<std.sync.Mutex<Store>>,
     typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
     wh_cfg: WebhookConfig,
     forward_self: bool,
-) needs { EngineBackend, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
-    // Zero, so events held by an earlier run are saved straight away.
-    let next_flush: u64 = 0
-    loop {
-        if (stop.with { a => a.load(std.sync.Ordering.Acquire) }) {
-            break
+) needs { EngineBackend, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, http.Client } {
+    let queued = std.sync.Channel.new<str>(WEBHOOK_QUEUE)
+    let post = wh_cfg.enabled
+    scope {
+        let poster = fork { post_webhooks(queued, wh_cfg, forward_self) }
+        // Zero, so events held by an earlier run are saved straight away.
+        let next_flush: u64 = 0
+        loop {
+            if (stop.with { a => a.load(std.sync.Ordering.Acquire) }) {
+                break
+            }
+            if std.perf.now_ns() >= next_flush {
+                let healthy = store.with_mutex { mut s => flush_pending(mut s) }
+                next_flush = std.perf.now_ns() + if healthy { 1_000_000_000 } else { 5_000_000_000 }
+            }
+            if EngineBackend.poll_event(250) is .Some(ev) {
+                take_event(ev, store, typing, queued, post)
+            }
         }
-        if std.perf.now_ns() >= next_flush {
-            let healthy = store.with_mutex { mut s => flush_pending(mut s) }
-            next_flush = std.perf.now_ns() + if healthy { 1_000_000_000 } else { 5_000_000_000 }
+        // WhatsApp was told we have everything in the engine's queue, so it must not die with us.
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: stopping, saving queued events")
+        let _ = EngineBackend.call("disconnect", "{}")
+        let db_until = std.perf.now_ns() + STOP_SAVE_NS
+        let saved: u64 = 0
+        loop {
+            let .Some(ev) = EngineBackend.poll_event(200) else { break }
+            saved += 1
+            if std.perf.now_ns() < db_until {
+                take_event(ev, store, typing, queued, post)
+            } else {
+                store.with_mutex { mut s => hold_event(mut s, ev) }
+            }
         }
-        if EngineBackend.poll_event(250) is .Some(ev) {
-            let now_ns = std.sys.Clock.wall().ns
-            ingest_engine_event(ev, store, typing, wh_cfg, forward_self, now_ns)
-        }
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: saved $saved queued events")
+        queued.close()
+        poster.join_ok()
     }
+    queued.release()
 }

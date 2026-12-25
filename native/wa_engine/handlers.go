@@ -303,26 +303,35 @@ func extractTextContent(msg *waProto.Message) string {
 	return ""
 }
 
+// formatContactContent is a shared card as searchable text: the name and every phone number. The
+// card is the only copy there is. "" when it has neither.
 func formatContactContent(displayName, vcard string) string {
-	var phones []string
-	for _, line := range strings.Split(strings.ReplaceAll(vcard, "\r\n", "\n"), "\n") {
-		upper := strings.ToUpper(line)
-		if strings.HasPrefix(upper, "TEL") {
-			if idx := strings.IndexByte(line, ':'); idx >= 0 {
-				num := strings.TrimSpace(line[idx+1:])
-				if num != "" {
-					phones = append(phones, num)
-				}
-			}
-		}
-	}
-	if displayName == "" && len(phones) == 0 {
-		return ""
-	}
+	phones := extractVCardPhones(vcard)
 	if len(phones) > 0 {
 		return fmt.Sprintf("%s (%s)", displayName, strings.Join(phones, ", "))
 	}
 	return displayName
+}
+
+// extractVCardPhones returns every TEL value. iPhone cards group properties ("item1.TEL"), long
+// lines are folded, and some values are "tel:+44..." URIs.
+func extractVCardPhones(vcard string) []string {
+	var phones []string
+	vcard = strings.NewReplacer("\r\n ", "", "\r\n\t", "", "\n ", "", "\n\t", "").Replace(vcard)
+	for _, line := range strings.Split(vcard, "\n") {
+		line = strings.TrimSpace(line)
+		prop := line
+		if i := strings.IndexAny(prop, ";:"); i != -1 {
+			prop = prop[:i]
+		}
+		prop = prop[strings.LastIndex(prop, ".")+1:]
+		if i := strings.LastIndex(line, ":"); i != -1 && strings.EqualFold(prop, "TEL") {
+			if phone := strings.TrimSpace(line[i+1:]); phone != "" {
+				phones = append(phones, phone)
+			}
+		}
+	}
+	return phones
 }
 
 func extractQuotedMessageInfo(msg *waProto.Message) (quotedMessageID, quotedSender, quotedContent string) {
@@ -342,6 +351,10 @@ func extractQuotedMessageInfo(msg *waProto.Message) (quotedMessageID, quotedSend
 		ctx = msg.GetDocumentMessage().GetContextInfo()
 	case msg.GetAudioMessage() != nil:
 		ctx = msg.GetAudioMessage().GetContextInfo()
+	case msg.GetContactMessage() != nil:
+		ctx = msg.GetContactMessage().GetContextInfo()
+	case msg.GetContactsArrayMessage() != nil:
+		ctx = msg.GetContactsArrayMessage().GetContextInfo()
 	case msg.GetStickerMessage() != nil:
 		ctx = msg.GetStickerMessage().GetContextInfo()
 	}
@@ -369,6 +382,10 @@ func extractMentionedJIDs(msg *waProto.Message) []string {
 		ctx = msg.GetDocumentMessage().GetContextInfo()
 	case msg.GetAudioMessage() != nil:
 		ctx = msg.GetAudioMessage().GetContextInfo()
+	case msg.GetContactMessage() != nil:
+		ctx = msg.GetContactMessage().GetContextInfo()
+	case msg.GetContactsArrayMessage() != nil:
+		ctx = msg.GetContactsArrayMessage().GetContextInfo()
 	}
 	if ctx == nil {
 		return nil
@@ -573,7 +590,7 @@ func (e *Engine) handleSend(payload string) string {
 		applyEphemeral(msg, req.EphemeralExpiration, req.EphemeralSettingTimestamp)
 	}
 
-	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
+	resp, err := e.sendMessage(client, recipientJID, msg)
 	if err != nil {
 		return marshalJSON(map[string]any{"success": false, "message": sendFailureMessage(err)})
 	}
@@ -714,7 +731,7 @@ func (e *Engine) handleReact(payload string) string {
 	sent := 0
 	for _, participant := range targets {
 		msg := client.BuildReaction(chatJID, participant, req.MessageID, *req.Emoji)
-		if _, err := client.SendMessage(context.Background(), chatJID, msg); err != nil {
+		if _, err := e.sendMessage(client, chatJID, msg); err != nil {
 			lastErr = err
 			continue
 		}
@@ -752,14 +769,20 @@ func (e *Engine) handleDownload(payload string) string {
 		return marshalJSON(map[string]any{"success": false, "message": "message_id, chat_jid, and media_type are required"})
 	}
 	ts := parseAnyTime(req.Timestamp)
-	chatDir, localPath, filename, err := mediaDownloadStorePaths(e.cfg.StoreDir, req.ChatJID, req.MediaType, req.MessageID, req.Filename, ts)
+	chatDir, localPath, filename, err := mediaDownloadStorePaths(e.cfg.StoreDir, req.ChatJID, req.MediaType, req.MessageID, ts)
 	if err != nil {
 		return marshalJSON(map[string]any{"success": false, "message": err.Error()})
 	}
 	if err := os.MkdirAll(chatDir, 0o700); err != nil {
 		return marshalJSON(map[string]any{"success": false, "message": "failed to create chat directory: " + err.Error()})
 	}
-	if _, err := os.Stat(localPath); err == nil {
+	_, statErr := os.Stat(localPath)
+	if statErr != nil {
+		if path, name, ok := savedUnderSenderName(chatDir, req.Filename, req.FileSHA256); ok {
+			localPath, filename, statErr = path, name, nil
+		}
+	}
+	if statErr == nil {
 		return marshalJSON(map[string]any{
 			"success":    true,
 			"message":    "Media already downloaded",
@@ -820,7 +843,8 @@ func (e *Engine) handleDownload(payload string) string {
 		},
 	)
 	if err != nil {
-		return marshalJSON(map[string]any{"success": false, "message": "failed to download media: " + err.Error()})
+		// A renewed link is kept even when the download then fails, as the old bridge did.
+		return marshalJSON(map[string]any{"success": false, "message": "failed to download media: " + err.Error(), "refreshed_url": refreshedURL})
 	}
 	if err := os.WriteFile(localPath, data, 0o600); err != nil {
 		return marshalJSON(map[string]any{"success": false, "message": "failed to save media file: " + err.Error()})
@@ -909,7 +933,9 @@ func (e *Engine) handleHistory(payload string) string {
 	if msg == nil {
 		return marshalJSON(map[string]any{"success": false, "message": "Failed to build history sync request"})
 	}
-	if _, err := client.SendPeerMessage(context.Background(), msg); err != nil {
+	if _, err := e.boundedSend(func(ctx context.Context) (whatsmeow.SendResponse, error) {
+		return client.SendPeerMessage(ctx, msg)
+	}); err != nil {
 		return marshalJSON(map[string]any{"success": false, "message": "Failed to send history request: " + err.Error()})
 	}
 	return marshalJSON(map[string]any{
@@ -946,7 +972,7 @@ func (e *Engine) handleEdit(payload string) string {
 		}
 	}
 	msg := client.BuildEdit(target, req.MessageID, &waProto.Message{Conversation: proto.String(req.Text)})
-	resp, err := client.SendMessage(context.Background(), target, msg)
+	resp, err := e.sendMessage(client, target, msg)
 	if err != nil {
 		return marshalJSON(map[string]any{"error": err.Error()})
 	}
@@ -981,7 +1007,7 @@ func (e *Engine) handleRevoke(payload string) string {
 		}
 	}
 	msg := client.BuildRevoke(target, types.EmptyJID, req.MessageID)
-	resp, err := client.SendMessage(context.Background(), target, msg)
+	resp, err := e.sendMessage(client, target, msg)
 	if err != nil {
 		return marshalJSON(map[string]any{"error": err.Error()})
 	}
@@ -1223,6 +1249,25 @@ func (e *Engine) handleResolvePN(payload string) string {
 	return marshalJSON(map[string]any{"ok": true, "lid": req.LID, "pn": pnStr, "resolved": pn.String()})
 }
 
+// sendLimit starts when it is this send's turn. whatsmeow waits 75s for the server's answer
+// and, if the socket dropped first, waits for the resend's answer with no limit at all while
+// holding the lock every other send needs.
+var sendLimit = 90 * time.Second
+
+func (e *Engine) boundedSend(run func(context.Context) (whatsmeow.SendResponse, error)) (whatsmeow.SendResponse, error) {
+	e.sendMu.Lock()
+	defer e.sendMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), sendLimit)
+	defer cancel()
+	return run(ctx)
+}
+
+func (e *Engine) sendMessage(client *whatsmeow.Client, to types.JID, msg *waProto.Message) (whatsmeow.SendResponse, error) {
+	return e.boundedSend(func(ctx context.Context) (whatsmeow.SendResponse, error) {
+		return client.SendMessage(ctx, to, msg)
+	})
+}
+
 // sendFailureMessage says when a failed send may still have reached the recipient, so that
 // the caller looks before sending it a second time.
 func sendFailureMessage(err error) string {
@@ -1230,7 +1275,8 @@ func sendFailureMessage(err error) string {
 	// An unwrapped ErrIQTimedOut is the retry of a frame already sent; lookups made before
 	// sending wrap it.
 	if errors.Is(err, whatsmeow.ErrMessageTimedOut) || err == whatsmeow.ErrIQTimedOut ||
-		(errors.As(err, &gone) && gone.Action == "message send") {
+		errors.Is(err, context.DeadlineExceeded) || // our own limit: it may be out already
+		(errors.As(err, &gone) && strings.HasPrefix(gone.Action, "message send")) { // or "(retry)"
 		return "Delivery unknown: WhatsApp did not confirm the message, but it may have arrived. " +
 			"Check the chat before sending it again (" + err.Error() + ")"
 	}
