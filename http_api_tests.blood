@@ -563,3 +563,21 @@ test "a send takes nulls, refuses a file as 403 and keeps media keys out of its 
     }
     std.sync.Shared.release_mutex(move engine_state)
 }
+
+test "a socket that dropped under a request is 503, not a fault" {
+    let engine_state = std.sync.Shared.new_mutex(MockEngineState.new())
+    engine_state.with_mutex { mut st =>
+        st.canned.insert("download", parse_engine_response("{\"success\":false,\"message\":\"WhatsApp client is not connected\"}"))
+        st.canned.insert("history", parse_engine_response("{\"success\":false,\"message\":\"Not connected to WhatsApp\"}"))
+    }
+    provide { MockEngine(engine_state), MockStore } {
+        for req in [
+            ("/api/download", "{\"message_id\":\"M1\",\"chat_jid\":\"440000000001@s.whatsapp.net\"}"),
+            ("/api/history", "{\"chat_jid\":\"440000000001@s.whatsapp.net\"}"),
+        ] {
+            let r = handle_http_request(.Post, req.0, "", "127.0.0.1:8080", "Bearer secret-test-token-1234567890", req.1, test_now_ns(), test_cfg(), TypingStore.new())
+            assert r.status == 503u16
+        }
+    }
+    std.sync.Shared.release_mutex(move engine_state)
+}

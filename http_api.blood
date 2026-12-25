@@ -446,6 +446,11 @@ priv fn json_status(status: u16, success: bool, msg: str) -> http.Response {
     }))
 }
 
+/// The engine checks the socket itself, after our own check passed: that is 503, not a fault.
+priv fn refusal_status(msg: str) -> u16 {
+    if msg.contains("ot connected") { 503u16 } else { 500u16 }
+}
+
 priv fn json_error(status: u16, msg: str) -> http.Response {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -785,7 +790,8 @@ priv fn handle_download(body: str) -> http.Response needs { EngineBackend, Store
     }
     let resp = download_media(req)
     if !resp.ok {
-        return json_status(500u16, false, "Failed to download media: ${engine_error_message(resp)}")
+        let why = engine_error_message(resp)
+        return json_status(refusal_status(why), false, "Failed to download media: $why")
     }
     json_response(200u16, resp.body)
 }
@@ -861,7 +867,8 @@ priv fn handle_history(body: str) -> http.Response needs { EngineBackend, StoreB
     w.end_object()
     let resp = EngineBackend.call("history", w.finish())
     if !resp.ok {
-        return json_status(500u16, false, engine_error_message(resp))
+        let why = engine_error_message(resp)
+        return json_status(refusal_status(why), false, why)
     }
     json_response(200u16, resp.body)
 }
@@ -1044,7 +1051,8 @@ priv fn handle_group_create(body: str) -> http.Response needs { EngineBackend } 
     }
     let resp = EngineBackend.call("group_create", std.json.encode(req))
     if !resp.ok {
-        return json_error(500u16, engine_error_message(resp))
+        let why = engine_error_message(resp)
+        return json_error(refusal_status(why), why)
     }
     json_response(200u16, resp.body)
 }
@@ -1069,7 +1077,8 @@ priv fn handle_group_participants(body: str) -> http.Response needs { EngineBack
     let resp = EngineBackend.call("group_participants", std.json.encode(req))
     // Someone refused is still an answer: 200 with ok:false and each person's result.
     if !resp.ok && !resp.body.contains("\"results\":") {
-        return json_error(500u16, engine_error_message(resp))
+        let why = engine_error_message(resp)
+        return json_error(refusal_status(why), why)
     }
     json_response(200u16, resp.body)
 }
@@ -1093,7 +1102,8 @@ priv fn handle_group_name(body: str) -> http.Response needs { EngineBackend } {
     }
     let resp = EngineBackend.call("group_name", std.json.encode(req))
     if !resp.ok {
-        return json_error(500u16, engine_error_message(resp))
+        let why = engine_error_message(resp)
+        return json_error(refusal_status(why), why)
     }
     json_response(200u16, resp.body)
 }
