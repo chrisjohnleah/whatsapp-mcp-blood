@@ -69,7 +69,41 @@ priv fn release_store(move s: std.sync.Shared<std.sync.Mutex<Store>>) needs { st
     }
 }
 
+/// Runs `f` holding the store's bridge lock. Two processes on one WhatsApp session knock each
+/// other off it, so a second one must stop here, before it touches the store or connects. The
+/// same file and `flock` as the Go bridge, so the two also keep each other out.
+priv fn under_bridge_lock(cfg: Config, f: || -> u8 from { f }) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = store_dir_for_db(cfg.whatsmeow_db_path)
+    let lock = "${dir}/.bridge.lock"
+    // Already there, usually. If it truly cannot be made, the lock fails and says why.
+    let _: Option<()> = try { std.sys.Fs.create_dir(dir)? }
+    try {
+        std.sys.Fs.with_lock(lock, .ExclusiveNonBlocking, f)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("whatsapp-mcp-blood: not starting, another bridge already holds $lock (or it cannot be locked): ${std.text.show(e)}")
+            1u8
+        },
+    }
+}
+
+/// An older build takes no lock but does hold its port: look before connecting.
+priv fn port_is_free(port: u16) -> bool needs { std.sys.Net } {
+    try {
+        let (server, handle) = http.BoundServer.bind(move http.ServerConfig { addr: http.LOOPBACK, port })?
+        handle.release()
+        server.close()
+        true
+    } catch {
+        _ => false,
+    }
+}
+
 priv fn run_bridge_mode(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, WaEngineC } {
+    under_bridge_lock(cfg) { => run_bridge_locked(cfg, offline) }
+}
+
+priv fn run_bridge_locked(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, WaEngineC } {
     let token_res = load_or_create_bridge_token(cfg.bridge_token, cfg.whatsmeow_db_path) catch {
         e => {
             std.sys.Stdio.eprintln("whatsapp-mcp-blood: failed to load bridge token: ${std.text.show(e)}")
@@ -94,7 +128,15 @@ priv fn run_bridge_mode(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, 
     }
 
     let note = if offline { " (offline mock)" } else { "" }
-    if !offline {
+    if !port_is_free(cfg.bridge_port) {
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: not starting, port ${cfg.bridge_port} is in use. Is a bridge already running?")
+        std.sync.Shared.release_mutex(move typing)
+        release_store(move store)
+        return 1u8
+    }
+    if offline {
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: engine started (offline mock)")
+    } else {
         let init_resp = native_engine_init(make_engine_init_config(cfg))
         if !init_resp.ok {
             std.sys.Stdio.eprintln("whatsapp-mcp-blood: wa_engine_init failed: ${engine_error_message(init_resp)}")
@@ -232,6 +274,10 @@ priv fn run_mcp_mode(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, htt
 }
 
 priv fn run_serve_mode(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, WaEngineC } {
+    under_bridge_lock(cfg) { => run_serve_locked(cfg, offline) }
+}
+
+priv fn run_serve_locked(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, WaEngineC } {
     let st = open_store_waiting(cfg.db_path, cfg.whatsmeow_db_path) catch {
         e => {
             std.sys.Stdio.eprintln("whatsapp-mcp-blood serve: failed to open store: ${std.text.show(e)}")

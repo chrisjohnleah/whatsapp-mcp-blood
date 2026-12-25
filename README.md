@@ -190,6 +190,12 @@ and saved, in order, once the database takes it. Rows the database can never tak
 `<WHATSAPP_DB_PATH>.failed`, which nothing deletes. Both hold message data and are created `0600`.
 The webhook does not wait for any of this.
 
+### One bridge per session
+
+`bridge` and `serve` hold `.bridge.lock` beside `whatsapp.db` while they run (the same lock the
+Go bridge takes), and `bridge` also checks its port is free before connecting. A second copy
+stops there: two on one session knock each other off WhatsApp.
+
 ## MCP Tools (24 Total: 22 Default + 2 Opt-In)
 
 **SQLite reads (10):**

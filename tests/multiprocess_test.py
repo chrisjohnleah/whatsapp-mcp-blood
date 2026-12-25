@@ -6,6 +6,7 @@
 The database lock is held by a separate process using real SQLite. Every path, port and
 token is a throwaway one, and the environment is built from scratch.
 """
+import fcntl
 import json
 import os
 import shutil
@@ -333,6 +334,33 @@ class VerySlowDownload(Base):
         result = json.loads(out.splitlines()[0])["result"]
         self.assertFalse(result.get("isError"), out)
         self.assertIn("Successfully downloaded", out)
+
+
+class OneBridge(Base):
+    """A second bridge on the same session would knock the first off WhatsApp."""
+
+    def refused(self, **env):
+        out = subprocess.run([BIN, "bridge", "--offline"], cwd=self.tmp, env=dict(self.env, **env),
+                             capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("engine started", out.stderr)
+        return out.stderr
+
+    def test_a_second_bridge_on_the_same_store_stops_before_connecting(self):
+        self.start()
+        self.assertIn("another bridge", self.refused(WHATSAPP_BRIDGE_PORT=str(free_port())))
+        self.api("GET", "/health")
+
+    def test_the_go_bridges_lock_is_honoured(self):
+        with open(os.path.join(self.tmp, "store", ".bridge.lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("another bridge", self.refused())
+
+    def test_a_taken_port_stops_it_before_connecting(self):
+        with socket.socket() as holder:
+            holder.bind(("127.0.0.1", self.port))
+            holder.listen()
+            self.assertIn("is in use", self.refused())
 
 
 if __name__ == "__main__":
