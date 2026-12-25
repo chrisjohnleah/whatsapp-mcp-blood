@@ -1036,7 +1036,7 @@ priv fn apply_call(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails 
         chat_jid,
         from_jid,
         timestamp: ts,
-        is_from_me: false,
+        is_from_me: c.bool_or("is_from_me", false) catch { std.json.Bad { .. } => false },
         call_type,
         is_group,
         result,

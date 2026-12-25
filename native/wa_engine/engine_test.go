@@ -692,3 +692,13 @@ func TestCallEventsNameTheCallerAsGoDid(t *testing.T) {
 		}
 	}
 }
+
+func TestARetriedMessageKeepsItsEarliestTime(t *testing.T) {
+	eng := &Engine{origTS: map[string]time.Time{}}
+	first := time.Unix(1766570400, 0)
+	eng.rememberOrigTS("R1", first)
+	eng.rememberOrigTS("R1", first.Add(time.Minute))
+	if got, _ := eng.takeOrigTS("R1"); !got.Equal(first) {
+		t.Fatalf("got %v, want %v", got, first)
+	}
+}

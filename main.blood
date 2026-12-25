@@ -8,6 +8,7 @@ priv fn usage_text() -> str {
 
     Usage:
       whatsapp-mcp-blood bridge [--offline]   Start REST API bridge (+ whatsmeow engine)
+          --full-history-pair                  When pairing afresh, ask for the whole history
       whatsapp-mcp-blood mcp [--offline]      Start MCP stdio server (reads SQLite, calls bridge HTTP)
       whatsapp-mcp-blood serve [--offline]    Unified single-binary MCP stdio + whatsmeow engine
       whatsapp-mcp-blood --version            Print version
@@ -59,7 +60,7 @@ priv fn make_engine_init_config(cfg: Config) -> EngineInitConfig {
         whatsapp_db_path: cfg.whatsmeow_db_path.clone(),
         store_dir: store_dir_for_db(cfg.whatsmeow_db_path),
         device_name: cfg.device_name.clone(),
-        full_history_pair: false,
+        full_history_pair: cfg.full_history_pair,
         auto_download_media: cfg.auto_download_media,
         media_roots: cfg.media_roots.clone(),
         private_files: [
@@ -414,6 +415,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
             },
             "bridge" => {
                 let cfg = load_config()
+                for a in args.view_of() {
+                    if a == "--full-history-pair" {
+                        cfg.full_history_pair = true
+                    }
+                }
                 let offline = offline_requested(args.view_of())
                 run_bridge_mode(cfg, offline)
             },

@@ -431,7 +431,10 @@ func (e *Engine) rememberOrigTS(id string, ts time.Time) {
 	if len(e.origTS) > 4096 {
 		e.origTS = make(map[string]time.Time)
 	}
-	e.origTS[id] = ts
+	// The earliest: a second failed delivery carries a later time than the send.
+	if was, ok := e.origTS[id]; !ok || ts.Before(was) {
+		e.origTS[id] = ts
+	}
 	e.origTSMu.Unlock()
 }
 
@@ -598,6 +601,9 @@ func (e *Engine) emitCallEvent(eventName string, meta types.BasicCallMeta, callT
 		"chat_jid":  chat.String(),
 		"from_jid":  creator.String(),
 		"is_group":  isGroup,
+	}
+	if c := e.client(); c != nil && c.Store != nil && c.Store.ID != nil {
+		ev["is_from_me"] = creator.User == c.Store.ID.User
 	}
 	if callType != "" {
 		ev["call_type"] = callType
