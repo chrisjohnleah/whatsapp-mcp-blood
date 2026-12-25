@@ -1230,7 +1230,7 @@ func sendFailureMessage(err error) string {
 	// An unwrapped ErrIQTimedOut is the retry of a frame already sent; lookups made before
 	// sending wrap it.
 	if errors.Is(err, whatsmeow.ErrMessageTimedOut) || err == whatsmeow.ErrIQTimedOut ||
-		(errors.As(err, &gone) && gone.Action == "message send") {
+		(errors.As(err, &gone) && strings.HasPrefix(gone.Action, "message send")) { // or "(retry)"
 		return "Delivery unknown: WhatsApp did not confirm the message, but it may have arrived. " +
 			"Check the chat before sending it again (" + err.Error() + ")"
 	}

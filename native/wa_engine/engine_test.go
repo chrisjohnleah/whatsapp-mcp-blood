@@ -305,6 +305,7 @@ func TestSendFailureSaysWhenDeliveryIsUnknown(t *testing.T) {
 		whatsmeow.ErrMessageTimedOut,
 		whatsmeow.ErrIQTimedOut,
 		&whatsmeow.DisconnectedError{Action: "message send"},
+		&whatsmeow.DisconnectedError{Action: "message send (retry)"},
 	} {
 		if got := sendFailureMessage(err); !strings.HasPrefix(got, "Delivery unknown") {
 			t.Errorf("%v: %q", err, got)
