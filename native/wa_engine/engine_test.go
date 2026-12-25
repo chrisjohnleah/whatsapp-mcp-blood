@@ -173,20 +173,37 @@ func TestSendRejectsOutsideMediaAndInternalProtocolOffline(t *testing.T) {
 	}
 }
 
-func TestEventQueueOverflowIsLoggedAndHoldsALongStall(t *testing.T) {
+func stderrOf(t *testing.T, f func()) string {
 	old := os.Stderr
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
 	os.Stderr = w
-	q := newEventQueue(1)
-	q.Push("a")
-	q.Push("b")
-	os.Stderr = old
+	defer func() { os.Stderr = old }()
+	f()
 	_ = w.Close()
 	logged, _ := io.ReadAll(r)
-	if !strings.Contains(string(logged), "event queue full, 1 events LOST") {
+	return string(logged)
+}
+
+// Offline, so the attempt itself is what shows: it fails and says so.
+func TestConnectingMarksTheDeviceAvailable(t *testing.T) {
+	client := whatsmeow.NewClient(&store.Device{}, waLog.Noop)
+	eng := &Engine{events: newEventQueue(4)}
+	logged := stderrOf(t, func() { eng.handleEvent(client, &events.Connected{}) })
+	if !strings.Contains(logged, "cannot mark this device available") {
+		t.Fatalf("presence was never sent: %q", logged)
+	}
+}
+
+func TestEventQueueOverflowIsLoggedAndHoldsALongStall(t *testing.T) {
+	q := newEventQueue(1)
+	logged := stderrOf(t, func() {
+		q.Push("a")
+		q.Push("b")
+	})
+	if !strings.Contains(logged, "event queue full, 1 events LOST") {
 		t.Fatalf("a drop was silent: %q", logged)
 	}
 

@@ -424,6 +424,12 @@ func (e *Engine) writeQRPNG(code string) {
 
 func (e *Engine) handleEvent(client *whatsmeow.Client, evt any) {
 	switch v := evt.(type) {
+	case *events.Connected:
+		// Marked available, or WhatsApp sends no typing notices (events.ChatPresence).
+		if err := client.SendPresence(context.Background(), types.PresenceAvailable); err != nil {
+			fmt.Fprintf(os.Stderr, "wa_engine: cannot mark this device available, so no typing notices: %v\n", err)
+		}
+
 	case *events.UndecryptableMessage:
 		e.rememberOrigTS(v.Info.ID, v.Info.Timestamp)
 
