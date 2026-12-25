@@ -376,6 +376,25 @@ class OneBridge(Base):
             self.assertIn("is in use", self.refused())
 
 
+class Webhooks(Base):
+    def test_only_what_the_go_bridge_forwarded_is_posted(self):
+        self.env["FORWARD_SELF"] = "false"
+        self.start()
+        link = dict(url="https://example.invalid/f")
+        ours = message("OURS", "from us")
+        ours["is_from_me"] = True
+        self.emit(ours)
+        status = message("STATUS", "a status post")
+        status["chat_jid"] = "status@broadcast"
+        self.emit(status)
+        self.emit(message("DOC", "", media_type="document", filename="a.pdf", **link))
+        self.emit(message("NOTARGET", "", is_reaction=True, reaction_emoji="x", reaction_target_id=""))
+        self.emit(message("REPLY", "yes", quoted_message_id="OURS"))
+        self.until(lambda: any(h.get("messageId") == "REPLY" for h in self.hooks.seen), 20, "the reply's webhook")
+        self.assertEqual([h.get("messageId") for h in self.hooks.seen], ["REPLY"])
+        self.assertIs(self.hooks.seen[0].get("quotedIsFromMe"), True)
+
+
 class Media(Base):
     PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
 

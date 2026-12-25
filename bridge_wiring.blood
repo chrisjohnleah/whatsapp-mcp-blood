@@ -740,6 +740,7 @@ priv fn notify_message_event(
     wh_cfg: WebhookConfig,
     forward_self: bool,
     image_path: str,
+    quoted_is_from_me: Option<bool>,
 ) needs { http.Client, std.sys.Fs } {
     let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
     let msg_id = c.str_or("id", "") catch { std.json.Bad { .. } => "" }
@@ -747,7 +748,8 @@ priv fn notify_message_event(
     let is_from_me = c.bool_or("is_from_me", false) catch { std.json.Bad { .. } => false }
     let is_revoke = c.bool_or("is_revoke", false) catch { std.json.Bad { .. } => false }
     let is_edit = c.bool_or("is_edit", false) catch { std.json.Bad { .. } => false }
-    if chat_jid.is_empty() || is_revoke || is_edit || (!forward_self && is_from_me) {
+    // As Go: status posts are never forwarded.
+    if chat_jid.is_empty() || chat_jid == "status@broadcast" || is_revoke || is_edit || (!forward_self && is_from_me) {
         return
     }
 
@@ -755,6 +757,9 @@ priv fn notify_message_event(
     if is_reaction {
         let target_id = c.str_or("reaction_target_id", "") catch { std.json.Bad { .. } => "" }
         let emoji = c.str_or("reaction_emoji", "") catch { std.json.Bad { .. } => "" }
+        if target_id.is_empty() {
+            return
+        }
         let payload = build_reaction_webhook(sender, chat_jid, is_from_me, msg_id, target_id, emoji)
         let _ = dispatch_message_webhook(wh_cfg, payload)
         return
@@ -765,7 +770,8 @@ priv fn notify_message_event(
     let media_type = input.media_type.clone()
     let filename = input.filename.clone()
     let quoted_id = input.quoted_message_id.clone()
-    if content.is_empty() && media_type.is_empty() {
+    // As Go: text or a picture. Other files without a caption are not announced.
+    if content.is_empty() && media_type != "image" {
         return
     }
     let quoted_sender = c.str_or("quoted_sender_jid", "") catch { std.json.Bad { .. } => "" }
@@ -780,7 +786,7 @@ priv fn notify_message_event(
             quoted_id,
             quoted_sender,
             quoted_content,
-            Option.None,
+            quoted_is_from_me,
             mentions,
             msg_id,
             media_type,
@@ -797,7 +803,7 @@ priv fn notify_message_event(
             quoted_id,
             quoted_sender,
             quoted_content,
-            Option.None,
+            quoted_is_from_me,
             mentions,
             msg_id,
         )
@@ -1089,6 +1095,18 @@ priv fn keep_engine_event(
     }
 }
 
+/// Whether the message being replied to is one of ours; unknown if we do not hold it.
+priv fn quoted_is_ours(event_json: str) -> Option<bool> needs { StoreBackend } {
+    let c = std.json.Cursor.new(std.bytes.of_str(event_json))
+    let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
+    let quoted_id = c.str_or("quoted_message_id", "") catch { std.json.Bad { .. } => "" }
+    if quoted_id.is_empty() {
+        return .None
+    }
+    let .Some(found) = StoreBackend.get_message_sender_json(chat_jid, quoted_id) else { return .None }
+    .Some(std.json.Cursor.new(std.bytes.of_str(found)).bool_or("is_from_me", false) catch { std.json.Bad { .. } => false })
+}
+
 /// What a saved image's first bytes say it is; the file name always ends ".jpg".
 priv fn image_mime_type(path: str) -> str needs { std.sys.Fs } {
     if path.is_empty() {
@@ -1149,13 +1167,13 @@ priv fn fetch_files(files: std.sync.Channel<str>) needs { EngineBackend, StoreBa
 }
 
 /// The webhook half, for an event `keep_engine_event` answered true for.
-priv fn post_engine_event(event_json: str, wh_cfg: WebhookConfig, forward_self: bool, now_ns: i64, image_path: str) needs { http.Client, std.sys.Fs } {
+priv fn post_engine_event(event_json: str, wh_cfg: WebhookConfig, forward_self: bool, now_ns: i64, image_path: str) needs { StoreBackend, http.Client, std.sys.Fs } {
     let c = std.json.Cursor.new(std.bytes.of_str(event_json))
     let ev_type = c.str_or("type", "") catch {
         std.json.Bad { .. } => return,
     }
     match ev_type {
-        "message" => notify_message_event(c, wh_cfg, forward_self, image_path),
+        "message" => notify_message_event(c, wh_cfg, forward_self, image_path, quoted_is_ours(event_json)),
         "typing" => notify_typing_event(c, wh_cfg, now_ns),
         _ => (),
     }
@@ -1171,7 +1189,11 @@ pub fn ingest_engine_event(
     now_ns: i64,
 ) needs { std.sys.Fs, std.sys.Stdio, http.Client } {
     if keep_engine_event(event_json, store, typing, now_ns) {
-        post_engine_event(event_json, wh_cfg, forward_self, now_ns, "")
+        let s_post = store.share()
+        provide { LiveStore(s_post) } {
+            post_engine_event(event_json, wh_cfg, forward_self, now_ns, "")
+        }
+        release_store(move s_post)
     }
 }
 
