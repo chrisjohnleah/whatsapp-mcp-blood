@@ -412,6 +412,20 @@ class Parity(Base):
         self.assertEqual(self.hooks.auth[0], "Basic " + base64.b64encode(b"name:pass").decode())
 
 
+class Clocks(Base):
+    def test_each_time_is_stored_with_that_days_offset(self):
+        self.env["TZ"] = "Europe/London"
+        self.start()
+        sent = {"SUMMER": "2026-10-25T00:59:00Z", "WINTER": "2026-10-25T01:01:00Z",
+                "STILL_WINTER": "2027-03-28T00:59:00Z", "SPRUNG": "2027-03-28T01:01:00Z"}
+        for msg_id, at in sent.items():
+            self.emit(dict(message(msg_id, "x"), timestamp=at))
+        self.until(lambda: len(self.rows("SELECT id FROM messages")) == 4, 20, "four messages")
+        self.assertEqual(dict(self.rows("SELECT id, CAST(timestamp AS TEXT) FROM messages")), {
+            "SUMMER": "2026-10-25 01:59:00+01:00", "WINTER": "2026-10-25 01:01:00+00:00",
+            "STILL_WINTER": "2027-03-28 00:59:00+00:00", "SPRUNG": "2027-03-28 02:01:00+01:00"})
+
+
 class Calls(Base):
     def test_a_call_ends_missed_ended_or_rejected(self):
         self.start()

@@ -69,7 +69,7 @@ priv fn sender_matches(stored_sender: str, expected_sender: str) -> bool {
 /// `StoreBackend` layer wrapping a pooled, mutex-protected `bsqlite` `Store`.
 pub layer LiveStore(
     store: std.sync.Shared<std.sync.Mutex<Store>>,
-): StoreBackend needs { std.sys.Fs, std.sys.Stdio } {
+): StoreBackend needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     fn search_contacts_json(query: str) -> str {
         let res = store.with_mutex { mut s =>
             try s.search_contacts(query)
@@ -841,7 +841,7 @@ priv fn keep_timer(mut s: Store, jid: str, c: std.json.Cursor) needs { std.sys.F
     s.update_chat_timer(jid, expiration, set_at)?
 }
 
-priv fn apply_message(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
+priv fn apply_message(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
     if chat_jid.is_empty() {
         return
@@ -906,7 +906,7 @@ priv fn apply_message(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fai
     s.store_message(input)?
 }
 
-priv fn apply_history_sync(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
+priv fn apply_history_sync(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     // One refused message must not lose the ones after it: carry on, and report it at the end,
     // which sets the event aside. Anything a retry might get past (a lock) stops here.
     let refused: Option<StoreError> = .None
@@ -963,7 +963,7 @@ priv fn apply_history_sync(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs 
     }
 }
 
-priv fn apply_receipt(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
+priv fn apply_receipt(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
     let sender = c.str_or("sender", "") catch { std.json.Bad { .. } => "" }
     let kind = c.str_or("receipt_type", "") catch { std.json.Bad { .. } => "" }
@@ -1016,7 +1016,7 @@ priv fn notify_typing_event(c: std.json.Cursor, wh_cfg: WebhookConfig, now_ns: i
     let _ = dispatch_typing_webhook(wh_cfg, payload)
 }
 
-priv fn apply_call(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
+priv fn apply_call(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let call_id = c.str_or("call_id", "") catch { std.json.Bad { .. } => "" }
     let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
     if call_id.is_empty() || chat_jid.is_empty() {
@@ -1049,7 +1049,7 @@ priv fn apply_call(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails 
     })?
 }
 
-priv fn apply_group_info(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
+priv fn apply_group_info(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
     let name = c.str_or("name", "") catch { std.json.Bad { .. } => "" }
     let ts = c.str_or("timestamp", "") catch { std.json.Bad { .. } => "" }
@@ -1062,7 +1062,7 @@ priv fn apply_group_info(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } 
 }
 
 /// The database half of one engine event. Safe to run twice on the same event.
-pub fn apply_event(mut s: Store, event_json: str) needs { std.sys.Fs } fails { StoreError } {
+pub fn apply_event(mut s: Store, event_json: str) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let c = std.json.Cursor.new(std.bytes.of_str(event_json))
     let ev_type = c.str_or("type", "") catch {
         std.json.Bad { .. } => return,
@@ -1082,7 +1082,7 @@ pub fn apply_event(mut s: Store, event_json: str) needs { std.sys.Fs } fails { S
     }
 }
 
-priv fn save_locked(store: std.sync.Shared<std.sync.Mutex<Store>>, event_json: str) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn save_locked(store: std.sync.Shared<std.sync.Mutex<Store>>, event_json: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     store.with_mutex { mut s => save_event(mut s, event_json) }
 }
 
@@ -1092,7 +1092,7 @@ priv fn keep_engine_event(
     store: std.sync.Shared<std.sync.Mutex<Store>>,
     typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
     now_ns: i64,
-) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     if event_json.trim().is_empty() {
         return false
     }
@@ -1206,7 +1206,7 @@ pub fn ingest_engine_event(
     wh_cfg: WebhookConfig,
     forward_self: bool,
     now_ns: i64,
-) needs { std.sys.Fs, std.sys.Stdio, http.Client } {
+) needs { std.sys.Fs, std.sys.Stdio, http.Client, std.sys.Clock } {
     if keep_engine_event(event_json, store, typing, now_ns) {
         let s_post = store.share()
         provide { LiveStore(s_post) } {

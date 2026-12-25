@@ -191,7 +191,6 @@ pub linear struct Store {
     priv page_count: u64,
     priv own_users: Vec<str>,
     priv name_cache: Map<str, str>,
-    priv utc_offset_min: i64,
 }
 
 priv fn db_err(op: str, e: bsqlite.Error) -> StoreError {
@@ -784,24 +783,21 @@ priv fn probe_wa_flags_and_own_users(mut wa_db: bsqlite.Database) -> (bool, bool
     (has_lid_map, has_contacts, has_device, own)
 }
 
-/// This machine's offset from UTC, in minutes, now.
-// ponytail: taken once at open, so after a clock change times are written with the old offset
-// until the next restart. The instant stays right; only its rendering is an hour off the Go one.
-priv fn local_offset_min() -> i64 needs { std.sys.Clock } {
-    let now = std.time.wall_ns()
-    let local = try std.time.local(std.time.Timestamp { ns: now })
+/// The local zone's offset at that instant, in minutes: summer and winter times differ.
+priv fn offset_min_at(ns: i64) -> i64 needs { std.sys.Clock } {
+    let local = try std.time.local(std.time.Timestamp { ns })
     let .Ok(civil) = local else { return 0 }
     let shown = std.time.parse_rfc3339(std.time.format_datetime_utc(civil)) catch { std.Malformed { .. } => return 0 }
-    let diff = shown.ns - now
+    let diff = shown.ns - ns
     let minute: i64 = 60_000_000_000
     if diff < 0 { 0 - ((0 - diff + minute / 2) / minute) } else { (diff + minute / 2) / minute }
 }
 
 /// `t` as the Go bridge stored times, "2026-12-25 13:07:18+00:00" in local time, so that old and
 /// new rows still compare as text (and a rollback to Go can read them). Other text is left alone.
-pub fn Store.db_time(s: Store, t: str) -> str {
+pub fn Store.db_time(s: Store, t: str) -> str needs { std.sys.Clock } {
     let parsed = std.time.parse_rfc3339(t) catch { std.Malformed { .. } => return t.clone() }
-    let off = s.utc_offset_min
+    let off = offset_min_at(parsed.ns)
     let plain = std.time.format_rfc3339(std.time.Timestamp { ns: parsed.ns + off * 60_000_000_000 })
     let abs = if off < 0 { 0 - off } else { off }
     let sign = if off < 0 { "-" } else { "+" }
@@ -896,7 +892,6 @@ pub fn open_and_migrate(db_path: str, whatsmeow_db_path: str) -> Store needs { s
         page_count,
         own_users,
         name_cache: Map.new(),
-        utc_offset_min: local_offset_min(),
     }
 }
 
@@ -971,7 +966,6 @@ pub fn open_readonly(db_path: str, whatsmeow_db_path: str) -> Store needs { std.
         page_count,
         own_users,
         name_cache: Map.new(),
-        utc_offset_min: 0,
     }
 }
 
@@ -3131,7 +3125,7 @@ pub fn Store.get_message_receipts(mut s: Store, message_id: str, chat_jid: str) 
 // Bridge Write & Lookup Operations
 // ============================================================
 
-pub fn Store.store_chat(mut s: Store, jid: str, name: str, last_message_time: str) needs { std.sys.Fs } fails { StoreError } {
+pub fn Store.store_chat(mut s: Store, jid: str, name: str, last_message_time: str) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let at = s.db_time(last_message_time)
     let ts_val = if at == "" { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(at) }
     let params: Vec<bsqlite.OwnedVal> = [
@@ -3219,7 +3213,7 @@ pub fn Store.dm_name_to_store(mut s: Store, jid: str, profile_name: str) -> str 
     }
 }
 
-pub fn Store.store_message(mut s: Store, msg: StoreMessageInput) needs { std.sys.Fs } fails { StoreError } {
+pub fn Store.store_message(mut s: Store, msg: StoreMessageInput) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let at = s.db_time(msg.timestamp)
     if msg.content == "" && msg.media_type == "" {
         return
@@ -3284,7 +3278,7 @@ pub fn Store.update_message_edit(
     edited_at: str,
     editor_is_from_me: bool,
     editor_sender: str,
-) -> bool needs { std.sys.Fs } fails { StoreError } {
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let at = s.db_time(edited_at)
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(new_content),
@@ -3312,7 +3306,7 @@ pub fn Store.update_message_edit(
     changed > 0
 }
 
-pub fn Store.mark_message_revoked(mut s: Store, message_id: str, chat_jid: str, deleted_at: str) needs { std.sys.Fs } fails { StoreError } {
+pub fn Store.mark_message_revoked(mut s: Store, message_id: str, chat_jid: str, deleted_at: str) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let at = s.db_time(deleted_at)
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(at),
@@ -3398,7 +3392,7 @@ pub fn Store.update_media_url(mut s: Store, message_id: str, chat_jid: str, url:
     }
 }
 
-pub fn Store.update_chat_last_read(mut s: Store, chat_jid: str, read_at: str) needs { std.sys.Fs } fails { StoreError } {
+pub fn Store.update_chat_last_read(mut s: Store, chat_jid: str, read_at: str) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let at = s.db_time(read_at)
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(chat_jid),
@@ -3422,7 +3416,7 @@ pub fn Store.update_chat_last_read(mut s: Store, chat_jid: str, read_at: str) ne
     }
 }
 
-pub fn Store.store_receipt(mut s: Store, chat_jid: str, reader: str, kind: str, message_id: str, at: str) needs { std.sys.Fs } fails { StoreError } {
+pub fn Store.store_receipt(mut s: Store, chat_jid: str, reader: str, kind: str, message_id: str, at: str) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let stored = s.db_time(at)
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(message_id),
@@ -3521,7 +3515,7 @@ pub fn Store.get_message_row_meta(mut s: Store, message_id: str, chat_jid: str) 
 /// A call's life, as Go: an offer opens it "in_progress"; accept or reject settles one still
 /// open; "terminated" ends it, so that one never answered reads "missed". Nothing but an offer
 /// makes a row.
-pub fn Store.store_call(mut s: Store, call: StoreCallInput) needs { std.sys.Fs } fails { StoreError } {
+pub fn Store.store_call(mut s: Store, call: StoreCallInput) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let at = s.db_time(call.timestamp)
     let ended_at = s.db_time(call.ended_at)
     if !s.flags.has_calls {

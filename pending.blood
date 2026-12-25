@@ -43,7 +43,7 @@ pub fn append_line(path: str, line: str) -> bool needs { std.sys.Fs } {
 
 /// Saves one engine event, or holds it when the database will not take it. Call with the
 /// store lock held, so that events are saved in the order they came.
-pub fn save_event(mut s: Store, event_json: str) needs { std.sys.Fs, std.sys.Stdio } {
+pub fn save_event(mut s: Store, event_json: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let path = pending_path(s.db_path)
     if !file_exists(path) {
         let .Err(e) = try apply_event(mut s, event_json) else { return }
@@ -81,7 +81,7 @@ pub fn hold_event(mut s: Store, event_json: str) needs { std.sys.Fs, std.sys.Std
 
 /// Saving an event twice is harmless, so a replay that stops half way simply starts over.
 /// Stops at the first error that another try might get past, and returns it.
-priv fn replay_events(mut s: Store, text: str) -> Option<StoreError> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn replay_events(mut s: Store, text: str) -> Option<StoreError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let saved: u64 = 0
     for line in text.split("\n") {
         if line.is_empty() {
