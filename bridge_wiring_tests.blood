@@ -167,6 +167,7 @@ test "a sent message is saved as ours, with its quote and media" {
         let dir = std.test.TempDir.with_prefix("wa_sent_")?
         defer dir.close_quiet()
         let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let at0 = st.db_time("2026-12-25T11:45:51Z")
         let store = std.sync.Shared.new_mutex(move st)
         let typing = TypingStore.new()
         let cfg = test_cfg()
@@ -184,7 +185,7 @@ test "a sent message is saved as ours, with its quote and media" {
 
                 let own = StoreBackend.get_own_message_json("S1", chat) ?? ""
                 assert own.contains("Done.")
-                assert own.contains("2026-12-25T11:45:51Z")
+                assert own.contains(at0)
                 let pic = StoreBackend.get_own_message_json("S2", chat) ?? ""
                 assert pic.contains("PIC of it")
                 assert pic.contains("image")
@@ -225,6 +226,9 @@ test "protocol traffic with nothing to show does not move a chat or create one" 
         let dir = std.test.TempDir.with_prefix("wa_empty_")?
         defer dir.close_quiet()
         let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let at0 = st.db_time("2026-12-25T10:00:00Z")
+        let at1 = st.db_time("2026-12-25T11:00:00Z")
+        let at2 = st.db_time("2026-12-25T12:00:00Z")
         let store = std.sync.Shared.new_mutex(move st)
         let typing = std.sync.Shared.new_mutex(TypingStore.new())
         let off = WebhookConfig { enabled: false }
@@ -237,9 +241,9 @@ test "protocol traffic with nothing to show does not move a chat or create one" 
         }
         provide { LiveStore(s_ref) } {
             let chats = StoreBackend.list_chats_json("{}")
-            assert chats.contains("2026-12-25T10:00:00")
-            assert !chats.contains("2026-12-25T11:00:00")
-            assert !chats.contains("2026-12-25T12:00:00")
+            assert chats.contains(at0)
+            assert !chats.contains(at1)
+            assert !chats.contains(at2)
             assert !chats.contains("440000000009")
         }
         release_store(move s_ref)
@@ -333,6 +337,8 @@ test "delivered receipts are kept by name and other receipt types are not" {
         let dir = std.test.TempDir.with_prefix("wa_receipt_")?
         defer dir.close_quiet()
         let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let at0 = st.db_time("2026-12-25T10:00:00Z")
+        let at1 = st.db_time("2026-12-25T09:00:00Z")
         // As saved before this was fixed.
         let store = std.sync.Shared.new_mutex(move st)
         assert store.with_mutex { mut s => (try s.store_receipt("120363000000000001@g.us", "440000000003", "", "A", "2026-12-25T09:00:00Z")) is .Ok(_) }
@@ -345,8 +351,8 @@ test "delivered receipts are kept by name and other receipt types are not" {
         }
         provide { LiveStore(s_ref) } {
             let got = StoreBackend.get_message_receipts_json("A", "120363000000000001@g.us")
-            assert got.contains("\"delivered_at\":\"2026-12-25T10:00:00Z\"")
-            assert got.contains("\"delivered_at\":\"2026-12-25T09:00:00Z\"")
+            assert got.contains("\"delivered_at\":\"${at0}\"")
+            assert got.contains("\"delivered_at\":\"${at1}\"")
             assert got.contains("\"status\":\"delivered\"")
             assert !got.contains("440000000002")
         }
@@ -434,6 +440,8 @@ test "a chat is read only up to the newest message named" {
         let dir = std.test.TempDir.with_prefix("wa_read_")?
         defer dir.close_quiet()
         let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let at0 = st.db_time("2026-12-25T10:00:00Z")
+        let at1 = st.db_time("2026-12-25T11:00:00Z")
         let store = std.sync.Shared.new_mutex(move st)
         let typing = std.sync.Shared.new_mutex(TypingStore.new())
         let off = WebhookConfig { enabled: false }
@@ -450,7 +458,7 @@ test "a chat is read only up to the newest message named" {
             let r = handle_http_request(.Post, "/api/mark-read", "", "127.0.0.1:8080", auth, body, 1_766_675_000_000_000_000, cfg, TypingStore.new())
             assert r.status == 200u16
             let first = StoreBackend.list_chats_json("{}")
-            assert first.contains("\"last_read_time\":\"2026-12-25T10:00:00Z\"")
+            assert first.contains("\"last_read_time\":\"${at0}\"")
             assert first.contains("\"unread\":true")
         }
         provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
@@ -459,7 +467,7 @@ test "a chat is read only up to the newest message named" {
         }
         let s_ref2 = store.share()
         provide { LiveStore(s_ref2) } {
-            assert StoreBackend.list_chats_json("{}").contains("\"last_read_time\":\"2026-12-25T11:00:00Z\"")
+            assert StoreBackend.list_chats_json("{}").contains("\"last_read_time\":\"${at1}\"")
         }
         release_store(move s_ref)
         release_store(move s_ref2)
@@ -514,5 +522,20 @@ test "a chat WhatsApp reports as read comes out of history read" {
         release_store(move s_ref)
         std.sync.Shared.release_mutex(move typing)
         release_store(move store)
+    }
+}
+
+test "message times are stored as the Go bridge wrote them" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_time_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let shown = st.db_time("2026-12-25T11:45:51Z")
+        assert shown.len() == 25 && shown.byte(10) == 32u8
+        assert (stored_time_ns(shown) ?? 0) == (stored_time_ns("2026-12-25T11:45:51Z") ?? 1)
+        // Already in that form, or not a time at all: left alone.
+        assert st.db_time(shown) == shown
+        assert st.db_time("") == ""
+        release_store(move std.sync.Shared.new_mutex(move st))
     }
 }

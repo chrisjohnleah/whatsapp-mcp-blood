@@ -26,6 +26,7 @@ process-test: $(ENGINE_LIB)
 	WA_SEND_DISABLED=1 python3 tests/multiprocess_test.py
 	python3 -B tests/mcp_guards_test.py
 	python3 -B tests/repair_chat_names_test.py
+	python3 -B tests/convert_message_times_test.py
 
 check:
 	$(BLOOD) check

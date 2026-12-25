@@ -191,6 +191,7 @@ pub linear struct Store {
     priv page_count: u64,
     priv own_users: Vec<str>,
     priv name_cache: Map<str, str>,
+    priv utc_offset_min: i64,
 }
 
 priv fn db_err(op: str, e: bsqlite.Error) -> StoreError {
@@ -783,6 +784,34 @@ priv fn probe_wa_flags_and_own_users(mut wa_db: bsqlite.Database) -> (bool, bool
     (has_lid_map, has_contacts, has_device, own)
 }
 
+/// This machine's offset from UTC, in minutes, now.
+// ponytail: taken once at open, so after a clock change times are written with the old offset
+// until the next restart. The instant stays right; only its rendering is an hour off the Go one.
+priv fn local_offset_min() -> i64 needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    let local = try std.time.local(std.time.Timestamp { ns: now })
+    let .Ok(civil) = local else { return 0 }
+    let shown = std.time.parse_rfc3339(std.time.format_datetime_utc(civil)) catch { std.Malformed { .. } => return 0 }
+    let diff = shown.ns - now
+    let minute: i64 = 60_000_000_000
+    if diff < 0 { 0 - ((0 - diff + minute / 2) / minute) } else { (diff + minute / 2) / minute }
+}
+
+/// `t` as the Go bridge stored times, "2026-12-25 13:07:18+00:00" in local time, so that old and
+/// new rows still compare as text (and a rollback to Go can read them). Other text is left alone.
+pub fn Store.db_time(s: Store, t: str) -> str {
+    let parsed = std.time.parse_rfc3339(t) catch { std.Malformed { .. } => return t.clone() }
+    let off = s.utc_offset_min
+    let plain = std.time.format_rfc3339(std.time.Timestamp { ns: parsed.ns + off * 60_000_000_000 })
+    let abs = if off < 0 { 0 - off } else { off }
+    let sign = if off < 0 { "-" } else { "+" }
+    let hours = abs / 60
+    let mins = abs % 60
+    let hh = if hours < 10 { "0$hours" } else { "$hours" }
+    let mm = if mins < 10 { "0$mins" } else { "$mins" }
+    "${plain[0..10]} ${plain[11..19]}$sign$hh:$mm"
+}
+
 pub fn open_and_migrate(db_path: str, whatsmeow_db_path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let db = open_connection(db_path)?
 
@@ -867,6 +896,7 @@ pub fn open_and_migrate(db_path: str, whatsmeow_db_path: str) -> Store needs { s
         page_count,
         own_users,
         name_cache: Map.new(),
+        utc_offset_min: local_offset_min(),
     }
 }
 
@@ -941,6 +971,7 @@ pub fn open_readonly(db_path: str, whatsmeow_db_path: str) -> Store needs { std.
         page_count,
         own_users,
         name_cache: Map.new(),
+        utc_offset_min: 0,
     }
 }
 
@@ -3029,7 +3060,8 @@ pub fn Store.get_message_receipts(mut s: Store, message_id: str, chat_jid: str) 
 // ============================================================
 
 pub fn Store.store_chat(mut s: Store, jid: str, name: str, last_message_time: str) needs { std.sys.Fs } fails { StoreError } {
-    let ts_val = if last_message_time == "" { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(last_message_time) }
+    let at = s.db_time(last_message_time)
+    let ts_val = if at == "" { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(at) }
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(jid),
         bsqlite.OwnedVal.text(name),
@@ -3099,6 +3131,7 @@ pub fn Store.dm_name_to_store(mut s: Store, jid: str, profile_name: str) -> str 
 }
 
 pub fn Store.store_message(mut s: Store, msg: StoreMessageInput) needs { std.sys.Fs } fails { StoreError } {
+    let at = s.db_time(msg.timestamp)
     if msg.content == "" && msg.media_type == "" {
         return
     }
@@ -3112,7 +3145,7 @@ pub fn Store.store_message(mut s: Store, msg: StoreMessageInput) needs { std.sys
         bsqlite.OwnedVal.text(msg.chat_jid),
         bsqlite.OwnedVal.text(msg.sender),
         bsqlite.OwnedVal.text(msg.content),
-        bsqlite.OwnedVal.text(msg.timestamp),
+        bsqlite.OwnedVal.text(at),
         bsqlite.OwnedVal.bool(msg.is_from_me),
         bsqlite.OwnedVal.text(msg.media_type),
         bsqlite.OwnedVal.text(msg.filename),
@@ -3163,12 +3196,13 @@ pub fn Store.update_message_edit(
     editor_is_from_me: bool,
     editor_sender: str,
 ) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let at = s.db_time(edited_at)
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(new_content),
-        bsqlite.OwnedVal.text(edited_at),
+        bsqlite.OwnedVal.text(at),
         bsqlite.OwnedVal.text(message_id),
         bsqlite.OwnedVal.text(chat_jid),
-        bsqlite.OwnedVal.text(edited_at),
+        bsqlite.OwnedVal.text(at),
         bsqlite.OwnedVal.bool(editor_is_from_me),
         bsqlite.OwnedVal.text(editor_sender),
     ]
@@ -3190,8 +3224,9 @@ pub fn Store.update_message_edit(
 }
 
 pub fn Store.mark_message_revoked(mut s: Store, message_id: str, chat_jid: str, deleted_at: str) needs { std.sys.Fs } fails { StoreError } {
+    let at = s.db_time(deleted_at)
     let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(deleted_at),
+        bsqlite.OwnedVal.text(at),
         bsqlite.OwnedVal.text(message_id),
         bsqlite.OwnedVal.text(chat_jid),
     ]
@@ -3237,9 +3272,10 @@ pub fn Store.update_media_url(mut s: Store, message_id: str, chat_jid: str, url:
 }
 
 pub fn Store.update_chat_last_read(mut s: Store, chat_jid: str, read_at: str) needs { std.sys.Fs } fails { StoreError } {
+    let at = s.db_time(read_at)
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(chat_jid),
-        bsqlite.OwnedVal.text(read_at),
+        bsqlite.OwnedVal.text(at),
     ]
     let _ = s.db.exec_params(
         """
@@ -3260,12 +3296,13 @@ pub fn Store.update_chat_last_read(mut s: Store, chat_jid: str, read_at: str) ne
 }
 
 pub fn Store.store_receipt(mut s: Store, chat_jid: str, reader: str, kind: str, message_id: str, at: str) needs { std.sys.Fs } fails { StoreError } {
+    let stored = s.db_time(at)
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(message_id),
         bsqlite.OwnedVal.text(chat_jid),
         bsqlite.OwnedVal.text(reader),
         bsqlite.OwnedVal.text(kind),
-        bsqlite.OwnedVal.text(at),
+        bsqlite.OwnedVal.text(stored),
     ]
     let _ = s.db.exec_params(
         "INSERT OR IGNORE INTO receipts (message_id, chat_jid, reader, type, timestamp) VALUES (?, ?, ?, ?, ?)",
@@ -3355,16 +3392,18 @@ pub fn Store.get_message_row_meta(mut s: Store, message_id: str, chat_jid: str) 
 }
 
 pub fn Store.store_call(mut s: Store, call: StoreCallInput) needs { std.sys.Fs } fails { StoreError } {
+    let at = s.db_time(call.timestamp)
+    let ended_at = s.db_time(call.ended_at)
     if !s.flags.has_calls {
         return
     }
-    let ended = if call.ended_at == "" { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(call.ended_at) }
+    let ended = if ended_at == "" { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(ended_at) }
     let reason = if call.reason == "" { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(call.reason) }
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(call.call_id),
         bsqlite.OwnedVal.text(call.chat_jid),
         bsqlite.OwnedVal.text(call.from_jid),
-        bsqlite.OwnedVal.text(call.timestamp),
+        bsqlite.OwnedVal.text(at),
         bsqlite.OwnedVal.bool(call.is_from_me),
         bsqlite.OwnedVal.text(call.call_type),
         bsqlite.OwnedVal.bool(call.is_group),
