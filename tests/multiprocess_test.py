@@ -355,6 +355,13 @@ class OneBridge(Base):
         self.assertIn("another bridge", self.refused(WHATSAPP_BRIDGE_PORT=str(free_port())))
         self.api("GET", "/health")
 
+    def test_serve_is_refused_too(self):
+        self.start()
+        out = subprocess.run([BIN, "serve", "--offline"], cwd=self.tmp, env=dict(self.env, WHATSAPP_BRIDGE_PORT=str(free_port())),
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(out.returncode, 0, out.stderr)
+        self.assertIn("another bridge", out.stderr)
+
     def test_the_go_bridges_lock_is_honoured(self):
         with open(os.path.join(self.tmp, "store", ".bridge.lock"), "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
