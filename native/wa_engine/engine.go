@@ -455,7 +455,13 @@ func (e *Engine) writeQRPNG(code string) {
 func (e *Engine) handleEvent(client *whatsmeow.Client, evt any) {
 	switch v := evt.(type) {
 	case *events.Connected:
-		// Marked available, or WhatsApp sends no typing notices (events.ChatPresence).
+		// Marked available, as the Go bridge did, or WhatsApp sends no typing notices
+		// (events.ChatPresence). It can also quieten the phone's own notifications, so
+		// WHATSAPP_ALWAYS_ONLINE=false leaves presence alone.
+		switch strings.ToLower(strings.TrimSpace(os.Getenv("WHATSAPP_ALWAYS_ONLINE"))) {
+		case "false", "0", "no", "off":
+			return
+		}
 		if err := client.SendPresence(context.Background(), types.PresenceAvailable); err != nil {
 			fmt.Fprintf(os.Stderr, "wa_engine: cannot mark this device available, so no typing notices: %v\n", err)
 		}

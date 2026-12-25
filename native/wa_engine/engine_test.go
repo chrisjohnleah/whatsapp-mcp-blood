@@ -595,3 +595,27 @@ func TestTheStoreIsKeptToItsOwner(t *testing.T) {
 		}
 	}
 }
+
+func TestPresenceCanBeSwitchedOff(t *testing.T) {
+	client := whatsmeow.NewClient(&store.Device{}, waLog.Noop) // cannot send, so an attempt complains
+	attempted := func(setting string) bool {
+		t.Setenv("WHATSAPP_ALWAYS_ONLINE", setting)
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		real := os.Stderr
+		os.Stderr = w
+		(&Engine{}).handleEvent(client, &events.Connected{})
+		os.Stderr = real
+		w.Close()
+		out, _ := io.ReadAll(r)
+		return strings.Contains(string(out), "cannot mark this device available")
+	}
+	if !attempted("") || !attempted("true") {
+		t.Fatal("online is the default, as it was")
+	}
+	if attempted("false") || attempted("0") {
+		t.Fatal("presence was still sent")
+	}
+}
