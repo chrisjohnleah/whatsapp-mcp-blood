@@ -387,6 +387,7 @@ func applyEphemeral(msg *waProto.Message, expiration uint32, settingTimestamp in
 	}
 	mode := &waProto.DisappearingMode{
 		Initiator: waProto.DisappearingMode_CHANGED_IN_CHAT.Enum(),
+		Trigger:   waProto.DisappearingMode_CHAT_SETTING.Enum(),
 	}
 	merge := func(existing *waProto.ContextInfo) *waProto.ContextInfo {
 		if existing == nil {

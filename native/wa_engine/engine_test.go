@@ -749,6 +749,15 @@ func TestTheDisappearingTimerComesWithTheMessage(t *testing.T) {
 		`"ephemeral_expiration":0,"ephemeral_setting_timestamp":1766570400`)
 }
 
+func TestADisappearingSendSaysItFollowsTheChatsSetting(t *testing.T) {
+	msg := &waE2E.Message{Conversation: proto.String("x")}
+	applyEphemeral(msg, 86400, 2000)
+	mode := msg.GetExtendedTextMessage().GetContextInfo().GetDisappearingMode()
+	if mode.GetInitiator() != waE2E.DisappearingMode_CHANGED_IN_CHAT || mode.Trigger == nil || mode.GetTrigger() != waE2E.DisappearingMode_CHAT_SETTING {
+		t.Fatalf("got %v", mode)
+	}
+}
+
 func TestCallEventsNameTheCallerAsGoDid(t *testing.T) {
 	eng := &Engine{events: newEventQueue(8)}
 	eng.emitCallEvent("offer", types.BasicCallMeta{
