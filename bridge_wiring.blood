@@ -835,27 +835,28 @@ priv fn apply_receipt(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fai
     }
 }
 
-priv fn ingest_typing_event(
-    c: std.json.Cursor,
-    typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
-    wh_cfg: WebhookConfig,
-    now_ns: i64,
-) needs { http.Client } {
+/// True when the typing state changed, which is what the webhook reports.
+priv fn keep_typing_event(c: std.json.Cursor, typing: std.sync.Shared<std.sync.Mutex<TypingStore>>, now_ns: i64) -> bool {
     let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
     let sender_jid = c.str_or("sender_jid", "") catch { std.json.Bad { .. } => "" }
     let is_typing = c.bool_or("is_typing", false) catch { std.json.Bad { .. } => false }
     let media = c.str_or("media", "") catch { std.json.Bad { .. } => "" }
     if chat_jid.is_empty() || sender_jid.is_empty() {
-        return
+        return false
     }
-    let changed = typing.with_mutex { mut ts =>
+    typing.with_mutex { mut ts =>
         ts.cleanup(now_ns)
         ts.update(chat_jid, sender_jid, is_typing, media, now_ns)
     }
-    if changed {
-        let payload = build_typing_webhook(chat_jid, sender_jid, is_typing, media, now_ns / 1_000_000_000)
-        let _ = dispatch_typing_webhook(wh_cfg, payload)
-    }
+}
+
+priv fn notify_typing_event(c: std.json.Cursor, wh_cfg: WebhookConfig, now_ns: i64) needs { http.Client } {
+    let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
+    let sender_jid = c.str_or("sender_jid", "") catch { std.json.Bad { .. } => "" }
+    let is_typing = c.bool_or("is_typing", false) catch { std.json.Bad { .. } => false }
+    let media = c.str_or("media", "") catch { std.json.Bad { .. } => "" }
+    let payload = build_typing_webhook(chat_jid, sender_jid, is_typing, media, now_ns / 1_000_000_000)
+    let _ = dispatch_typing_webhook(wh_cfg, payload)
 }
 
 priv fn apply_call(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
@@ -919,7 +920,48 @@ priv fn save_locked(store: std.sync.Shared<std.sync.Mutex<Store>>, event_json: s
     store.with_mutex { mut s => save_event(mut s, event_json) }
 }
 
-/// Processes a single normalized JSON event from `wa_engine_poll_event`.
+/// The store half of one engine event. True when the webhook should hear of it.
+priv fn keep_engine_event(
+    event_json: str,
+    store: std.sync.Shared<std.sync.Mutex<Store>>,
+    typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
+    now_ns: i64,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if event_json.trim().is_empty() {
+        return false
+    }
+    let c = std.json.Cursor.new(std.bytes.of_str(event_json))
+    let ev_type = c.str_or("type", "") catch {
+        std.json.Bad { .. } => return false,
+    }
+    match ev_type {
+        "message" => {
+            save_locked(store, event_json)
+            true
+        },
+        "history_sync" | "receipt" | "call" | "group_info" => {
+            save_locked(store, event_json)
+            false
+        },
+        "typing" => keep_typing_event(c, typing, now_ns),
+        _ => false,
+    }
+}
+
+/// The webhook half, for an event `keep_engine_event` answered true for.
+priv fn post_engine_event(event_json: str, wh_cfg: WebhookConfig, forward_self: bool, now_ns: i64) needs { http.Client } {
+    let c = std.json.Cursor.new(std.bytes.of_str(event_json))
+    let ev_type = c.str_or("type", "") catch {
+        std.json.Bad { .. } => return,
+    }
+    match ev_type {
+        "message" => notify_message_event(c, wh_cfg, forward_self),
+        "typing" => notify_typing_event(c, wh_cfg, now_ns),
+        _ => (),
+    }
+}
+
+/// Processes a single normalized JSON event from `wa_engine_poll_event`, webhook included.
 pub fn ingest_engine_event(
     event_json: str,
     store: std.sync.Shared<std.sync.Mutex<Store>>,
@@ -928,21 +970,35 @@ pub fn ingest_engine_event(
     forward_self: bool,
     now_ns: i64,
 ) needs { std.sys.Fs, std.sys.Stdio, http.Client } {
-    if event_json.trim().is_empty() {
-        return
+    if keep_engine_event(event_json, store, typing, now_ns) {
+        post_engine_event(event_json, wh_cfg, forward_self, now_ns)
     }
-    let c = std.json.Cursor.new(std.bytes.of_str(event_json))
-    let ev_type = c.str_or("type", "") catch {
-        std.json.Bad { .. } => return,
+}
+
+/// Webhooks waiting to be posted. Past this, new ones are dropped; the rows are already saved.
+const WEBHOOK_QUEUE: u64 = 1000
+/// How long a stopping bridge goes on posting what is queued.
+const WEBHOOK_STOP_NS: u64 = 3_000_000_000
+
+/// Posts queued webhooks beside the event path, so a slow or hanging receiver holds nothing up.
+priv fn post_webhooks(queued: std.sync.Channel<str>, wh_cfg: WebhookConfig, forward_self: bool) needs { std.sys.Stdio, std.sys.Clock, http.Client } {
+    let give_up: u64 = 0
+    let unsent: u64 = 0
+    loop {
+        let ev = queued.recv() catch { std.sync.ChannelClosed { .. } => break }
+        if queued.is_closed() {
+            if give_up == 0 {
+                give_up = std.perf.now_ns() + WEBHOOK_STOP_NS
+            }
+            if std.perf.now_ns() >= give_up {
+                unsent += 1
+                continue
+            }
+        }
+        post_engine_event(ev, wh_cfg, forward_self, std.sys.Clock.wall().ns)
     }
-    match ev_type {
-        "message" => {
-            save_locked(store, event_json)
-            notify_message_event(c, wh_cfg, forward_self)
-        },
-        "history_sync" | "receipt" | "call" | "group_info" => save_locked(store, event_json),
-        "typing" => ingest_typing_event(c, typing, wh_cfg, now_ns),
-        _ => (),
+    if unsent > 0 {
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: stopping with $unsent webhooks not posted (the messages are saved)")
     }
 }
 
@@ -953,20 +1009,30 @@ pub fn run_event_loop(
     typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
     wh_cfg: WebhookConfig,
     forward_self: bool,
-) needs { EngineBackend, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
-    // Zero, so events held by an earlier run are saved straight away.
-    let next_flush: u64 = 0
-    loop {
-        if (stop.with { a => a.load(std.sync.Ordering.Acquire) }) {
-            break
+) needs { EngineBackend, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, http.Client } {
+    let queued = std.sync.Channel.new<str>(WEBHOOK_QUEUE)
+    let post = wh_cfg.enabled
+    scope {
+        let poster = fork { post_webhooks(queued, wh_cfg, forward_self) }
+        // Zero, so events held by an earlier run are saved straight away.
+        let next_flush: u64 = 0
+        loop {
+            if (stop.with { a => a.load(std.sync.Ordering.Acquire) }) {
+                break
+            }
+            if std.perf.now_ns() >= next_flush {
+                let healthy = store.with_mutex { mut s => flush_pending(mut s) }
+                next_flush = std.perf.now_ns() + if healthy { 1_000_000_000 } else { 5_000_000_000 }
+            }
+            if EngineBackend.poll_event(250) is .Some(ev) {
+                let now_ns = std.sys.Clock.wall().ns
+                if keep_engine_event(ev, store, typing, now_ns) && post && queued.try_send(ev.clone()) is .Err(_) {
+                    std.sys.Stdio.eprintln("whatsapp-mcp-blood: webhook queue full, a webhook was dropped (the message is saved)")
+                }
+            }
         }
-        if std.perf.now_ns() >= next_flush {
-            let healthy = store.with_mutex { mut s => flush_pending(mut s) }
-            next_flush = std.perf.now_ns() + if healthy { 1_000_000_000 } else { 5_000_000_000 }
-        }
-        if EngineBackend.poll_event(250) is .Some(ev) {
-            let now_ns = std.sys.Clock.wall().ns
-            ingest_engine_event(ev, store, typing, wh_cfg, forward_self, now_ns)
-        }
+        queued.close()
+        poster.join_ok()
     }
+    queued.release()
 }

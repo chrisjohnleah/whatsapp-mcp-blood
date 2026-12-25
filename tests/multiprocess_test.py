@@ -55,13 +55,15 @@ def message(msg_id, content, **extra):
 
 
 class Hooks(ThreadingHTTPServer):
-    def __init__(self):
+    def __init__(self, hang=False):
         self.seen = []
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 outer.seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                if hang:
+                    time.sleep(60)  # takes the webhook and never answers
                 self.send_response(200)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -75,6 +77,7 @@ class Hooks(ThreadingHTTPServer):
 
 class Base(unittest.TestCase):
     delay_ms = 0
+    hang_hooks = False
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="wa-mp-")
@@ -85,7 +88,7 @@ class Base(unittest.TestCase):
         self.log = os.path.join(self.tmp, "bridge.log")
         os.makedirs(os.path.dirname(self.db))
         os.makedirs(self.events)
-        self.hooks = Hooks()
+        self.hooks = Hooks(self.hang_hooks)
         self.addCleanup(self.hooks.server_close)
         self.addCleanup(self.hooks.shutdown)
         self.port = free_port()
@@ -361,6 +364,18 @@ class OneBridge(Base):
             holder.bind(("127.0.0.1", self.port))
             holder.listen()
             self.assertIn("is in use", self.refused())
+
+
+class HangingWebhook(Base):
+    hang_hooks = True
+
+    def test_events_are_saved_and_the_post_is_given_up(self):
+        self.start()
+        for i in range(10):
+            self.emit(message(f"H{i}", "x"))
+        self.until(lambda: len(self.rows("SELECT 1 FROM messages WHERE id LIKE 'H%'")) == 10, 5,
+                   "rows, while the first webhook still hangs")
+        self.until(lambda: len(self.hooks.seen) >= 2, 15, "the first POST to time out and the next to go")
 
 
 if __name__ == "__main__":

@@ -188,7 +188,8 @@ To run separate bridge and MCP processes instead, start `whatsapp-mcp-blood brid
 A write that fails (usually another process holding the lock) is held in `<WHATSAPP_DB_PATH>.pending`
 and saved, in order, once the database takes it. Rows the database can never take go to
 `<WHATSAPP_DB_PATH>.failed`, which nothing deletes. Both hold message data and are created `0600`.
-The webhook does not wait for any of this.
+The webhook does not wait for any of this. Webhooks are posted from their own queue (10s limit
+each, 1000 waiting), so a receiver that hangs cannot hold events up.
 
 ### One bridge per session
 
