@@ -813,6 +813,10 @@ priv fn apply_message(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fai
     let push_name = c.str_or("push_name", "") catch { std.json.Bad { .. } => "" }
     let chat_name = if !is_group_jid(chat_jid) && !is_from_me { push_name } else { "" }
     let input = build_msg_input_from_cursor(c)
+    // Protocol traffic carries nothing to show and must not move the chat up or mark it unread.
+    if input.content.is_empty() && input.media_type.is_empty() {
+        return
+    }
     s.store_chat(chat_jid, chat_name, ts)?
     s.store_message(input)?
 }
@@ -837,7 +841,7 @@ priv fn apply_history_sync(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs 
                 let next = msgs.next_elem() catch { std.json.Bad { .. } => break }
                 let .Some(mc) = next else { break }
                 let input = build_msg_input_from_cursor(mc)
-                if !input.chat_jid.is_empty() && !input.id.is_empty() {
+                if !input.chat_jid.is_empty() && !input.id.is_empty() && !(input.content.is_empty() && input.media_type.is_empty()) {
                     s.store_chat(input.chat_jid, "", input.timestamp)?
                     s.store_message(input)?
                 }
