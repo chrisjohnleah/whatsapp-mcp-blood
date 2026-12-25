@@ -23,6 +23,7 @@ test:
 process-test: $(ENGINE_LIB)
 	$(BLOOD) build whatsapp_mcp_blood.main -o .blood/bridge-test
 	WA_SEND_DISABLED=1 python3 tests/multiprocess_test.py
+	python3 -B tests/mcp_guards_test.py
 
 check:
 	$(BLOOD) check

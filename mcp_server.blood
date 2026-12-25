@@ -27,7 +27,8 @@ pub struct McpConfig {
     /// Optional executable path (`WHATSAPP_SEND_HOOK`) invoked before outbound sends.
     /// Receives `[tool, recipient, message, media_path]` as argv.
     /// Exit 0 allows (optional JSON stdout `{"allow":true,"message":"..."}` transforms text;
-    /// `{"allow":false,"reason":"..."}` blocks). Non-zero exit fails closed using stderr.
+    /// `{"allow":false,"reason":"..."}` blocks). Non-zero exit, any other output, a hook that
+    /// cannot be run and one still running after 8s all block.
     pub send_hook: str = "",
 }
 
@@ -93,8 +94,13 @@ priv fn run_send_hook(
         },
     }
     let body = out.stdout.trim()
-    if body.is_empty() || !body.starts_with("{") {
+    if body.is_empty() {
         return Result<str, str>.Ok(message.clone())
+    }
+    // A refusal we cannot read must not pass as consent.
+    let parsed = try std.json.Value.parse(body)
+    if !body.starts_with("{") || parsed is .Err(_) {
+        return Result<str, str>.Err("send hook gave unreadable output")
     }
     let root = std.json.Cursor.new(std.bytes.of_str(body))
     let allowed = root.bool_or("allow", true) catch { std.json.Bad { .. } => true }
@@ -113,7 +119,7 @@ priv fn is_outbound_write_tool(tool_name: str) -> bool {
     match tool_name {
         "send_message" | "send_file" | "send_audio_message" | "send_reaction"
         | "create_group" | "update_group_participants" | "set_group_name"
-        | "edit_message" | "delete_message" => true,
+        | "edit_message" | "delete_message" | "mark_as_read" => true,
         _ => false,
     }
 }

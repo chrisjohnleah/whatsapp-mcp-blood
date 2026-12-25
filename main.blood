@@ -22,6 +22,8 @@ priv fn usage_text() -> str {
       WHATSAPP_API_URL                        Bridge REST URL for mcp mode
       WEBHOOK_URL / WEBHOOK_ENABLED           Outbound webhook delivery settings
       WA_ALLOW_OWN_MESSAGE_CHANGES=1          Enable edit_message and delete_message MCP tools
+      WA_SEND_DISABLED=1                      Refuse every MCP tool that changes anything on WhatsApp
+      WHATSAPP_SEND_HOOK                      Program that may block or rewrite each MCP send
     """
 }
 
@@ -195,9 +197,7 @@ priv fn run_mcp_mode(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, htt
         },
     }
     let store = std.sync.Shared.new_mutex(move st)
-    let mcp_cfg = McpConfig {
-        allow_own_message_changes: cfg.allow_own_message_changes,
-    }
+    let mcp_cfg = McpConfig.from_env()
     let token = load_bridge_token_readonly(cfg.bridge_token, cfg.whatsmeow_db_path) ?? ""
 
     let s_mcp = store.share()
@@ -240,9 +240,7 @@ priv fn run_serve_mode(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, s
     }
     let store = std.sync.Shared.new_mutex(move st)
     let typing = std.sync.Shared.new_mutex(TypingStore.new())
-    let mcp_cfg = McpConfig {
-        allow_own_message_changes: cfg.allow_own_message_changes,
-    }
+    let mcp_cfg = McpConfig.from_env()
 
     if offline {
         let s_mcp = store.share()
