@@ -478,6 +478,20 @@ class Names(Base):
         self.assertEqual(self.name("440000000004@s.whatsapp.net"), "")
 
 
+class OwnMessages(Base):
+    def test_each_edit_and_delete_leaves_an_audit_line(self):
+        self.start()
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.emit(dict(message("MINE", "first words"), is_from_me=True, timestamp=now))
+        self.until(lambda: self.rows("SELECT 1 FROM messages WHERE id='MINE'"), 20, "our message")
+        for path, extra in (("/edit", {"text": "second words"}), ("/revoke", {})):
+            self.assertEqual(self.api("POST", path, dict(extra, chat_jid=CHAT, message_id="MINE"))[0], 200)
+        mark = "[own-message-audit] "
+        lines = [json.loads(line.split(mark, 1)[1]) for line in self.logs().splitlines() if mark in line]
+        self.assertEqual([(a["action"], a["old_text"], a["new_text"], a["status"]) for a in lines],
+                         [("edit", "first words", "second words", 200), ("delete", "second words", "", 200)])
+
+
 class Calls(Base):
     def test_a_call_ends_missed_ended_or_rejected(self):
         self.start()
@@ -508,20 +522,26 @@ class Media(Base):
             f.write(self.PNG)
         self.start()
         link = dict(url="https://example.invalid/f")
+        status = message("STATUS", "", media_type="document", filename="s.pdf", **link)
+        self.emit(dict(status, chat_jid="status@broadcast"))  # as Go: never downloaded
         self.emit(message("DOC", "", media_type="document", filename="a.pdf", **link))
         self.emit(message("PIC", "", media_type="image", filename="a.jpg", **link))
         self.until(lambda: any(h.get("messageId") == "PIC" for h in self.hooks.seen), 20, "the picture's webhook")
         return next(h for h in self.hooks.seen if h.get("messageId") == "PIC")
 
     def fetched(self):
+        """The message ids asked for: one line of the log each."""
         path = os.path.join(self.events, "download.jpg.log")
-        return self.read(path).split() if os.path.exists(path) else []
+        lines = self.read(path).splitlines() if os.path.exists(path) else []
+        return sorted(json.loads(line)["message_id"] for line in lines if line)
 
     def test_files_are_fetched_and_a_picture_goes_in_its_webhook(self):
         hook = self.arrive()
         self.assertEqual(base64.b64decode(hook["mediaBase64"]), self.PNG)
         self.assertEqual(hook["mimeType"], "image/png")
-        self.until(lambda: len(self.fetched()) >= 2, 10, "both files fetched")
+        self.until(lambda: {"DOC", "PIC"} <= set(self.fetched()), 10, "both files fetched")
+        time.sleep(1)
+        self.assertEqual(self.fetched(), ["DOC", "PIC"])
 
     def test_switched_off_nothing_is_fetched(self):
         hook = self.arrive(WHATSAPP_AUTO_DOWNLOAD_MEDIA="false")
