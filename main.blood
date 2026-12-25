@@ -24,6 +24,8 @@ priv fn usage_text() -> str {
       WA_ALLOW_OWN_MESSAGE_CHANGES=1          Enable edit_message and delete_message MCP tools
       WA_SEND_DISABLED=1                      Refuse every MCP tool that changes anything on WhatsApp
       WHATSAPP_SEND_HOOK                      Program that may block or rewrite each MCP send
+      HW_OUTBOUND_GUARD                       Script that may refuse an MCP send by exiting 3
+                                              (default ~/.config/whatsapp-mcp/outbound-guard.py)
     """
 }
 

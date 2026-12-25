@@ -1,0 +1,106 @@
+namespace whatsapp_mcp_blood
+
+// Checks and preparation every outbound tool runs before anything reaches the
+// bridge. Each one mirrors the Python server it replaces.
+
+priv fn first_chars(s: str, n: u64) -> str {
+    let out = ""
+    let taken = 0u64
+    for c in std.text.chars(s) {
+        if taken == n {
+            break
+        }
+        std.text.push_char(mut out, c)
+        taken += 1u64
+    }
+    out
+}
+
+/// Why `quoted_message_id` may not be quoted in `recipient`'s chat, if it may not.
+/// A quote-reply must name a real message in that chat; fails closed.
+priv fn quoted_refusal(recipient: str, quoted_message_id: str) -> Option<str> needs { StoreBackend } {
+    if quoted_message_id.is_empty() {
+        return .None
+    }
+    let qid = quoted_message_id.trim()
+    let shown = first_chars(qid, 40u64)
+    if std.text.upper(qid).starts_with("MSG-") {
+        return .Some("fixture quoted id $shown")
+    }
+    let bare = recipient.trim()
+    let chat = if !bare.is_empty() && !bare.contains("@") { "$bare@s.whatsapp.net" } else { bare.clone() }
+    if StoreBackend.get_message_sender_json(chat, qid).is_none() {
+        return .Some("quoted id $shown not in chat $chat")
+    }
+    .None
+}
+
+/// Runs the operator's outbound guard: `python3 <script> --workers-live ...`.
+/// Only exit 3 refuses. A missing, broken or slow guard must not black-hole chat.
+/// It never rewrites the message.
+priv fn guard_refusal(script: str, recipient: str, message: str) -> Option<str> needs { std.sys.Process } {
+    if script.is_empty() {
+        return .None
+    }
+    let cmd = std.sys.command("python3")
+    cmd.args = [script.clone(), "--workers-live", "--message", message.clone(), "--recipient", recipient.clone()]
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = 8_000_000_000u64
+    let _ = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => {
+            if output.status != std.sys.Exit.Code(3) {
+                return .None
+            }
+            let reason = last_nonempty_line(output.stderr)
+            return .Some(if reason.is_empty() { "outbound guard refused" } else { reason })
+        },
+        std.sys.IoError { .. } => return .None,
+    }
+    .None
+}
+
+/// True for a regular file, or a link that leads to one.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    match st.kind {
+        .File => true,
+        .Symlink => std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false },
+        _ => false,
+    }
+}
+
+priv fn remove_quietly(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(path))
+}
+
+/// Converts audio to Opus in an Ogg container, which WhatsApp needs for a voice
+/// note. Returns the path of a temporary `.ogg` the caller removes after sending.
+priv fn opus_ogg_temp(input: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let held = std.fs_ops.TempFile.create("wa_voice_") catch {
+        std.sys.IoError { .. } => return Result<str, str>.Err("could not create a temporary file"),
+    }
+    let base = std.fs_ops.TempFile.path(held)
+    std.fs_ops.TempFile.remove(move held)
+    let out = "$base.ogg"
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = [
+        "-nostdin", "-i", input.clone(), "-c:a", "libopus", "-b:a", "32k", "-ar", "24000",
+        "-application", "voip", "-vbr", "on", "-compression_level", "10", "-frame_duration", "60",
+        "-y", out.clone(),
+    ]
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = 300_000_000_000u64
+    let _ = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => {
+            remove_quietly(out)
+            return Result<str, str>.Err("Failed to convert audio. You likely need to install ffmpeg ${output.stderr}")
+        },
+        std.sys.IoError { .. } => {
+            remove_quietly(out)
+            return Result<str, str>.Err("[Errno 2] No such file or directory: 'ffmpeg'")
+        },
+    }
+    Result<str, str>.Ok(out)
+}

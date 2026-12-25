@@ -4,6 +4,7 @@
     make process-test        # or BRIDGE_BIN=... python3 tests/mcp_guards_test.py
 """
 
+import atexit
 import json
 import os
 import shutil
@@ -17,12 +18,18 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.environ.get("BRIDGE_BIN", os.path.join(REPO, ".blood", "bridge-test"))
 GROUP = "120363000000000001@g.us"
 ONE = ["440000000001"]
+# send_file and send_audio_message refuse a path that is not a file.
+MEDIA = tempfile.mkdtemp(prefix="wa-guards-media-")
+atexit.register(shutil.rmtree, MEDIA, ignore_errors=True)
+for _name in ("pic.jpg", "note.ogg"):
+    with open(os.path.join(MEDIA, _name), "w") as _empty:
+        pass
 
 # Every tool that changes something on WhatsApp.
 CHANGES = [
     ("send_message", {"recipient": GROUP, "message": "text"}),
-    ("send_file", {"recipient": GROUP, "media_path": "/nowhere/pic.jpg"}),
-    ("send_audio_message", {"recipient": GROUP, "media_path": "/nowhere/note.ogg"}),
+    ("send_file", {"recipient": GROUP, "media_path": os.path.join(MEDIA, "pic.jpg")}),
+    ("send_audio_message", {"recipient": GROUP, "media_path": os.path.join(MEDIA, "note.ogg")}),
     ("send_reaction", {"chat_jid": GROUP, "message_id": "IN1", "emoji": "+", "sender_jid": ONE[0]}),
     ("edit_message", {"chat_jid": GROUP, "message_id": "OWN1", "new_text": "new"}),
     ("delete_message", {"chat_jid": GROUP, "message_id": "OWN1"}),

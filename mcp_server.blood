@@ -30,21 +30,32 @@ pub struct McpConfig {
     /// `{"allow":false,"reason":"..."}` blocks). Non-zero exit, any other output, a hook that
     /// cannot be run and one still running after 8s all block.
     pub send_hook: str = "",
+    /// Outbound guard script (`HW_OUTBOUND_GUARD`), run as
+    /// `python3 <script> --workers-live --message M --recipient R`. Exit 3 refuses the
+    /// send with the last stderr line; anything else allows it. It never rewrites the
+    /// message. Empty disables it.
+    pub outbound_guard: str = "",
 }
 
 pub fn McpConfig.default() -> McpConfig {
     McpConfig {}
 }
 
-/// Loads `McpConfig` from `WA_ALLOW_OWN_MESSAGE_CHANGES=1`, `WA_SEND_DISABLED=1`, and `WHATSAPP_SEND_HOOK`.
+/// Loads `McpConfig` from `WA_ALLOW_OWN_MESSAGE_CHANGES=1`, `WA_SEND_DISABLED=1`,
+/// `WHATSAPP_SEND_HOOK` and `HW_OUTBOUND_GUARD`
+/// (default `~/.config/whatsapp-mcp/outbound-guard.py`).
 pub fn McpConfig.from_env() -> McpConfig needs { std.sys.Env } {
     let allow = (std.sys.Env.var("WA_ALLOW_OWN_MESSAGE_CHANGES") ?? "") == "1"
     let disabled = (std.sys.Env.var("WA_SEND_DISABLED") ?? "") == "1"
     let hook = (std.sys.Env.var("WHATSAPP_SEND_HOOK") ?? "").trim()
+    let home = std.sys.Env.var("HOME") ?? ""
+    let guard = std.sys.Env.var("HW_OUTBOUND_GUARD")
+        ?? if home.is_empty() { "" } else { "$home/.config/whatsapp-mcp/outbound-guard.py" }
     McpConfig {
         allow_own_message_changes: allow,
         send_disabled: disabled,
         send_hook: hook,
+        outbound_guard: guard,
     }
 }
 
@@ -182,6 +193,40 @@ priv fn tool_status_json(success: bool, message: str) -> str {
     w.finish()
 }
 
+priv fn blocked(id_json: str, reason: str) -> str {
+    jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "outbound blocked: $reason"), true))
+}
+
+priv fn media_refusal(recipient: str, media_path: str) -> Option<str> needs { std.sys.Fs } {
+    if recipient.is_empty() {
+        return .Some("Recipient must be provided")
+    }
+    if media_path.is_empty() {
+        return .Some("Media path must be provided")
+    }
+    if !is_file(media_path) {
+        return .Some("Media file not found: $media_path")
+    }
+    .None
+}
+
+/// The `/send` body for a file or voice note: optional fields only when set.
+priv fn media_payload(recipient: str, media_path: str, caption: str, qid: str, quoted_sender: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("recipient", recipient)
+    w.field_str("media_path", media_path)
+    if !caption.is_empty() {
+        w.field_str("message", caption)
+    }
+    if !qid.is_empty() {
+        w.field_str("quoted_message_id", qid)
+        w.field_str("quoted_sender_jid", quoted_sender)
+    }
+    w.end_object()
+    w.finish()
+}
+
 priv fn write_tool(
     mut w: std.json.Writer,
     name: str,
@@ -313,7 +358,7 @@ priv fn dispatch_tool_call(
     tool_name: str,
     args_json: str,
     cfg: McpConfig,
-) -> str needs { StoreBackend, EngineBackend, std.sys.Process } {
+) -> str needs { StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs, std.sys.Env } {
     if cfg.send_disabled && is_outbound_write_tool(tool_name) {
         return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "outbound blocked: WA_SEND_DISABLED (read-only seat)"), true))
     }
@@ -413,81 +458,89 @@ priv fn dispatch_tool_call(
                 .Err(reason) => return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "outbound blocked: $reason"), true)),
             }
             if has_internal_protocol(message) {
-                return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "outbound blocked: internal protocol"), true))
+                return blocked(id_json, "internal protocol")
             }
-            let payload = if message == raw_message {
-                args_json
-            } else {
-                let w = std.json.Writer.new()
-                w.begin_object()
-                w.field_str("recipient", recipient)
-                w.field_str("message", message)
-                let qid = opt_str_arg(args, "quoted_message_id")
-                if !qid.is_empty() {
-                    w.field_str("quoted_message_id", qid)
-                }
-                let qsj = opt_str_arg(args, "quoted_sender_jid")
-                if !qsj.is_empty() {
-                    w.field_str("quoted_sender_jid", qsj)
-                }
-                let qc = opt_str_arg(args, "quoted_content")
-                if !qc.is_empty() {
-                    w.field_str("quoted_content", qc)
-                }
-                let mentions_json = opt_str_list_json(args, "mentions")
-                if mentions_json != "[]" {
-                    w.key("mentions")
-                    w.raw(mentions_json) catch { std.json.Bad { .. } => () }
-                }
-                w.end_object()
-                w.finish()
+            if guard_refusal(cfg.outbound_guard, recipient, message) is .Some(reason) {
+                return blocked(id_json, reason)
             }
-            let resp = EngineBackend.call("send", payload)
+            let qid = opt_str_arg(args, "quoted_message_id")
+            if quoted_refusal(recipient, qid) is .Some(reason) {
+                return blocked(id_json, reason)
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("recipient", recipient)
+            w.field_str("message", message)
+            if !qid.is_empty() {
+                w.field_str("quoted_message_id", qid)
+                w.field_str("quoted_sender_jid", opt_str_arg(args, "quoted_sender_jid"))
+                w.field_str("quoted_content", opt_str_arg(args, "quoted_content"))
+            }
+            let mentions_json = opt_str_list_json(args, "mentions")
+            if mentions_json != "[]" && mentions_json != "null" {
+                w.key("mentions")
+                w.raw(mentions_json) catch { std.json.Bad { .. } => w.null() }
+            }
+            w.end_object()
+            let resp = EngineBackend.call("send", w.finish())
             jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
         },
         "send_file" => {
             let recipient = opt_str_arg(args, "recipient")
             let media_path = opt_str_arg(args, "media_path")
-            if recipient.is_empty() || media_path.is_empty() {
-                return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "recipient and media_path are required"), true))
+            if media_refusal(recipient, media_path) is .Some(problem) {
+                return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, problem), true))
             }
             let raw_caption = opt_str_arg(args, "caption")
             let caption = match run_send_hook(cfg.send_hook, "send_file", recipient, raw_caption, media_path) {
                 .Ok(m) => m,
-                .Err(reason) => return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "outbound blocked: $reason"), true)),
+                .Err(reason) => return blocked(id_json, reason),
             }
             if has_internal_protocol(caption) {
-                return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "outbound blocked: internal protocol"), true))
+                return blocked(id_json, "internal protocol")
             }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_str("recipient", recipient)
-            w.field_str("message", caption)
-            w.field_str("media_path", media_path)
-            w.field_str("quoted_message_id", opt_str_arg(args, "quoted_message_id"))
-            w.field_str("quoted_sender_jid", opt_str_arg(args, "quoted_sender_jid"))
-            w.end_object()
-            let resp = EngineBackend.call("send", w.finish())
+            if !caption.is_empty() {
+                if guard_refusal(cfg.outbound_guard, recipient, caption) is .Some(reason) {
+                    return blocked(id_json, reason)
+                }
+            }
+            let qid = opt_str_arg(args, "quoted_message_id")
+            if quoted_refusal(recipient, qid) is .Some(reason) {
+                return blocked(id_json, reason)
+            }
+            let quoted_sender = opt_str_arg(args, "quoted_sender_jid")
+            let resp = EngineBackend.call("send", media_payload(recipient, media_path, caption, qid, quoted_sender))
             jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
         },
         "send_audio_message" => {
             let recipient = opt_str_arg(args, "recipient")
             let media_path = opt_str_arg(args, "media_path")
-            if recipient.is_empty() || media_path.is_empty() {
-                return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "recipient and media_path are required"), true))
+            if media_refusal(recipient, media_path) is .Some(problem) {
+                return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, problem), true))
             }
             match run_send_hook(cfg.send_hook, "send_audio_message", recipient, "", media_path) {
                 .Ok(_) => (),
-                .Err(reason) => return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "outbound blocked: $reason"), true)),
+                .Err(reason) => return blocked(id_json, reason),
             }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_str("recipient", recipient)
-            w.field_str("media_path", media_path)
-            w.field_str("quoted_message_id", opt_str_arg(args, "quoted_message_id"))
-            w.field_str("quoted_sender_jid", opt_str_arg(args, "quoted_sender_jid"))
-            w.end_object()
-            let resp = EngineBackend.call("send", w.finish())
+            let qid = opt_str_arg(args, "quoted_message_id")
+            if quoted_refusal(recipient, qid) is .Some(reason) {
+                return blocked(id_json, reason)
+            }
+            let ready = media_path.ends_with(".ogg")
+            let path = if ready {
+                media_path.clone()
+            } else {
+                match opus_ogg_temp(media_path) {
+                    .Ok(converted) => converted,
+                    .Err(detail) => return jsonrpc_result(id_json, tool_text_result(tool_status_json(false,
+                        "Error converting file to opus ogg. You likely need to install ffmpeg: $detail"), true)),
+                }
+            }
+            let quoted_sender = opt_str_arg(args, "quoted_sender_jid")
+            let resp = EngineBackend.call("send", media_payload(recipient, path, "", qid, quoted_sender))
+            if !ready {
+                remove_quietly(path)
+            }
             jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
         },
         "send_reaction" => {
@@ -590,7 +643,10 @@ priv fn dispatch_tool_call(
                 .Err(reason) => return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "outbound blocked: $reason"), true)),
             }
             if has_internal_protocol(new_text) {
-                return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "outbound blocked: internal protocol"), true))
+                return blocked(id_json, "internal protocol")
+            }
+            if guard_refusal(cfg.outbound_guard, chat_jid, new_text) is .Some(reason) {
+                return blocked(id_json, reason)
             }
             let w = std.json.Writer.new()
             w.begin_object()
@@ -623,7 +679,9 @@ priv fn dispatch_tool_call(
 ///
 /// Returns `Option.None` for notifications (requests without an `id`), or
 /// `Option.Some(response_json)` for requests/errors that must be written to stdout.
-pub fn handle_mcp_line(line: str, cfg: McpConfig) -> Option<str> needs { StoreBackend, EngineBackend, std.sys.Process } {
+pub fn handle_mcp_line(line: str, cfg: McpConfig) -> Option<str>
+    needs { StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs, std.sys.Env }
+{
     let trimmed = line.trim()
     if trimmed.is_empty() {
         return Option.None
@@ -698,7 +756,10 @@ pub fn handle_mcp_line(line: str, cfg: McpConfig) -> Option<str> needs { StoreBa
 /// Runs the newline-delimited MCP JSON-RPC 2.0 server over stdio.
 ///
 /// Protocol messages go to stdout only; diagnostic logs must go to stderr via `eprintln`.
-pub fn serve_mcp_stdio(cfg: McpConfig) needs { std.sys.Stdio, StoreBackend, EngineBackend, std.sys.Process } fails { std.sys.IoError } {
+pub fn serve_mcp_stdio(cfg: McpConfig)
+    needs { std.sys.Stdio, StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError }
+{
     let chunk = std.bytes.Bytes.new()
     let pending = std.bytes.Bytes.new()
     while std.sys.Stdio.read_in(mut chunk)? > 0u64 {
