@@ -778,6 +778,13 @@ priv fn notify_message_event(
     let _ = dispatch_message_webhook(wh_cfg, payload)
 }
 
+priv fn name_group(mut s: Store, chat_jid: str, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
+    let subject = c.str_or("chat_name", "") catch { std.json.Bad { .. } => "" }
+    if is_group_jid(chat_jid) && !subject.is_empty() {
+        s.name_group_if_unnamed(chat_jid, subject)?
+    }
+}
+
 priv fn apply_message(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
     let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
     if chat_jid.is_empty() {
@@ -821,6 +828,7 @@ priv fn apply_message(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fai
             reaction.filename = target_id
             reaction.quoted_message_id = ""
             s.store_chat(chat_jid, chat_name, "")?
+            name_group(mut s, chat_jid, c)?
             s.store_message(reaction)?
         }
         return
@@ -832,6 +840,7 @@ priv fn apply_message(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fai
         return
     }
     s.store_chat(chat_jid, chat_name, ts)?
+    name_group(mut s, chat_jid, c)?
     s.store_message(input)?
 }
 

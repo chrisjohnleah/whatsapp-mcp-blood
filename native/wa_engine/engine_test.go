@@ -438,3 +438,34 @@ func TestAStuckSendIsGivenUpAndTheNextGetsItsTurn(t *testing.T) {
 		}
 	}
 }
+
+func TestAGroupMessageCarriesTheGroupsName(t *testing.T) {
+	group := types.NewJID("120363000000000001", types.GroupServer)
+	sender := types.NewJID("440000000001", types.DefaultUserServer)
+	client := whatsmeow.NewClient(&store.Device{}, waLog.Noop)
+	asked := 0
+	eng := &Engine{events: newEventQueue(8), origTS: map[string]time.Time{}}
+	eng.groupSubject = func(*whatsmeow.Client, types.JID) (string, error) {
+		asked++
+		return "First name", nil
+	}
+	named := func(want string) {
+		t.Helper()
+		eng.emitMessageEvent(client, &events.Message{
+			Info:    types.MessageInfo{ID: "M", MessageSource: types.MessageSource{Chat: group, Sender: sender, IsGroup: true}},
+			Message: &waE2E.Message{Conversation: proto.String("x")},
+		})
+		raw, ok := eng.events.Poll(0)
+		if !ok || !strings.Contains(raw, `"chat_name":"`+want+`"`) {
+			t.Fatalf("want %q in %s", want, raw)
+		}
+	}
+	named("First name")
+	named("First name")
+	if asked != 1 {
+		t.Fatalf("asked %d times", asked)
+	}
+	eng.handleEvent(client, &events.GroupInfo{JID: group, Name: &types.GroupName{Name: "Renamed"}})
+	eng.events.Poll(0)
+	named("Renamed")
+}

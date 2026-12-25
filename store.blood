@@ -3057,6 +3057,24 @@ pub fn Store.store_chat(mut s: Store, jid: str, name: str, last_message_time: st
     }
 }
 
+/// Names a group that has no real name yet. A name already there wins, so a replayed event
+/// cannot bring back an old one; renames arrive as their own event.
+pub fn Store.name_group_if_unnamed(mut s: Store, jid: str, name: str) needs { std.sys.Fs } fails { StoreError } {
+    let user = jid.replace("@g.us", "")
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(name),
+        bsqlite.OwnedVal.text(jid),
+        bsqlite.OwnedVal.text(user),
+        bsqlite.OwnedVal.text("Group $user"),
+    ]
+    let _ = s.db.exec_params(
+        "UPDATE chats SET name = ? WHERE jid = ? AND COALESCE(name, '') IN ('', ?, ?)",
+        params.view_of(),
+    ) catch {
+        e => fail db_err("name_group_if_unnamed", e)
+    }
+}
+
 pub fn Store.store_message(mut s: Store, msg: StoreMessageInput) needs { std.sys.Fs } fails { StoreError } {
     if msg.content == "" && msg.media_type == "" {
         return

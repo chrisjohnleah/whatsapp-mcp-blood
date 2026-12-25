@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -179,6 +180,9 @@ type Engine struct {
 	handlerID    atomic.Uint32
 
 	sendMu sync.Mutex // one send at a time, so each send's time limit starts at its turn
+
+	groupNames   sync.Map                                           // group JID -> subject, since message events carry none
+	groupSubject func(*whatsmeow.Client, types.JID) (string, error) // nil asks WhatsApp
 
 	origTSMu sync.Mutex
 	origTS   map[string]time.Time
@@ -495,6 +499,7 @@ func (e *Engine) handleEvent(client *whatsmeow.Client, evt any) {
 		}
 		if v.Name != nil {
 			ev["name"] = v.Name.Name
+			e.groupNames.Store(v.JID.String(), v.Name.Name)
 		}
 		if v.Ephemeral != nil {
 			exp := uint32(0)
@@ -542,6 +547,35 @@ func (e *Engine) emitCallEvent(eventName string, meta types.BasicCallMeta, callT
 	e.events.Push(marshalJSON(ev))
 }
 
+// groupName is a group's subject, looked up once: without it a group first seen in a message
+// stays nameless. A failed lookup is tried again with the next message.
+func (e *Engine) groupName(client *whatsmeow.Client, jid types.JID) string {
+	if jid.Server != types.GroupServer {
+		return ""
+	}
+	if name, ok := e.groupNames.Load(jid.String()); ok {
+		return name.(string)
+	}
+	lookup := e.groupSubject
+	if lookup == nil {
+		lookup = func(client *whatsmeow.Client, jid types.JID) (string, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			info, err := client.GetGroupInfo(ctx, jid)
+			if err != nil {
+				return "", err
+			}
+			return info.Name, nil
+		}
+	}
+	name, err := lookup(client, jid)
+	if err != nil || name == "" {
+		return ""
+	}
+	e.groupNames.Store(jid.String(), name)
+	return name
+}
+
 func (e *Engine) emitMessageEvent(client *whatsmeow.Client, msg *events.Message) {
 	if msg == nil || msg.Message == nil {
 		return
@@ -573,6 +607,9 @@ func (e *Engine) emitMessageEvent(client *whatsmeow.Client, msg *events.Message)
 		"is_group":   msg.Info.IsGroup,
 		"push_name":  msg.Info.PushName,
 		"content":    extractTextContent(raw),
+	}
+	if name := e.groupName(client, chat); name != "" {
+		ev["chat_name"] = name
 	}
 
 	if rxn := raw.GetReactionMessage(); rxn != nil {
@@ -663,7 +700,7 @@ func (e *Engine) emitHistorySyncEvent(client *whatsmeow.Client, hs *events.Histo
 		chatJID := resolved.String()
 		chatEntry := map[string]any{
 			"jid":                         chatJID,
-			"name":                        conv.GetName(),
+			"name":                        cmp.Or(conv.GetName(), e.groupName(client, resolved)),
 			"ephemeral_expiration":        conv.GetEphemeralExpiration(),
 			"ephemeral_setting_timestamp": conv.GetEphemeralSettingTimestamp(),
 		}
