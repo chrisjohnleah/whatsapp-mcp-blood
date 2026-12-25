@@ -529,6 +529,21 @@ class Media(Base):
         self.assertEqual(self.fetched(), [])
 
 
+class SlowDownloads(Base):
+    delay_ms = 3000
+
+    def test_documents_are_fetched_three_at_a_time(self):
+        log = os.path.join(self.events, "download.jpg.log")
+        with open(os.path.join(self.events, "download.jpg"), "wb") as f:
+            f.write(Media.PNG)
+        self.start()
+        began = time.time()
+        for i in range(3):
+            self.emit(message(f"D{i}", "", media_type="document", filename="a.pdf", url="https://example.invalid/f"))
+        self.until(lambda: os.path.exists(log) and self.read(log).count('"message_id"') == 3, 20, "three files")
+        self.assertLess(time.time() - began, 6, "fetched one at a time")
+
+
 class StartUp(Base):
     def test_hidden_identities_are_merged(self):
         self.start()

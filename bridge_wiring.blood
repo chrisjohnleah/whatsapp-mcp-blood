@@ -1182,7 +1182,8 @@ priv fn fetch_file(req: DownloadMediaRequest) -> str needs { EngineBackend, Stor
     std.json.Cursor.new(std.bytes.of_str(resp.body)).str_or("path", "") catch { std.json.Bad { .. } => "" }
 }
 
-/// Fetches queued files. A stopping bridge leaves the rest: they can be asked for later.
+/// Fetches queued files, three of these side by side (each file is held whole in memory while it
+/// arrives). A stopping bridge leaves the rest: they can be asked for later.
 priv fn fetch_files(files: std.sync.Channel<str>) needs { EngineBackend, StoreBackend, std.sys.Stdio } {
     loop {
         let ev = files.recv() catch { std.sync.ChannelClosed { .. } => break }
@@ -1314,7 +1315,7 @@ pub fn run_event_loop(
         }
         let fetcher = fork {
             provide { LiveStore(s_files) } {
-                fetch_files(files)
+                let _ = all { fetch_files(files), fetch_files(files), fetch_files(files) }
             }
         }
         // Zero, so events held by an earlier run are saved straight away.
