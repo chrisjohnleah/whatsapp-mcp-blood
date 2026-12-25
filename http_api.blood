@@ -807,6 +807,21 @@ priv fn handle_history(body: str) -> http.Response needs { EngineBackend, StoreB
     json_response(200u16, resp.body)
 }
 
+/// A stored message time in either form: the Go bridge wrote "2026-12-25 13:07:18+00:00", Blood
+/// has written RFC 3339. One without a zone is UTC, as Go's driver read it.
+pub fn stored_time_ns(stored: str) -> Option<i64> {
+    if stored.len() < 19 {
+        return .None
+    }
+    let t = if stored.byte(10) == 32u8 { "${stored[0..10]}T${stored[11..stored.len()]}" } else { stored.clone() }
+    let tail = t[19..t.len()]
+    if !tail.contains("Z") && !tail.contains("+") && !tail.contains("-") {
+        t = "${t}Z"
+    }
+    let parsed = std.time.parse_rfc3339(t) catch { std.Malformed { .. } => return .None }
+    .Some(parsed.ns)
+}
+
 priv fn handle_own_message(
     body: str,
     revoke: bool,
@@ -840,15 +855,14 @@ priv fn handle_own_message(
     if !revoke && content == req.text {
         return plain_error(400u16, "The new text is the same as the current text")
     }
-    if !sent_ts.is_empty() {
-        let parsed = std.time.parse_rfc3339(sent_ts) catch {
-            std.Malformed { .. } => std.time.Timestamp { ns: now_ns },
-        }
-        let window = if revoke { REVOKE_WINDOW_NS } else { EDIT_WINDOW_NS }
-        if now_ns - parsed.ns > window {
-            let label = if revoke { "2 days" } else { "15 minutes" }
-            return plain_error(409u16, "Too late: WhatsApp allows this within $label of sending")
-        }
+    let window = if revoke { REVOKE_WINDOW_NS } else { EDIT_WINDOW_NS }
+    let too_old = match stored_time_ns(sent_ts) {
+        .Some(sent_ns) => now_ns - sent_ns > window
+        .None => true
+    }
+    if too_old {
+        let label = if revoke { "2 days" } else { "15 minutes" }
+        return plain_error(409u16, "Too late: WhatsApp allows this within $label of sending")
     }
     if !EngineBackend.is_connected() {
         return plain_error(503u16, "Not connected to WhatsApp")

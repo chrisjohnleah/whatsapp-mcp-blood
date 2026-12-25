@@ -125,6 +125,16 @@ pub layer MockStore: StoreBackend {
         if message_id == "OLD_MSG" {
             return Option.Some("{\"id\":\"OLD_MSG\",\"content\":\"old text\",\"media_type\":\"\",\"timestamp\":\"2020-01-01T00:00:00Z\"}")
         }
+        for row in [
+            ("OLD_SPACE", "2020-01-01 00:00:00+00:00"),
+            ("OLD_NAIVE", "2020-01-01 00:00:00"),
+            ("OLD_SUMMER", "2026-12-24 12:30:00+01:00"),
+            ("NEW_SUMMER", "2026-12-24 12:50:00+01:00"),
+        ] {
+            if message_id == row.0 {
+                return Option.Some("{\"content\":\"old text\",\"media_type\":\"\",\"timestamp\":\"${row.1}\"}")
+            }
+        }
         if message_id == "MEDIA_MSG" {
             return Option.Some("{\"id\":\"MEDIA_MSG\",\"content\":\"\",\"media_type\":\"image\",\"timestamp\":\"2026-12-24T11:55:00Z\"}")
         }
@@ -488,4 +498,21 @@ test "a group photo is asked for the message's author, who must still be a membe
     assert seen.with_mutex { st => st.calls.len() == 1 && st.calls[0].payload_json.contains("\"sender_jid\":\"12025551234@s.whatsapp.net\"") }
     std.sync.Shared.release_mutex(move seen)
     std.sync.Shared.release_mutex(move engine_state)
+}
+
+test "the edit and delete time limits apply to rows in the Go bridge's time format" {
+    provide { MockEngineConnected, MockStore } {
+        for want in [
+            ("/api/edit", "OLD_SPACE", 409u16),
+            ("/api/edit", "OLD_NAIVE", 409u16),
+            ("/api/edit", "OLD_SUMMER", 409u16),
+            ("/api/edit", "NEW_SUMMER", 200u16),
+            ("/api/revoke", "OLD_SPACE", 409u16),
+            ("/api/revoke", "NEW_SUMMER", 200u16),
+        ] {
+            let body = "{\"chat_jid\":\"440000000001@s.whatsapp.net\",\"message_id\":\"${want.1}\",\"text\":\"fixed\"}"
+            let r = handle_http_request(.Post, want.0, "", "127.0.0.1:8080", "Bearer secret-test-token-1234567890", body, test_now_ns(), test_cfg(), TypingStore.new())
+            assert r.status == want.2
+        }
+    }
 }
