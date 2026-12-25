@@ -11,7 +11,7 @@ suite_old := python3 -B tests/old_suite/run.py
 suite_blood = $(BLOOD) test
 suite_parity := python3 -B tests/mcp_parity_test.py
 suite_guards := python3 -B tests/mcp_guards_test.py
-suite_go := cd $(ENGINE_DIR) && WA_SEND_DISABLED=1 go test ./...
+suite_go := cd $(ENGINE_DIR) && WA_SEND_DISABLED=1 go test -count=1 ./...
 suite_scripts := python3 -B tests/repair_chat_names_test.py && python3 -B tests/convert_message_times_test.py
 JOBS ?= 2
 OLD_SERVER_DIR ?= $(HOME)/Repositories/whatsapp-mcp/whatsapp-mcp-server
@@ -44,7 +44,8 @@ process-test: $(ENGINE_LIB)
 
 # Everything that must pass before a release: one build, then every suite, JOBS at a time,
 # each to its own log in .blood/release/. Needs the Python server's checkout with its .venv
-# (OLD_SERVER_DIR), ffmpeg and Go. Takes about TIME with JOBS=2.
+# (OLD_SERVER_DIR), ffmpeg and Go. Takes about 6 minutes with JOBS=2, most of it the slow
+# calls in the old-against-new comparison.
 release-check: $(ENGINE_LIB)
 	@test -x "$(OLD_SERVER_DIR)/.venv/bin/python" || { echo "release-check needs the Python server and its .venv (OLD_SERVER_DIR)"; exit 1; }
 	@command -v ffmpeg >/dev/null || { echo "release-check needs ffmpeg"; exit 1; }

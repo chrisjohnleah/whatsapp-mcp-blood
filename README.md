@@ -118,6 +118,7 @@ No QR re-scan is needed because `whatsmeow` reads your existing `whatsapp.db` se
 make build   # builds native/wa_engine/libwa_engine.a + whatsapp-mcp-blood
 make test    # runs blood test
 make process-test   # real processes against `bridge --offline`: locked database, slow sends
+make release-check  # every suite, before a release: about 6 minutes; needs the Python server, ffmpeg and Go
 make check   # type/effect check
 ```
 
