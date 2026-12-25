@@ -419,3 +419,31 @@ test "wa_ffi parses engine responses and exposes 7 C-ABI symbols" {
     assert !parse_engine_response("{\"ok\":false,\"error\":\"boom\"}").ok
     assert engine_error_message(parse_engine_response("{\"ok\":false,\"error\":\"boom\"}")) == "boom"
 }
+
+test "the send check refuses what the Go bridge refused, and nothing else" {
+    for leak in [
+        "WAKE_RESULT: handled\nSENT: yes\nwhatsapp-business__send_message(content=\"hi\")",
+        "Done.\nSENT: yes",
+        "sent : NO.",
+        "Sent:\n yes",
+        "VERIFIED : build",
+        "Evidence:",
+        "call send_message (x)",
+        "quoted_message_id = 3A",
+        "éé\nOpen_Items: none",
+    ] {
+        assert has_internal_protocol(leak)
+    }
+    for ordinary in [
+        "Got it. Glad that sorted it.\n\n- Webby",
+        "Sent: November invoice",
+        "Sent: notes from Tuesday",
+        "SENT: not yet",
+        "Sent: yesterday",
+        "  Verified: by the fitter",
+        "The door is verified: all good",
+        "Sent: the quote, no charge",
+    ] {
+        assert !has_internal_protocol(ordinary)
+    }
+}
