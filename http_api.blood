@@ -893,9 +893,22 @@ priv fn handle_group_profile(body: str) -> http.Response needs { EngineBackend, 
     if from_me {
         return plain_error(404u16, "Human group message required")
     }
-    let resp = EngineBackend.call("group_profile", body)
+    let member = sc.str_or("sender", "") catch { std.json.Bad { .. } => "" }
+    if member.is_empty() {
+        return plain_error(400u16, "Member unavailable")
+    }
+    // As Go: the photo asked for is the author's, and only while they are still in the group. The
+    // engine does both only when told who the author is.
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("chat_jid", req.chat_jid)
+    w.field_str("sender_jid", member)
+    w.end_object()
+    let resp = EngineBackend.call("group_profile", w.finish())
     if !resp.ok {
-        return plain_error(503u16, engine_error_message(resp))
+        let reason = engine_error_message(resp)
+        let status = if reason == "Current group member required" { 403u16 } else if reason == "invalid sender_jid" { 400u16 } else { 503u16 }
+        return plain_error(status, reason)
     }
     json_response(200u16, resp.body)
 }

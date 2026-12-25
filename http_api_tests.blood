@@ -474,3 +474,18 @@ test "an action the engine refused is not reported as done" {
     }
     std.sync.Shared.release_mutex(move engine_state)
 }
+
+test "a group photo is asked for the message's author, who must still be a member" {
+    let engine_state = std.sync.Shared.new_mutex(MockEngineState.new())
+    let seen = std.sync.Shared.share(engine_state)
+    engine_state.with_mutex { mut st =>
+        st.canned.insert("group_profile", parse_engine_response("{\"error\":\"Current group member required\"}"))
+    }
+    provide { MockEngine(engine_state), MockStore } {
+        let r = handle_http_request(.Post, "/api/group-profile", "", "127.0.0.1:8080", "Bearer secret-test-token-1234567890", "{\"chat_jid\":\"120363000000000001@g.us\",\"message_id\":\"M1\"}", test_now_ns(), test_cfg(), TypingStore.new())
+        assert r.status == 403u16
+    }
+    assert seen.with_mutex { st => st.calls.len() == 1 && st.calls[0].payload_json.contains("\"sender_jid\":\"12025551234@s.whatsapp.net\"") }
+    std.sync.Shared.release_mutex(move seen)
+    std.sync.Shared.release_mutex(move engine_state)
+}
