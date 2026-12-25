@@ -62,6 +62,12 @@ priv fn make_engine_init_config(cfg: Config) -> EngineInitConfig {
         full_history_pair: false,
         auto_download_media: cfg.auto_download_media,
         media_roots: cfg.media_roots.clone(),
+        private_files: [
+            cfg.db_path.clone(),
+            token_file_path(cfg.whatsmeow_db_path),
+            pending_path(cfg.db_path),
+            failed_path(cfg.db_path),
+        ],
     }
 }
 
@@ -78,7 +84,7 @@ priv fn under_bridge_lock(cfg: Config, f: || -> u8 from { f }) -> u8 needs { std
     let dir = store_dir_for_db(cfg.whatsmeow_db_path)
     let lock = "${dir}/.bridge.lock"
     // Already there, usually. If it truly cannot be made, the lock fails and says why.
-    let _: Option<()> = try { std.sys.Fs.create_dir(dir)? }
+    let _: Option<()> = try { std.sys.Fs.create_dir_mode(dir, 0o700)? }
     try {
         std.sys.Fs.with_lock(lock, .ExclusiveNonBlocking, f)?
     } catch {

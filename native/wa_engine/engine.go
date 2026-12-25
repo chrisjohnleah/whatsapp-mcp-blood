@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -37,6 +38,23 @@ type EngineConfig struct {
 	FullHistoryPair   bool     `json:"full_history_pair"`
 	AutoDownloadMedia *bool    `json:"auto_download_media"`
 	MediaRoots        []string `json:"media_roots"`
+	PrivateFiles      []string `json:"private_files"`
+}
+
+// lockDown keeps the message history, session keys and token to their owner: folders and files
+// already there are tightened, and the umask covers whatever is made later.
+func lockDown(dirs, files []string) {
+	syscall.Umask(0o077)
+	for _, dir := range dirs {
+		if filepath.Clean(dir) != "." { // never the folder somebody happened to start us in
+			_ = os.Chmod(dir, 0o700)
+		}
+	}
+	for _, file := range files {
+		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+			_ = os.Chmod(file+suffix, 0o600) // most of these do not exist
+		}
+	}
 }
 
 func (c EngineConfig) autoDownload() bool {
@@ -213,6 +231,8 @@ func initEngine(configJSON string) (*Engine, error) {
 			return nil, fmt.Errorf("create whatsapp_db_path dir %q: %w", dbDir, err)
 		}
 	}
+
+	lockDown([]string{cfg.StoreDir, filepath.Dir(cfg.WhatsAppDBPath)}, append(cfg.PrivateFiles, cfg.WhatsAppDBPath))
 
 	mediaRoots, err := resolveMediaRoots(cfg.MediaRoots)
 	if err != nil {

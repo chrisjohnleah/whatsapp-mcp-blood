@@ -1,18 +1,19 @@
 package main
 
 import (
-	"go.mau.fi/whatsmeow/proto/waWeb"
-	"go.mau.fi/whatsmeow/proto/waHistorySync"
-	"errors"
-	"crypto/sha256"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -556,6 +557,41 @@ func TestHistoryKeepsTheGroupAuthorAndWhatWasRead(t *testing.T) {
 	for _, want := range []string{`"sender":"440000000001"`, `"read_up_to":"2025-12-24T10:00:00Z"`} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("missing %s in %s", want, raw)
+		}
+	}
+}
+
+func TestTheStoreIsKeptToItsOwner(t *testing.T) {
+	old := syscall.Umask(0)
+	defer syscall.Umask(old)
+	dir := filepath.Join(t.TempDir(), "store")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	messages := filepath.Join(dir, "messages.db")
+	for _, f := range []string{messages, messages + "-wal", filepath.Join(dir, ".bridge-token")} {
+		if err := os.WriteFile(f, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := marshalJSON(map[string]any{
+		"store_dir": dir, "whatsapp_db_path": filepath.Join(dir, "whatsapp.db"),
+		"private_files": []string{messages, filepath.Join(dir, ".bridge-token")},
+	})
+	if _, err := initEngine(config); err != nil {
+		t.Fatal(err)
+	}
+	later := filepath.Join(dir, "later")
+	if err := os.WriteFile(later, nil, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]os.FileMode{
+		dir: 0o700, messages: 0o600, messages + "-wal": 0o600, later: 0o600,
+		filepath.Join(dir, ".bridge-token"): 0o600, filepath.Join(dir, "whatsapp.db"): 0o600,
+	} {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != want {
+			t.Errorf("%s: %v %v, want %v", filepath.Base(path), info.Mode().Perm(), err, want)
 		}
 	}
 }

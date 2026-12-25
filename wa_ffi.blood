@@ -29,6 +29,8 @@ pub struct EngineInitConfig {
     pub full_history_pair: bool = false,
     pub auto_download_media: bool = true,
     pub media_roots: Vec<str> = [],
+    /// Files the engine keeps to their owner, besides its own session database.
+    pub private_files: Vec<str> = [],
 }
 
 /// Connection status snapshot matching `GET /api/connection` and `wa_engine_status()`.
