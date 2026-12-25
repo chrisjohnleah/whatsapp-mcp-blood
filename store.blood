@@ -2980,7 +2980,8 @@ pub fn Store.get_message_receipts(mut s: Store, message_id: str, chat_jid: str) 
     for r in 0..rs.len() {
         let ch = cell_str(rs, r, 0)
         let reader = cell_str(rs, r, 1)
-        let kind = cell_str(rs, r, 2)
+        // Rows saved before the fix have delivered as a blank type.
+        let kind = if cell_str(rs, r, 2).is_empty() { "delivered" } else { cell_str(rs, r, 2) }
         let at = cell_str(rs, r, 3)
         let key = "$ch\t$reader"
         if !chats.contains(key) {

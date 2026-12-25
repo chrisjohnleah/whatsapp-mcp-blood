@@ -874,8 +874,14 @@ priv fn apply_receipt(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fai
     if chat_jid.is_empty() {
         return
     }
-    for id in ids {
-        s.store_receipt(chat_jid, sender, kind, id, ts)?
+    // whatsmeow's "delivered" type is the empty string. As Go: only other people's delivered,
+    // read and played receipts are kept.
+    let named = if kind.is_empty() { "delivered" } else { kind }
+    let is_from_me = c.bool_or("is_from_me", false) catch { std.json.Bad { .. } => false }
+    if !is_self_read && !is_from_me && (named == "delivered" || named == "read" || named == "played") {
+        for id in ids {
+            s.store_receipt(chat_jid, sender, named, id, ts)?
+        }
     }
     if is_self_read && !ts.is_empty() {
         s.update_chat_last_read(chat_jid, ts)?
