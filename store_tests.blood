@@ -637,3 +637,21 @@ test "a deleted database does not stop the next start" {
         }
     }
 }
+
+test "an open made from a forked task keeps the index too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("wa-shm-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db = std.path.join(tmp.path(), "messages.db")
+        t_seed(db)?
+        let _ = try std.sys.Fs.remove("$db-shm")
+        provide { JoinsNewShm, KeepShm } {
+            scope {
+                let opening = fork { t_open_and_read(db, false) }
+                std.time.sleep(std.time.millis(200)) // let a pool thread take it
+                assert(opening.join_ok() == "ok")
+            }
+        }
+        assert(std.sys.Fs.exists("$db-shm")?)
+    }
+}
