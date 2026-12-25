@@ -508,3 +508,28 @@ func TestEachMessagesDownloadHasItsOwnFile(t *testing.T) {
 		t.Fatalf("another message's file was returned: %v", got)
 	}
 }
+
+func TestContactCardsKeepTheirNumbersAndWhatTheyReplyTo(t *testing.T) {
+	for _, c := range []struct{ name, vcard, want string }{
+		{"Ann", "BEGIN:VCARD\nitem1.TEL;waid=1:+44 0000 000001\nitem1.X-ABLabel:Mobile\nEND:VCARD", "Ann (+44 0000 000001)"},
+		{"Ann", "TEL;type=CELL:+44 0000\r\n  000001\r\nTEL;type=WORK:+44 0000 000002", "Ann (+44 0000 000001, +44 0000 000002)"},
+		{"Ann", "TEL;VALUE=uri:tel:+440000000001", "Ann (+440000000001)"},
+		{"", "item1.TEL:+440000000001", " (+440000000001)"},
+		{"Ann", "FN:Ann", "Ann"},
+		{"", "FN:", ""},
+	} {
+		if got := formatContactContent(c.name, c.vcard); got != c.want {
+			t.Errorf("%q: got %q, want %q", c.vcard, got, c.want)
+		}
+	}
+	info := &waE2E.ContextInfo{StanzaID: proto.String("ORIG"), Participant: proto.String("440000000001@s.whatsapp.net"),
+		QuotedMessage: &waE2E.Message{Conversation: proto.String("quoted")}, MentionedJID: []string{"440000000001@s.whatsapp.net"}}
+	for _, m := range []*waE2E.Message{
+		{ContactMessage: &waE2E.ContactMessage{ContextInfo: info}},
+		{ContactsArrayMessage: &waE2E.ContactsArrayMessage{ContextInfo: info}},
+	} {
+		if id, _, text := extractQuotedMessageInfo(m); id != "ORIG" || text != "quoted" || len(extractMentionedJIDs(m)) != 1 {
+			t.Errorf("a reply made with a card lost its context: %q %q", id, text)
+		}
+	}
+}

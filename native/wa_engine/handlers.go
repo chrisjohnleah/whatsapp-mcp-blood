@@ -303,26 +303,35 @@ func extractTextContent(msg *waProto.Message) string {
 	return ""
 }
 
+// formatContactContent is a shared card as searchable text: the name and every phone number. The
+// card is the only copy there is. "" when it has neither.
 func formatContactContent(displayName, vcard string) string {
-	var phones []string
-	for _, line := range strings.Split(strings.ReplaceAll(vcard, "\r\n", "\n"), "\n") {
-		upper := strings.ToUpper(line)
-		if strings.HasPrefix(upper, "TEL") {
-			if idx := strings.IndexByte(line, ':'); idx >= 0 {
-				num := strings.TrimSpace(line[idx+1:])
-				if num != "" {
-					phones = append(phones, num)
-				}
-			}
-		}
-	}
-	if displayName == "" && len(phones) == 0 {
-		return ""
-	}
+	phones := extractVCardPhones(vcard)
 	if len(phones) > 0 {
 		return fmt.Sprintf("%s (%s)", displayName, strings.Join(phones, ", "))
 	}
 	return displayName
+}
+
+// extractVCardPhones returns every TEL value. iPhone cards group properties ("item1.TEL"), long
+// lines are folded, and some values are "tel:+44..." URIs.
+func extractVCardPhones(vcard string) []string {
+	var phones []string
+	vcard = strings.NewReplacer("\r\n ", "", "\r\n\t", "", "\n ", "", "\n\t", "").Replace(vcard)
+	for _, line := range strings.Split(vcard, "\n") {
+		line = strings.TrimSpace(line)
+		prop := line
+		if i := strings.IndexAny(prop, ";:"); i != -1 {
+			prop = prop[:i]
+		}
+		prop = prop[strings.LastIndex(prop, ".")+1:]
+		if i := strings.LastIndex(line, ":"); i != -1 && strings.EqualFold(prop, "TEL") {
+			if phone := strings.TrimSpace(line[i+1:]); phone != "" {
+				phones = append(phones, phone)
+			}
+		}
+	}
+	return phones
 }
 
 func extractQuotedMessageInfo(msg *waProto.Message) (quotedMessageID, quotedSender, quotedContent string) {
@@ -342,6 +351,10 @@ func extractQuotedMessageInfo(msg *waProto.Message) (quotedMessageID, quotedSend
 		ctx = msg.GetDocumentMessage().GetContextInfo()
 	case msg.GetAudioMessage() != nil:
 		ctx = msg.GetAudioMessage().GetContextInfo()
+	case msg.GetContactMessage() != nil:
+		ctx = msg.GetContactMessage().GetContextInfo()
+	case msg.GetContactsArrayMessage() != nil:
+		ctx = msg.GetContactsArrayMessage().GetContextInfo()
 	case msg.GetStickerMessage() != nil:
 		ctx = msg.GetStickerMessage().GetContextInfo()
 	}
@@ -369,6 +382,10 @@ func extractMentionedJIDs(msg *waProto.Message) []string {
 		ctx = msg.GetDocumentMessage().GetContextInfo()
 	case msg.GetAudioMessage() != nil:
 		ctx = msg.GetAudioMessage().GetContextInfo()
+	case msg.GetContactMessage() != nil:
+		ctx = msg.GetContactMessage().GetContextInfo()
+	case msg.GetContactsArrayMessage() != nil:
+		ctx = msg.GetContactsArrayMessage().GetContextInfo()
 	}
 	if ctx == nil {
 		return nil
