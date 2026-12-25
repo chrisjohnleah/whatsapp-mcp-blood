@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 )
 
@@ -268,5 +270,26 @@ func TestGroupValidation(t *testing.T) {
 	}
 	if _, err := validateGroupName(""); err == nil {
 		t.Fatal("expected empty group name to be rejected")
+	}
+}
+
+func TestSendFailureSaysWhenDeliveryIsUnknown(t *testing.T) {
+	for _, err := range []error{
+		whatsmeow.ErrMessageTimedOut,
+		whatsmeow.ErrIQTimedOut,
+		&whatsmeow.DisconnectedError{Action: "message send"},
+	} {
+		if got := sendFailureMessage(err); !strings.HasPrefix(got, "Delivery unknown") {
+			t.Errorf("%v: %q", err, got)
+		}
+	}
+	for _, err := range []error{
+		whatsmeow.ErrNotConnected,
+		fmt.Errorf("failed to get group members: %w", whatsmeow.ErrIQTimedOut),
+		&whatsmeow.DisconnectedError{Action: "info query"},
+	} {
+		if got := sendFailureMessage(err); !strings.HasPrefix(got, "Error sending message") {
+			t.Errorf("%v: %q", err, got)
+		}
 	}
 }

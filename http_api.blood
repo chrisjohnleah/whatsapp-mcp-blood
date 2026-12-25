@@ -581,7 +581,8 @@ priv fn handle_send(body: str) -> http.Response needs { EngineBackend, StoreBack
         return json_status(403u16, false, "outbound blocked: internal protocol")
     }
     let resp = EngineBackend.call("send", std.json.encode(req))
-    if !resp.ok {
+    let sent = std.json.Cursor.new(std.bytes.of_str(resp.body))
+    if !resp.ok || !(sent.bool_or("success", true) catch { std.json.Bad { .. } => true }) {
         return json_status(500u16, false, engine_error_message(resp))
     }
     // whatsmeow emits no event for a message this client sent itself, so it is saved here or never.
@@ -1028,23 +1029,26 @@ pub fn handle_http_request(
 
 /// Registers all REST API routes on a `pkg/http` `RouterBuilder`.
 pub fn register_rest_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    // Anything that can wait on WhatsApp or on the database runs on a worker, so one slow
+    // send holds nobody else up. Health, connection and typing state answer from the reactor.
+    let blocking = http.BodyPlan.Worker {}
     b.add(.Get, "/api/health", ROUTE_HEALTH)?
     b.add(.Get, "/api/connection", ROUTE_CONNECTION)?
-    b.add(.Post, "/api/connection/reconnect", ROUTE_CONNECTION_RECONNECT)?
-    b.add(.Post, "/api/send", ROUTE_SEND)?
-    b.add(.Post, "/api/mark-read", ROUTE_MARK_READ)?
-    b.add(.Post, "/api/react", ROUTE_REACT)?
-    b.add(.Post, "/api/download", ROUTE_DOWNLOAD)?
+    b.add_with_plan(.Post, "/api/connection/reconnect", ROUTE_CONNECTION_RECONNECT, blocking)?
+    b.add_with_plan(.Post, "/api/send", ROUTE_SEND, blocking)?
+    b.add_with_plan(.Post, "/api/mark-read", ROUTE_MARK_READ, blocking)?
+    b.add_with_plan(.Post, "/api/react", ROUTE_REACT, blocking)?
+    b.add_with_plan(.Post, "/api/download", ROUTE_DOWNLOAD, blocking)?
     b.add(.Get, "/api/typing", ROUTE_TYPING_GET)?
-    b.add(.Post, "/api/typing", ROUTE_TYPING_POST)?
-    b.add(.Post, "/api/history", ROUTE_HISTORY)?
-    b.add(.Post, "/api/edit", ROUTE_EDIT)?
-    b.add(.Post, "/api/revoke", ROUTE_REVOKE)?
-    b.add(.Post, "/api/group-profile", ROUTE_GROUP_PROFILE)?
-    b.add(.Post, "/api/group/create", ROUTE_GROUP_CREATE)?
-    b.add(.Post, "/api/group/participants", ROUTE_GROUP_PARTICIPANTS)?
-    b.add(.Post, "/api/group/name", ROUTE_GROUP_NAME)?
-    b.add(.Get, "/api/messages", ROUTE_MESSAGES)?
+    b.add_with_plan(.Post, "/api/typing", ROUTE_TYPING_POST, blocking)?
+    b.add_with_plan(.Post, "/api/history", ROUTE_HISTORY, blocking)?
+    b.add_with_plan(.Post, "/api/edit", ROUTE_EDIT, blocking)?
+    b.add_with_plan(.Post, "/api/revoke", ROUTE_REVOKE, blocking)?
+    b.add_with_plan(.Post, "/api/group-profile", ROUTE_GROUP_PROFILE, blocking)?
+    b.add_with_plan(.Post, "/api/group/create", ROUTE_GROUP_CREATE, blocking)?
+    b.add_with_plan(.Post, "/api/group/participants", ROUTE_GROUP_PARTICIPANTS, blocking)?
+    b.add_with_plan(.Post, "/api/group/name", ROUTE_GROUP_NAME, blocking)?
+    b.add_with_plan(.Get, "/api/messages", ROUTE_MESSAGES, blocking)?
 }
 
 priv fn route_path_for_id(id: u32) -> str {
@@ -1070,6 +1074,80 @@ priv fn route_path_for_id(id: u32) -> str {
     }
 }
 
+/// Authenticates and dispatches one request, on the reactor or on a worker.
+priv fn rest_reply(
+    mut req: http.Request,
+    cfg: ApiConfig,
+    typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
+) -> http.Response needs { EngineBackend, StoreBackend, std.sys.Clock } {
+    let host = req.header("host") ?? ""
+    let auth = req.header("authorization") ?? ""
+    let auth_status = auth_check(host, auth, cfg.token, cfg.allowed_hosts.view_of())
+    if auth_status == 403u16 {
+        return plain_error(403u16, "Forbidden: host not allowed")
+    }
+    if auth_status == 401u16 {
+        return http.Response.text(401u16, "Unauthorized")
+            .with_header("WWW-Authenticate", "Bearer realm=\"whatsapp-bridge\"")
+    }
+    let route_id = req.route_id()
+    let now_ns = std.sys.Clock.wall().ns
+    // Fast path for non-typing routes avoids locking the TypingStore mutex and
+    // avoids allocating query/body strings when empty.
+    if route_id == ROUTE_HEALTH {
+        return handle_health(now_ns)
+    }
+    if route_id == ROUTE_CONNECTION {
+        return handle_connection()
+    }
+    if route_id == ROUTE_MESSAGES {
+        let qbytes = req.query()
+        let query = if qbytes.len == 0u64 {
+            ""
+        } else {
+            std.text.from_utf8_slice(qbytes) catch { std.Malformed { .. } => "" }
+        }
+        return handle_messages_get(query)
+    }
+    let method = req.method()
+    let path = route_path_for_id(route_id)
+    let qbytes = req.query()
+    let query = if qbytes.len == 0u64 {
+        ""
+    } else {
+        std.text.from_utf8_slice(qbytes) catch { std.Malformed { .. } => "" }
+    }
+    let bbytes = req.body_bytes()
+    let body = if bbytes.len == 0u64 {
+        ""
+    } else {
+        std.text.from_utf8_slice(bbytes) catch { std.Malformed { .. } => "" }
+    }
+    let res = if route_id == ROUTE_TYPING_GET {
+        typing.with_mutex { ts =>
+            handle_typing_get(query, now_ns, ts)
+        }
+    } else {
+        match (path, method) {
+            ("/api/connection/reconnect", .Post) => handle_connection_reconnect(),
+            ("/api/send", .Post) => handle_send(body),
+            ("/api/mark-read", .Post) => handle_mark_read(body, now_ns),
+            ("/api/react", .Post) => handle_react(body),
+            ("/api/download", .Post) => handle_download(body),
+            ("/api/typing", .Post) => handle_typing_post(body),
+            ("/api/history", .Post) => handle_history(body),
+            ("/api/edit", .Post) => handle_own_message(body, false, now_ns),
+            ("/api/revoke", .Post) => handle_own_message(body, true, now_ns),
+            ("/api/group-profile", .Post) => handle_group_profile(body),
+            ("/api/group/create", .Post) => handle_group_create(body),
+            ("/api/group/participants", .Post) => handle_group_participants(body),
+            ("/api/group/name", .Post) => handle_group_name(body),
+            _ => plain_error(404u16, "Not found"),
+        }
+    }
+    res
+}
+
 /// `http.Exchange` layer wiring all REST routes into `http.BoundServer` / `http.TestServer`.
 pub layer RestExchange(
     cfg: ApiConfig,
@@ -1080,101 +1158,65 @@ pub layer RestExchange(
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        let host = req.header("host") ?? ""
-        let auth = req.header("authorization") ?? ""
-        let auth_status = auth_check(host, auth, cfg.token, cfg.allowed_hosts.view_of())
-        if auth_status == 403u16 {
-            return http.Outcome.Reply(plain_error(403u16, "Forbidden: host not allowed"))
-        }
-        if auth_status == 401u16 {
-            return http.Outcome.Reply(
-                http.Response.text(401u16, "Unauthorized")
-                    .with_header("WWW-Authenticate", "Bearer realm=\"whatsapp-bridge\""),
-            )
-        }
-        let route_id = req.route_id()
-        let now_ns = std.sys.Clock.wall().ns
-        // Fast path for non-typing routes avoids locking the TypingStore mutex and
-        // avoids allocating query/body strings when empty.
-        if route_id == ROUTE_HEALTH {
-            return http.Outcome.Reply(handle_health(now_ns))
-        }
-        if route_id == ROUTE_CONNECTION {
-            return http.Outcome.Reply(handle_connection())
-        }
-        if route_id == ROUTE_MESSAGES {
-            let qbytes = req.query()
-            let query = if qbytes.len == 0u64 {
-                ""
-            } else {
-                std.text.from_utf8_slice(qbytes) catch { std.Malformed { .. } => "" }
-            }
-            return http.Outcome.Reply(handle_messages_get(query))
-        }
-        let method = req.method()
-        let path = route_path_for_id(route_id)
-        let qbytes = req.query()
-        let query = if qbytes.len == 0u64 {
-            ""
-        } else {
-            std.text.from_utf8_slice(qbytes) catch { std.Malformed { .. } => "" }
-        }
-        let bbytes = req.body_bytes()
-        let body = if bbytes.len == 0u64 {
-            ""
-        } else {
-            std.text.from_utf8_slice(bbytes) catch { std.Malformed { .. } => "" }
-        }
-        let res = if route_id == ROUTE_TYPING_GET {
-            typing.with_mutex { ts =>
-                handle_typing_get(query, now_ns, ts)
-            }
-        } else {
-            match (path, method) {
-                ("/api/connection/reconnect", .Post) => handle_connection_reconnect(),
-                ("/api/send", .Post) => handle_send(body),
-                ("/api/mark-read", .Post) => handle_mark_read(body, now_ns),
-                ("/api/react", .Post) => handle_react(body),
-                ("/api/download", .Post) => handle_download(body),
-                ("/api/typing", .Post) => handle_typing_post(body),
-                ("/api/history", .Post) => handle_history(body),
-                ("/api/edit", .Post) => handle_own_message(body, false, now_ns),
-                ("/api/revoke", .Post) => handle_own_message(body, true, now_ns),
-                ("/api/group-profile", .Post) => handle_group_profile(body),
-                ("/api/group/create", .Post) => handle_group_create(body),
-                ("/api/group/participants", .Post) => handle_group_participants(body),
-                ("/api/group/name", .Post) => handle_group_name(body),
-                _ => plain_error(404u16, "Not found"),
-            }
-        }
-        http.Outcome.Reply(move res)
+        http.Outcome.Reply(rest_reply(mut req, cfg, typing))
     }
 }
+
+/// The same handling for the blocking routes, run on the worker pool.
+pub layer RestWorker(
+    cfg: ApiConfig,
+    typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
+): http.WorkerHandler needs { EngineBackend, StoreBackend, std.sys.Clock } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(rest_reply(mut req, cfg, typing))
+    }
+}
+
+/// Requests worked on at once; further ones queue, up to `REST_QUEUE`, then get 503.
+const REST_WORKERS: u64 = 16
+const REST_QUEUE: u64 = 256
 
 /// Binds a `http.BoundServer` on `127.0.0.1:<port>` and serves the REST API until stopped.
 pub fn serve_rest_api(
     cfg: ApiConfig,
     typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
-) needs {
+) -> Result<(), str> needs {
     EngineBackend,
     StoreBackend,
     http.Ticker,
     http.SseHub,
-    http.WorkerLane,
     http.PipeLane,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
-} fails { std.sys.IoError, http.RouteConflict } {
-    let sc = http.ServerConfig {
-        addr: http.LOOPBACK,
-        port: cfg.port,
-    }
-    let (server, handle) = http.BoundServer.bind(move sc)?
-    defer {
-        handle.release()
-    }
-    provide { RestExchange(cfg, typing) } {
-        server.run()?
+    std.tasks.Tasks,
+} {
+    try {
+        let pool = http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: REST_QUEUE },
+            workers: std.num.min<u64>(REST_WORKERS, http.WorkerPool.max_workers()),
+        })?
+        defer pool.release()
+        let sc = http.ServerConfig {
+            addr: http.LOOPBACK,
+            port: cfg.port,
+        }
+        let (server, handle) = http.BoundServer.bind(move sc)?
+        defer handle.release()
+        provide { RestWorker(cfg, typing) } {
+            scope {
+                let workers = fork { pool.run() }
+                let served: Option<()> = provide { http.WorkerLane.FromPool(pool), RestExchange(cfg, typing) } {
+                    try server.run()
+                }
+                // Close before joining, or the workers never finish.
+                pool.close()
+                std.tasks.Task.join_ok<()>(move workers)
+                if served is .Some(()) { Result<(), str>.Ok(()) } else { Result<(), str>.Err("REST server stopped on an error") }
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => Result<(), str>.Err("I/O error (is the port in use?)"),
+        _ => Result<(), str>.Err("REST server could not start"),
     }
 }

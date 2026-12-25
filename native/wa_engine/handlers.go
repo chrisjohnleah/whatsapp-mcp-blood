@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -574,7 +575,7 @@ func (e *Engine) handleSend(payload string) string {
 
 	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
 	if err != nil {
-		return marshalJSON(map[string]any{"success": false, "message": "Error sending message: " + err.Error()})
+		return marshalJSON(map[string]any{"success": false, "message": sendFailureMessage(err)})
 	}
 	ts := resp.Timestamp
 	if ts.IsZero() {
@@ -1220,4 +1221,18 @@ func (e *Engine) handleResolvePN(payload string) string {
 		pnStr = pn.String()
 	}
 	return marshalJSON(map[string]any{"ok": true, "lid": req.LID, "pn": pnStr, "resolved": pn.String()})
+}
+
+// sendFailureMessage says when a failed send may still have reached the recipient, so that
+// the caller looks before sending it a second time.
+func sendFailureMessage(err error) string {
+	var gone *whatsmeow.DisconnectedError
+	// An unwrapped ErrIQTimedOut is the retry of a frame already sent; lookups made before
+	// sending wrap it.
+	if errors.Is(err, whatsmeow.ErrMessageTimedOut) || err == whatsmeow.ErrIQTimedOut ||
+		(errors.As(err, &gone) && gone.Action == "message send") {
+		return "Delivery unknown: WhatsApp did not confirm the message, but it may have arrived. " +
+			"Check the chat before sending it again (" + err.Error() + ")"
+	}
+	return "Error sending message: " + err.Error()
 }

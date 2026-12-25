@@ -386,15 +386,18 @@ priv fn http_bridge_request(
     url: str,
     token: str,
     body_json: str,
+    total_ms: u64,
 ) -> Result<http.ClientResponse, http.ClientError> needs { http.Client } {
     let base_req = match method {
         .Get => http.ClientRequest.get(url),
         _ => http.ClientRequest.post(url).with_json_body(body_json),
     }
+    // Only reaching the bridge is bounded unless the caller says otherwise. Giving up on a
+    // send that is still going out makes the caller send it twice.
     let req = base_req.with_timeout(http.ClientTimeout {
         connect_ms: 10_000u64,
-        headers_ms: 30_000u64,
-        total_ms: 60_000u64,
+        headers_ms: 0u64,
+        total_ms,
         idle_ms: 30_000u64,
     })
     let authed = if !token.is_empty() {
@@ -415,7 +418,7 @@ pub layer HttpBridgeEngine(
 ): EngineBackend needs { http.Client } {
     fn status() -> EngineResponse {
         let base = trim_trailing_slash(api_url)
-        let res = http_bridge_request(.Get, "$base/connection", token, "")
+        let res = http_bridge_request(.Get, "$base/connection", token, "", 30_000u64)
         match res {
             .Ok(resp) => {
                 let body = std.text.from_utf8_slice(resp.body.view_of()) catch {
@@ -436,7 +439,9 @@ pub layer HttpBridgeEngine(
             return EngineResponse.error("unsupported action in remote bridge mode: $action")
         }
         let base = trim_trailing_slash(api_url)
-        let res = http_bridge_request(.Post, "$base$route", token, payload_json)
+        // As the Go bridge's client: group changes give up after 60s, nothing else does.
+        let limit = if action.starts_with("group_") { 60_000u64 } else { 0u64 }
+        let res = http_bridge_request(.Post, "$base$route", token, payload_json, limit)
         match res {
             .Ok(resp) => {
                 let body = std.text.from_utf8_slice(resp.body.view_of()) catch {
@@ -460,7 +465,7 @@ pub layer HttpBridgeEngine(
 
     fn is_connected() -> bool {
         let base = trim_trailing_slash(api_url)
-        match http_bridge_request(.Get, "$base/health", token, "") {
+        match http_bridge_request(.Get, "$base/health", token, "", 30_000u64) {
             .Ok(resp) => resp.status == 200u16,
             .Err(_) => false,
         }
@@ -468,7 +473,7 @@ pub layer HttpBridgeEngine(
 
     fn is_paired() -> bool {
         let base = trim_trailing_slash(api_url)
-        let .Ok(resp) = http_bridge_request(.Get, "$base/connection", token, "") else {
+        let .Ok(resp) = http_bridge_request(.Get, "$base/connection", token, "", 30_000u64) else {
             return false
         }
         if resp.status != 200u16 {

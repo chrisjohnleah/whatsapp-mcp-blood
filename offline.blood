@@ -36,7 +36,8 @@ pub fn OfflineScript.from_env() -> OfflineScript needs { std.sys.Env } {
     }
 }
 
-priv fn offline_sent(payload_json: str) -> EngineResponse needs { std.sys.Clock } {
+/// `seq` keeps ids apart: two sends can land in the same clock tick.
+priv fn offline_sent(payload_json: str, seq: u64) -> EngineResponse needs { std.sys.Clock } {
     let c = std.json.Cursor.new(std.bytes.of_str(payload_json))
     let recipient = c.str_or("recipient", "") catch { std.json.Bad { .. } => "" }
     let now_ns = std.sys.Clock.wall().ns
@@ -44,7 +45,7 @@ priv fn offline_sent(payload_json: str) -> EngineResponse needs { std.sys.Clock 
     w.begin_object()
     w.field_bool("success", true)
     w.field_str("message", "Message sent")
-    w.field_str("id", "OFFLINE$now_ns")
+    w.field_str("id", "OFFLINE$now_ns-$seq")
     w.field_str("chat_jid", recipient)
     w.field_str("sender", "440000000000")
     w.field_str("timestamp", format_ns_rfc3339(now_ns))
@@ -57,6 +58,8 @@ pub layer OfflineEngine(
     send_log: str,
     options: OfflineOptions,
 ): EngineBackend needs { std.sys.Fs, std.sys.Clock } {
+    let sends: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
     fn status() -> EngineResponse {
         EngineResponse { ok: true, body: MOCK_CONNECTED_STATUS_JSON.clone() }
     }
@@ -71,7 +74,7 @@ pub layer OfflineEngine(
         if !send_log.is_empty() && !append_line(send_log, payload_json) {
             return EngineResponse.error("cannot write the send log")
         }
-        offline_sent(payload_json)
+        offline_sent(payload_json, sends.fetch_add(1u64, std.sync.Ordering.Relaxed))
     }
 
     fn poll_event(timeout_ms: i32) -> Option<str> {

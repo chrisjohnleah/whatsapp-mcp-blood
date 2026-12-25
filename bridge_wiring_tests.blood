@@ -178,7 +178,9 @@ test "a sent message is saved as ours, with its quote and media" {
                 let ok = handle_http_request(.Post, "/api/send", "", "127.0.0.1:8080", auth, r#"{"recipient":"120363000000000001@g.us","message":"Done.\n— Webby","quoted_message_id":"ASK1"}"#, test_now_ns(), cfg, typing)
                 assert ok.status == 200u16
                 let _ = handle_http_request(.Post, "/api/send", "", "127.0.0.1:8080", auth, r#"{"recipient":"120363000000000001@g.us","message":"PIC of it","media_path":"/x/pic.jpg"}"#, test_now_ns(), cfg, typing)
-                let _ = handle_http_request(.Post, "/api/send", "", "127.0.0.1:8080", auth, r#"{"recipient":"120363000000000001@g.us","message":"NOPE"}"#, test_now_ns(), cfg, typing)
+                // A send the engine refused is a 500, as it was in Go.
+                let refused = handle_http_request(.Post, "/api/send", "", "127.0.0.1:8080", auth, r#"{"recipient":"120363000000000001@g.us","message":"NOPE"}"#, test_now_ns(), cfg, typing)
+                assert refused.status == 500u16
 
                 let own = StoreBackend.get_own_message_json("S1", chat) ?? ""
                 assert own.contains("Done.")

@@ -64,7 +64,7 @@ pub shareable service EngineBackend {
 ///
 /// Integration wires the `bsqlite` store directly to this service;
 /// tests provide a mock in-memory `StoreBackend`.
-pub service StoreBackend {
+pub shareable service StoreBackend {
     fn search_contacts_json(query: str) -> str
     fn get_contact_json(identifier: str) -> str
     fn list_messages_json(params_json: str) -> str

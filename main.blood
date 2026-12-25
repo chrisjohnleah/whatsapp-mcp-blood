@@ -168,16 +168,9 @@ priv fn serve_bridge(
             LiveStore(s_api),
             http.Ticker.None,
             http.SseHub.None,
-            http.WorkerLane.None,
             http.PipeLane.None,
         } {
-            try {
-                serve_rest_api(api_cfg, t_api)?
-                Result<(), str>.Ok(())
-            } catch {
-                std.sys.IoError { .. } => Result<(), str>.Err("I/O error"),
-                _ => Result<(), str>.Err("route conflict"),
-            }
+            serve_rest_api(api_cfg, t_api)
         }
         stop_flag.with { a => a.store(true, std.sync.Ordering.Release) }
         ev_task.join_ok()

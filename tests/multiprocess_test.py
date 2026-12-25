@@ -20,6 +20,7 @@ import unittest
 import urllib.error
 import urllib.request
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -283,6 +284,55 @@ class LockedDatabase(Base):
         self.until(lambda: self.rows(sql, body["id"]), 15, "sent row")
         self.assertEqual(self.rows(sql, body["id"]), [("sent while locked", 1)])
         self.assertEqual(self.read(self.sends).count("sent while locked"), 1)
+
+
+class SlowSend(Base):
+    delay_ms = 4000
+
+    def send(self, marker):
+        return self.api("POST", "/send", {"recipient": CHAT, "message": marker}, timeout=60)
+
+    def test_parallel_requests_during_a_slow_send(self):
+        self.start()
+        self.emit(message("IN0", "inbound"))
+        with ThreadPoolExecutor(16) as pool:
+            began = time.time()
+            first = pool.submit(self.send, "marker-00")
+            time.sleep(0.5)
+            for path in ("/health", "/connection", "/typing", f"/messages?chat_jid={CHAT}"):
+                t = time.time()
+                self.assertEqual(self.api("GET", path, timeout=30)[0], 200)
+                self.assertLess(time.time() - t, 1.5, f"{path} waited behind the send")
+            rest = [pool.submit(self.send, f"marker-{i:02d}") for i in range(1, 8)]
+            for i in range(20):
+                self.emit(message(f"IN{i + 1}", "inbound"))
+            results = [f.result() for f in [first, *rest]]
+            took = time.time() - began
+        self.assertLess(took, 12, "sends ran one at a time")
+        self.assertEqual([(s, b["success"]) for s, b in results], [(200, True)] * 8)
+        sends = Counter(json.loads(line)["message"] for line in self.read(self.sends).splitlines() if line.strip())
+        self.assertEqual(sends, Counter(f"marker-{i:02d}" for i in range(8)))
+        sent = Counter(r[0] for r in self.rows("SELECT content FROM messages WHERE is_from_me=1"))
+        self.assertEqual(sent, sends)
+        self.until(lambda: len(self.rows("SELECT 1 FROM messages WHERE is_from_me=0")) == 21, 10, "inbound")
+
+
+class VerySlowDownload(Base):
+    """The MCP client used to give up at 30s although the bridge carried on, so callers resent.
+    `download_media` takes the same client path as `send_message`, which WA_SEND_DISABLED blocks here."""
+    delay_ms = 33_000
+
+    def test_mcp_client_waits_for_the_real_answer(self):
+        self.start()
+        self.emit(message("PIC", "", media_type="image", filename="p.jpg", url="https://example.invalid/p"))
+        self.until(lambda: self.rows("SELECT 1 FROM messages WHERE id='PIC'"), 10, "media row")
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "download_media", "arguments": {"message_id": "PIC", "chat_jid": CHAT}}}
+        out = subprocess.run([BIN, "mcp"], cwd=self.tmp, env=self.env, input=json.dumps(call) + "\n",
+                             capture_output=True, text=True, timeout=90).stdout
+        result = json.loads(out.splitlines()[0])["result"]
+        self.assertFalse(result.get("isError"), out)
+        self.assertIn("Successfully downloaded", out)
 
 
 if __name__ == "__main__":
