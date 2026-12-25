@@ -61,7 +61,8 @@ Measured on `darwin/arm64` (Apple Silicon) using `python3 bench/run_bench.py` (`
 `make bench` runs 19 automated checks against the live compiled binary and the baseline Python server. Current result: **19/19 passed, 0 failed**.
 
 - Legacy `lharries/whatsapp-mcp` schema migration preserves all rows and adds new columns, `receipts`/`calls` tables, and indexes.
-- MCP `tools/list` matches exactly: 22 default tools, 24 with `WA_ALLOW_OWN_MESSAGE_CHANGES=1`.
+- MCP `tools/list` matches the Python server in the `chrisjohnleah/whatsapp-mcp` fork: 22 default tools, 24 with `WA_ALLOW_OWN_MESSAGE_CHANGES=1`. Upstream's list differs.
+- `make mcp-compare` runs that Python server beside this one and compares every reply over stdio, http and sse; `make old-suite` runs its tests against this binary.
 - MCP `tools/call` parity passes for `list_chats`, `list_messages`, `list_messages(query="invoice")`, `list_messages(query="café")`, `search_contacts`, `get_contact` (phone & LID), `get_message_context`, and `get_last_interaction`.
 - HTTP REST checks pass for `401` unauth, `403` bad `Host`, `200` `/api/health`, `200` `/api/connection` (`Cache-Control: no-store`), `POST`/`GET /api/typing`, `403` internal-protocol block on `POST /api/send`, and `200` `GET /api/messages`.
 
@@ -123,16 +124,17 @@ make check   # type/effect check
 ### CLI Modes
 
 ```bash
-# Unified single binary: MCP stdio + embedded whatsmeow engine (recommended)
+# HTTP REST bridge (+ embedded whatsmeow engine); run one, as a background service
 WHATSAPP_DB_PATH=/path/to/store/messages.db \
 WHATSMEOW_DB_PATH=/path/to/store/whatsapp.db \
-./whatsapp-mcp-blood serve
-
-# Standalone HTTP REST bridge (+ embedded whatsmeow engine)
 ./whatsapp-mcp-blood bridge
 
-# Standalone MCP stdio server (read-only SQLite + HTTP calls to bridge)
+# MCP server, one per client (read-only SQLite + HTTP calls to the bridge)
 ./whatsapp-mcp-blood mcp
+
+# Single process for a single client: MCP stdio + engine. No REST API, and it
+# holds the session lock, so a second client cannot start beside it.
+./whatsapp-mcp-blood serve
 
 # Add --offline (or WA_OFFLINE_MOCK=1) to any mode for local testing without WhatsApp
 ./whatsapp-mcp-blood serve --offline
@@ -142,14 +144,15 @@ WHATSMEOW_DB_PATH=/path/to/store/whatsapp.db \
 
 ### MCP Client Config (Claude Desktop / Cursor)
 
-Unified single-binary mode:
+Start `whatsapp-mcp-blood bridge` as a background service, then point each client at `mcp`
+(set `WHATSAPP_API_URL` if the bridge is not on `http://localhost:8080/api`):
 
 ```json
 {
   "mcpServers": {
     "whatsapp": {
       "command": "/absolute/path/to/whatsapp-mcp-blood",
-      "args": ["serve"],
+      "args": ["mcp"],
       "env": {
         "WHATSAPP_DB_PATH": "/absolute/path/to/store/messages.db",
         "WHATSMEOW_DB_PATH": "/absolute/path/to/store/whatsapp.db"
@@ -159,7 +162,7 @@ Unified single-binary mode:
 }
 ```
 
-To run separate bridge and MCP processes instead, start `whatsapp-mcp-blood bridge` as a background service and change `"args": ["serve"]` to `"args": ["mcp"]` (with `WHATSAPP_API_URL` if not using `http://localhost:8080/api`).
+With one client only, `"args": ["serve"]` runs both in that process and needs no background service.
 
 ## Environment Variables
 
@@ -179,9 +182,10 @@ To run separate bridge and MCP processes instead, start `whatsapp-mcp-blood brid
 | `WA_ALLOW_OWN_MESSAGE_CHANGES` | `false` | Set to `1` to expose `edit_message` and `delete_message` (24 tools vs 22 default) |
 | `WA_OFFLINE_MOCK` | `false` | Same as `--offline`: use mock connected engine instead of `whatsmeow` |
 | `WA_MOCK_EVENTS_DIR`, `WA_MOCK_SEND_LOG`, `WA_MOCK_DELAY_MS` | unset | `bridge --offline` only: feed engine events from files, log sends, slow sends and downloads (tests) |
-| `WHATSAPP_MCP_TRANSPORT` | `stdio` | Parsed for compatibility; current binary serves `stdio` |
-| `WHATSAPP_MCP_HOST` | `127.0.0.1` | Parsed for compatibility |
-| `WHATSAPP_MCP_PORT` | `8000` | Parsed for compatibility |
+| `WHATSAPP_MCP_TRANSPORT` | `stdio` | `mcp` mode: `stdio`, `http` (streamable HTTP on `/mcp`) or `sse` |
+| `WHATSAPP_MCP_HOST` | `127.0.0.1` | Where `http` and `sse` listen (IPv4 or `localhost`) |
+| `WHATSAPP_MCP_PORT` | `8000` | Port for `http` and `sse` |
+| `WHATSAPP_PARENT_WATCHDOG_S` | `30` | How often stdio `mcp` checks its parent is still there |
 
 ### Events the database will not take
 
