@@ -702,3 +702,14 @@ func TestARetriedMessageKeepsItsEarliestTime(t *testing.T) {
 		t.Fatalf("got %v, want %v", got, first)
 	}
 }
+
+func TestWhatsmeowsOwnLinesReachStderr(t *testing.T) {
+	out := stderrOf(t, func() {
+		log := stderrLog("whatsmeow").Sub("Socket")
+		log.Warnf("lost %d", 1)
+		log.Debugf("not this")
+	})
+	if !strings.Contains(out, "[whatsmeow/Socket WARN] lost 1") || strings.Contains(out, "not this") {
+		t.Fatalf("got %q", out)
+	}
+}

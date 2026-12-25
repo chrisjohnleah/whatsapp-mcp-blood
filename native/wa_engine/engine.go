@@ -207,6 +207,18 @@ type Engine struct {
 	origTS   map[string]time.Time
 }
 
+// stderrLog is waLog.Stdout without debug lines, on stderr.
+type stderrLog string
+
+func (l stderrLog) write(level, msg string, args []any) {
+	fmt.Fprintf(os.Stderr, "%s [%s %s] %s\n", time.Now().UTC().Format(time.RFC3339), l, level, fmt.Sprintf(msg, args...))
+}
+func (l stderrLog) Errorf(msg string, args ...any) { l.write("ERROR", msg, args) }
+func (l stderrLog) Warnf(msg string, args ...any)  { l.write("WARN", msg, args) }
+func (l stderrLog) Infof(msg string, args ...any)  { l.write("INFO", msg, args) }
+func (l stderrLog) Debugf(string, ...any)          {}
+func (l stderrLog) Sub(module string) waLog.Logger { return l + "/" + stderrLog(module) }
+
 func initEngine(configJSON string) (*Engine, error) {
 	var cfg EngineConfig
 	if strings.TrimSpace(configJSON) != "" {
@@ -252,8 +264,8 @@ func initEngine(configJSON string) (*Engine, error) {
 		store.DeviceProps.Os = proto.String(name)
 	}
 
-	// Silent logger to protect MCP stdio stdout; callers inspect connection status & events.
-	logger := waLog.Noop
+	// whatsmeow's own lines are how a failing link is diagnosed. Stderr: stdout is MCP's.
+	var logger waLog.Logger = stderrLog("whatsmeow")
 	dsn := "file:" + cfg.WhatsAppDBPath + "?_foreign_keys=on"
 	container, err := sqlstore.New(context.Background(), "sqlite3", dsn, logger)
 	if err != nil {
