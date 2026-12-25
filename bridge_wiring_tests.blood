@@ -77,7 +77,8 @@ test "live store and event ingestion end to end" {
         provide { std.sys.SystemStdio } { provide { LiveStore(s_ref), MockEngineConnected } {
             let chats_json = StoreBackend.list_chats_json("{}")
             assert chats_json.contains("Alice")
-            assert chats_json.contains("Bob")
+            // As Go: a one-to-one chat from history is not named by the conversation.
+            assert chats_json.contains("447700900222") && !chats_json.contains("\"Bob\"")
 
             let msgs_json = StoreBackend.list_messages_json(r#"{"chat_jid":"447700900111@s.whatsapp.net","limit":10}"#)
             assert msgs_json.contains("Hello world")

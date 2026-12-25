@@ -358,7 +358,7 @@ priv fn extract_digits(s: str) -> str {
 
 priv fn is_placeholder_chat_name(jid: str, name: Option<str>) -> bool {
     let .Some(n) = name else { return true }
-    if n == "" {
+    if n.trim() == "" {
         return true
     }
     let bare = jid_user(jid)
@@ -1130,7 +1130,7 @@ priv fn Store.sender_aliases(mut s: Store, value: str) -> Vec<str> needs { std.s
 priv fn first_non_empty_name(rs: bsqlite.RowSet, row: u64, start_col: u64) -> Option<str> {
     for offset in 0..4u64 {
         if cell_opt_str(rs, row, start_col + offset) is .Some(val) {
-            if val != "" {
+            if val.trim() != "" {
                 return .Some(val)
             }
         }
@@ -1149,7 +1149,7 @@ priv fn Store.resolve_name_from_whatsmeow(mut s: Store, jid: str) -> Option<str>
         if s.resolve_lid_to_phone(user) is .Some(phone) {
             lookup_jid = "$phone@s.whatsapp.net"
         } else if server == "lid" {
-            return .None
+            // No phone number known for it: the address book may still have the hidden id.
         } else {
             lookup_jid = "$user@s.whatsapp.net"
         }
@@ -3209,7 +3209,7 @@ pub fn Store.dm_name_to_store(mut s: Store, jid: str, profile_name: str) -> str 
     }
     match s.resolve_name_from_whatsmeow(jid) {
         .Some(known) => known
-        .None => if profile_name.is_empty() { jid_user(jid) } else { profile_name.clone() }
+        .None => if profile_name.trim().is_empty() { jid_user(jid) } else { profile_name.trim() }
     }
 }
 

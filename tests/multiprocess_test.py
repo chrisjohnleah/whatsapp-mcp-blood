@@ -426,6 +426,46 @@ class Clocks(Base):
             "STILL_WINTER": "2027-03-28 00:59:00+00:00", "SPRUNG": "2027-03-28 02:01:00+01:00"})
 
 
+class Names(Base):
+    def book(self, *rows):
+        db = sqlite3.connect(os.path.join(self.tmp, "store", "whatsapp.db"), timeout=10)
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS whatsmeow_contacts (our_jid TEXT, their_jid TEXT,"
+                       " first_name TEXT, full_name TEXT, push_name TEXT, business_name TEXT)")
+            db.executemany("INSERT INTO whatsmeow_contacts VALUES ('440000000000@s.whatsapp.net', ?, '', ?, ?, '')", rows)
+        db.close()
+
+    def say(self, msg_id, chat, **extra):
+        self.emit(dict(message(msg_id, "x", **extra), chat_jid=chat))
+        self.until(lambda: self.rows("SELECT 1 FROM messages WHERE id=?", msg_id), 20, msg_id)
+
+    def name(self, chat):
+        return self.rows("SELECT COALESCE(name, '') FROM chats WHERE jid=?", chat)[0][0]
+
+    def test_chats_are_named_as_the_go_bridge_named_them(self):
+        blank, hidden, synced = ("440000000002@s.whatsapp.net", "999000000000001@lid", "440000000003@s.whatsapp.net")
+        os.makedirs(os.path.join(self.tmp, "store"), exist_ok=True)
+        self.book((blank, "", "  "), (hidden, "Hidden Person", ""))
+        self.start()
+        self.say("BLANK", blank, push_name="   ")
+        self.assertEqual(self.name(blank), "440000000002")
+        self.say("HIDDEN", hidden)
+        self.assertEqual(self.name(hidden), "Hidden Person")
+        self.emit(dict(type="history_sync", chats=[dict(jid=synced, name="From History")], messages=[
+            dict(id="H1", chat_jid=synced, sender="440000000003", content="old",
+                 timestamp="2026-12-24T10:00:00Z", is_from_me=False)]))
+        self.until(lambda: self.rows("SELECT 1 FROM messages WHERE id='H1'"), 20, "history")
+        self.book((synced, "Booked Later", ""))
+        self.say("LATER", synced)
+        self.assertEqual(self.name(synced), "Booked Later")
+
+    def test_a_chat_we_open_by_sending_has_no_name_yet(self):
+        self.start()
+        status, body = self.api("POST", "/send", {"recipient": "440000000004@s.whatsapp.net", "message": "hello"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.name("440000000004@s.whatsapp.net"), "")
+
+
 class Calls(Base):
     def test_a_call_ends_missed_ended_or_rejected(self):
         self.start()
