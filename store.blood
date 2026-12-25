@@ -1013,6 +1013,63 @@ pub fn Store.set_busy_timeout_ms(mut s: Store, ms: i64) {
     s.db.set_busy_timeout(std.time.millis(ms))
 }
 
+/// The real file system, except that nothing here deletes a SQLite -shm index.
+///
+/// bsqlite 0.0.20 (create_exclusive_file, called by guard_create_shm) makes a
+/// missing -shm, opens it again and, if the file is no longer empty, deletes it
+/// by name without holding any lock. It is not empty when a libsqlite3 process
+/// joined it in between. That process keeps the deleted index, the next opener
+/// makes a new one, and both then hold "the" write lock and write the same WAL
+/// frames: stored rows vanish or the file is damaged. A -shm left behind is
+/// normal: its next first owner rebuilds it under the locks. main() provides
+/// this layer, so it covers every database this program opens.
+/// Remove it once bsqlite stops deleting an index it does not hold.
+pub layer KeepShm: std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path.ends_with("-shm") {
+            return
+        }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+/// SQLite's dead-man switch: every connection using a -shm holds a lock on this byte.
+const SHM_DMS_BYTE: u64 = 128
+
+priv fn move_aside(path: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return
+    }
+    let aside = "$path.orphan-${std.time.wall_ns()}"
+    if (try std.sys.Fs.rename(path, aside)) is .Ok(()) {
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: the database is gone, moved its leftover to $aside")
+    }
+}
+
+/// A deleted messages.db leaves its -wal and (see KeepShm) its -shm, and bsqlite
+/// then refuses to make a new database, every time. Moves both aside, only while
+/// the database is missing and no process holds the index. Call with the bridge lock held.
+pub fn set_aside_orphans(db_path: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if std.sys.Fs.exists(db_path) ?? true {
+        return
+    }
+    let shm = "$db_path-shm"
+    if !(std.sys.Fs.exists(shm) ?? true) {
+        move_aside("$db_path-wal")
+        return
+    }
+    let .Ok(fd) = move (try std.sys.Fs.open(shm, .ReadWrite)) else { return }
+    // Held until both are moved; closing releases it.
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.lock(fd, .RangeExclusive { start: SHM_DMS_BYTE, len: 1 })) is .Err(_) {
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: $db_path is gone but a process still has it open; stop that process")
+        return
+    }
+    move_aside("$db_path-wal")
+    move_aside(shm)
+}
+
 priv fn open_connection(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let db = bsqlite.Database.open_rw(db_path) catch {
         e => fail db_err("open_rw($db_path)", e)

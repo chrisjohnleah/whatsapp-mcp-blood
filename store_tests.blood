@@ -526,3 +526,114 @@ test "all 10 read queries, write ops, unicode search, and LID resolution" {
         if res is .Err(e) { dbg(e); assert false }
     }
 }
+
+/// Plays the libsqlite3 process that joins the -shm index right after bsqlite
+/// creates it: its first act is to truncate the file to 3 bytes.
+layer JoinsNewShm: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        if path.ends_with("-shm") && how is .CreateNew {
+            std.sys.Fs.write_all(fd, "abc")?
+        }
+        fd
+    }
+    ..
+}
+
+/// "ok" with the chat still there, or the error the open raised.
+priv fn t_open_and_read(db: str, readonly: bool) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let opened = if readonly { try open_readonly(db, "") } else { try open_and_migrate(db, "") }
+    match move opened {
+        .Ok(st) => {
+            let n = match (try st.list_chats(ListChatsParams { limit: 10 })) {
+                .Ok(found) => found.len(),
+                .Err(_) => 0u64,
+            }
+            st.close()
+            if n == 1 { "ok" } else { "chats: $n" }
+        },
+        .Err(e) => std.text.show(e),
+    }
+}
+
+priv fn t_seed(db: str) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let st = open_and_migrate(db, "")?
+    st.close()
+    let raw = bsqlite.Database.open_rw(db) catch {
+        e => fail db_err("seed", e)
+    }
+    defer bsqlite.Database.close(move raw)
+    let _ = raw.exec("INSERT INTO chats (jid, name, last_message_time) VALUES ('440000000001@s.whatsapp.net', 'Test', '2026-10-01 09:00:00+00:00')") catch {
+        e => fail db_err("seed", e)
+    }
+}
+
+test "no open deletes an index another process joined" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wa-shm-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db = std.path.join(tmp.path(), "messages.db")
+        t_seed(db)?
+
+        // The bridge's read-write open, and the read-only one mcp uses.
+        for readonly in [false, true] {
+            let _ = try std.sys.Fs.remove("$db-shm")
+            provide { JoinsNewShm, KeepShm } {
+                assert(t_open_and_read(db, readonly) == "ok")
+            }
+            assert(std.sys.Fs.exists("$db-shm")?)
+
+            // bsqlite alone still deletes it. When this fails, bsqlite is fixed:
+            // drop KeepShm from store.blood and main.blood.
+            std.sys.Fs.remove("$db-shm")?
+            provide { JoinsNewShm } {
+                assert(t_open_and_read(db, readonly) != "ok")
+            }
+            assert(!std.sys.Fs.exists("$db-shm")?)
+        }
+    }
+}
+
+test "a leftover, half-written or empty -shm is rebuilt" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wa-shm-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db = std.path.join(tmp.path(), "messages.db")
+        provide { KeepShm } {
+            t_seed(db)?
+            assert(std.sys.Fs.exists("$db-shm")?) // left over, as after any stop
+            assert(t_open_and_read(db, false) == "ok")
+
+            for junk in ["", "abc", "x".repeat(200u64), "x".repeat(32_768u64)] {
+                for readonly in [false, true] {
+                    std.sys.Fs.write("$db-shm", std.bytes.of_str(junk))?
+                    assert(t_open_and_read(db, readonly) == "ok")
+                }
+            }
+        }
+    }
+}
+
+test "a deleted database does not stop the next start" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wa-shm-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db = std.path.join(tmp.path(), "messages.db")
+        provide { KeepShm } {
+            t_seed(db)?
+            std.sys.Fs.remove(db)?
+            assert(std.sys.Fs.exists("$db-shm")?)
+            assert(t_open_and_read(db, false) != "ok") // stuck without the move
+
+            let st = open_store_waiting(db, "")?
+            st.close()
+            assert(std.sys.Fs.exists(db)?)
+            assert(t_open_and_read(db, false) == "chats: 0")
+
+            // While the database is there, nothing is moved.
+            set_aside_orphans(db)
+            assert(std.sys.Fs.exists("$db-wal")? && std.sys.Fs.exists("$db-shm")?)
+        }
+    }
+}

@@ -660,6 +660,37 @@ class Stopping(Base):
         self.assertNotIn("auto-download of SDOC4", self.logs(), "a queued file was started while stopping")
 
 
+class Index(Base):
+    """messages.db-shm is never deleted (KeepShm), and a deleted database still starts."""
+
+    def clean_stop(self):
+        self.proc.send_signal(signal.SIGTERM)
+        self.proc.wait(30)
+
+    def test_a_stopped_bridge_leaves_its_index(self):
+        # Blood deleting an index by name is how rows were lost: fails if main() drops KeepShm.
+        self.start()
+        self.clean_stop()
+        self.assertTrue(os.path.exists(self.db + "-shm"), self.logs())
+        self.start()
+
+    def test_a_deleted_database_is_replaced_only_once_nobody_holds_it(self):
+        self.start()
+        self.clean_stop()
+        holder = sqlite3.connect(self.db)
+        self.addCleanup(holder.close)
+        holder.execute("SELECT count(*) FROM messages").fetchone()
+        os.remove(self.db)
+        self.start(wait=False)
+        self.assertNotEqual(self.proc.wait(90), 0)  # after the usual minute of retries
+        self.assertIn("a process still has it open", self.logs())
+        self.assertTrue(os.path.exists(self.db + "-shm"))
+        self.assertFalse(os.path.exists(self.db))
+        holder.close()
+        self.start()
+        self.assertTrue(os.path.exists(self.db))
+
+
 class Build(unittest.TestCase):
     def test_a_changed_engine_source_rebuilds_the_archive(self):
         for source in ("native/wa_engine/handlers.go", "native/wa_engine/go.mod"):

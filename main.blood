@@ -406,7 +406,7 @@ priv fn run_serve_locked(cfg: Config, offline: bool) -> u8 needs { std.sys.Host,
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { WaEngineC, ProcessC, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { WaEngineC, ProcessC, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, KeepShm } {
         let args = std.os.args()
         if args.is_empty() {
             std.sys.Stdio.eprintln(usage_text())
