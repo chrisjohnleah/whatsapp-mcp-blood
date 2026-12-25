@@ -670,3 +670,20 @@ func TestTheDisappearingTimerComesWithTheMessage(t *testing.T) {
 	saw(&waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{Type: waE2E.ProtocolMessage_EPHEMERAL_SETTING.Enum()}},
 		`"ephemeral_expiration":0,"ephemeral_setting_timestamp":1766570400`)
 }
+
+func TestCallEventsNameTheCallerAsGoDid(t *testing.T) {
+	eng := &Engine{events: newEventQueue(8)}
+	eng.emitCallEvent("offer", types.BasicCallMeta{
+		CallID: "C1", From: types.NewJID("440000000001", types.DefaultUserServer),
+		GroupJID: types.NewJID("120363000000000001", types.GroupServer),
+	}, "audio", false, "")
+	raw, ok := eng.events.Poll(0)
+	if !ok {
+		t.Fatal("no event")
+	}
+	for _, want := range []string{`"from_jid":"440000000001@s.whatsapp.net"`, `"chat_jid":"120363000000000001@g.us"`, `"call_type":"voice"`, `"is_group":true`} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("missing %s in %s", want, raw)
+		}
+	}
+}

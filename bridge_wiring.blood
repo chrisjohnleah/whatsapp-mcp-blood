@@ -1023,10 +1023,11 @@ priv fn apply_call(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails 
     let is_group = c.bool_or("is_group", false) catch { std.json.Bad { .. } => false }
     let reason = c.str_or("reason", "") catch { std.json.Bad { .. } => "" }
     let (result, ended_at) = match ev {
+        "offer" => ("in_progress", ""),
         "accept" => ("answered", ""),
-        "reject" => ("rejected", ts.clone()),
+        "reject" => ("rejected", ""),
         "terminate" => ("terminated", ts.clone()),
-        _ => ("missed", ""),
+        _ => return,
     }
     s.store_call(StoreCallInput {
         call_id,

@@ -395,6 +395,27 @@ class Webhooks(Base):
         self.assertIs(self.hooks.seen[0].get("quotedIsFromMe"), True)
 
 
+class Calls(Base):
+    def test_a_call_ends_missed_ended_or_rejected(self):
+        self.start()
+
+        def call(call_id, event, second):
+            self.emit(dict(type="call", event=event, call_id=call_id, chat_jid=CHAT, from_jid="440000000001",
+                           call_type="voice", timestamp=f"2026-12-25T10:00:{second:02d}Z"))
+
+        for call_id, middle in (("MISSED", None), ("ENDED", "accept"), ("REFUSED", "reject")):
+            call(call_id, "offer", 0)
+            if middle:
+                call(call_id, middle, 5)
+            call(call_id, "offer", 9)  # a repeated offer changes nothing
+            call(call_id, "terminate", 30)
+        call("UNKNOWN", "accept", 1)
+        self.emit(message("AFTER", "done"))
+        self.until(lambda: self.rows("SELECT 1 FROM messages WHERE id='AFTER'"), 20, "the last event")
+        got = {r[0]: r[1:] for r in self.rows("SELECT call_id, result, duration_sec FROM calls")}
+        self.assertEqual(got, {"MISSED": ("missed", 30), "ENDED": ("ended", 30), "REFUSED": ("rejected", 30)})
+
+
 class Media(Base):
     PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
 

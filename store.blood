@@ -3518,38 +3518,68 @@ pub fn Store.get_message_row_meta(mut s: Store, message_id: str, chat_jid: str) 
     })
 }
 
+/// A call's life, as Go: an offer opens it "in_progress"; accept or reject settles one still
+/// open; "terminated" ends it, so that one never answered reads "missed". Nothing but an offer
+/// makes a row.
 pub fn Store.store_call(mut s: Store, call: StoreCallInput) needs { std.sys.Fs } fails { StoreError } {
     let at = s.db_time(call.timestamp)
     let ended_at = s.db_time(call.ended_at)
     if !s.flags.has_calls {
         return
     }
-    let ended = if ended_at == "" { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(ended_at) }
-    let reason = if call.reason == "" { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(call.reason) }
-    let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(call.call_id),
-        bsqlite.OwnedVal.text(call.chat_jid),
-        bsqlite.OwnedVal.text(call.from_jid),
-        bsqlite.OwnedVal.text(at),
-        bsqlite.OwnedVal.bool(call.is_from_me),
-        bsqlite.OwnedVal.text(call.call_type),
-        bsqlite.OwnedVal.bool(call.is_group),
-        bsqlite.OwnedVal.text(call.result),
-        move ended,
-        move reason,
-    ]
-    let _ = s.db.exec_params(
-        """
-        INSERT INTO calls
-        (call_id, chat_jid, from_jid, timestamp, is_from_me, call_type, is_group, result, ended_at, reason)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(call_id, chat_jid) DO UPDATE SET
-            result = CASE WHEN excluded.result = '' THEN calls.result ELSE excluded.result END,
-            ended_at = COALESCE(excluded.ended_at, calls.ended_at),
-            reason = COALESCE(excluded.reason, calls.reason)
-        """,
-        params.view_of(),
-    ) catch {
-        e => fail db_err("store_call", e)
+    let done = match call.result {
+        "in_progress" => {
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(call.call_id),
+                bsqlite.OwnedVal.text(call.chat_jid),
+                bsqlite.OwnedVal.text(call.from_jid),
+                bsqlite.OwnedVal.text(at),
+                bsqlite.OwnedVal.bool(call.is_from_me),
+                bsqlite.OwnedVal.text(call.call_type),
+                bsqlite.OwnedVal.bool(call.is_group),
+            ]
+            try s.db.exec_params(
+                """
+                INSERT OR IGNORE INTO calls
+                (call_id, chat_jid, from_jid, timestamp, is_from_me, call_type, is_group, result)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'in_progress')
+                """,
+                params.view_of(),
+            )
+        }
+        "terminated" => {
+            let reason = if call.reason == "" { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(call.reason) }
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(ended_at.clone()),
+                bsqlite.OwnedVal.text(ended_at),
+                move reason,
+                bsqlite.OwnedVal.text(call.call_id),
+                bsqlite.OwnedVal.text(call.chat_jid),
+            ]
+            try s.db.exec_params(
+                """
+                UPDATE calls SET ended_at = ?,
+                    duration_sec = CAST(ROUND((julianday(?) - julianday(timestamp)) * 86400) AS INTEGER),
+                    reason = ?,
+                    result = CASE result WHEN 'in_progress' THEN 'missed' WHEN 'answered' THEN 'ended' ELSE result END
+                WHERE call_id = ? AND chat_jid = ?
+                """,
+                params.view_of(),
+            )
+        }
+        _ => {
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(call.result),
+                bsqlite.OwnedVal.text(call.call_id),
+                bsqlite.OwnedVal.text(call.chat_jid),
+            ]
+            try s.db.exec_params(
+                "UPDATE calls SET result = ? WHERE call_id = ? AND chat_jid = ? AND result = 'in_progress'",
+                params.view_of(),
+            )
+        }
+    }
+    if done is .Err(e) {
+        fail db_err("store_call", e)
     }
 }

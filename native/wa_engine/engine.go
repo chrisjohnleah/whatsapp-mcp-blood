@@ -577,9 +577,18 @@ func (e *Engine) handleEvent(client *whatsmeow.Client, evt any) {
 }
 
 func (e *Engine) emitCallEvent(eventName string, meta types.BasicCallMeta, callType string, isGroup bool, reason string) {
-	chat := meta.CallCreator.ToNonAD()
+	creator := meta.CallCreator
+	if creator.IsEmpty() {
+		creator = meta.From
+	}
+	creator = creator.ToNonAD()
+	chat := creator
 	if !meta.GroupJID.IsEmpty() {
 		chat = meta.GroupJID.ToNonAD()
+		isGroup = true
+	}
+	if callType == "audio" {
+		callType = "voice"
 	}
 	ev := map[string]any{
 		"type":      "call",
@@ -587,7 +596,7 @@ func (e *Engine) emitCallEvent(eventName string, meta types.BasicCallMeta, callT
 		"timestamp": meta.Timestamp.UTC().Format(time.RFC3339),
 		"call_id":   meta.CallID,
 		"chat_jid":  chat.String(),
-		"from_jid":  meta.From.ToNonAD().String(),
+		"from_jid":  creator.String(),
 		"is_group":  isGroup,
 	}
 	if callType != "" {
