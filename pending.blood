@@ -119,6 +119,19 @@ pub fn flush_pending(mut s: Store) -> bool needs { std.sys.Fs, std.sys.Stdio, st
     true
 }
 
+/// Start-up tidying of the history. A failure is reported and the bridge carries on.
+pub fn merge_lid_identities_logged(mut s: Store) needs { std.sys.Fs, std.sys.Stdio } {
+    let done = try s.merge_lid_identities()
+    match done {
+        .Ok(n) => {
+            if n > 0 {
+                std.sys.Stdio.eprintln("whatsapp-mcp-blood: moved $n hidden-identity chats and senders to phone numbers")
+            }
+        },
+        .Err(e) => std.sys.Stdio.eprintln("whatsapp-mcp-blood: could not merge hidden identities: ${std.text.show(e)}"),
+    }
+}
+
 /// `open_and_migrate`, waiting out another process's lock instead of failing start-up.
 pub fn open_store_waiting(db_path: str, whatsmeow_db_path: str) -> Store needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { StoreError } {
     let deadline = std.perf.now_ns() + OPEN_WAIT_NS

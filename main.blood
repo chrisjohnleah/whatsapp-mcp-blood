@@ -124,6 +124,7 @@ priv fn run_bridge_locked(cfg: Config, offline: bool) -> u8 needs { std.sys.Host
             return 1u8
         },
     }
+    merge_lid_identities_logged(mut st)
     let store = std.sync.Shared.new_mutex(move st)
     let typing = std.sync.Shared.new_mutex(TypingStore.new())
     let api_cfg = ApiConfig.new(token_res.token, cfg.bridge_port)
@@ -292,6 +293,7 @@ priv fn run_serve_locked(cfg: Config, offline: bool) -> u8 needs { std.sys.Host,
             return 1u8
         },
     }
+    merge_lid_identities_logged(mut st)
     let store = std.sync.Shared.new_mutex(move st)
     let typing = std.sync.Shared.new_mutex(TypingStore.new())
     let mcp_cfg = McpConfig.from_env()

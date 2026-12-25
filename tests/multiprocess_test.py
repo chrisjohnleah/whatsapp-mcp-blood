@@ -6,6 +6,7 @@
 The database lock is held by a separate process using real SQLite. Every path, port and
 token is a throwaway one, and the environment is built from scratch.
 """
+import contextlib
 import fcntl
 import json
 import os
@@ -372,6 +373,19 @@ class OneBridge(Base):
             holder.bind(("127.0.0.1", self.port))
             holder.listen()
             self.assertIn("is in use", self.refused())
+
+
+class StartUp(Base):
+    def test_hidden_identities_are_merged(self):
+        self.start()
+        self.stop()
+        with contextlib.closing(sqlite3.connect(os.path.join(self.tmp, "store", "whatsapp.db"))) as db, db:
+            db.execute("CREATE TABLE whatsmeow_lid_map (lid TEXT PRIMARY KEY, pn TEXT UNIQUE NOT NULL)")
+            db.execute("INSERT INTO whatsmeow_lid_map VALUES ('990000000001', '440000000001')")
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("INSERT INTO chats (jid) VALUES ('990000000001@lid')")
+        self.start()
+        self.assertEqual(self.rows("SELECT jid FROM chats"), [("440000000001@s.whatsapp.net",)])
 
 
 class HangingWebhook(Base):

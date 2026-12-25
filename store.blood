@@ -1020,6 +1020,78 @@ priv fn Store.resolve_lid_to_phone(mut s: Store, lid_or_jid: str) -> Option<str>
     if rs.len() == 0 { .None } else { cell_opt_str(rs, 0, 0) }
 }
 
+/// As the Go bridge did at start-up: what was saved under a hidden (@lid) identity moves to the
+/// phone number WhatsApp has since mapped it to, so one person is one chat. Safe to run again.
+/// Returns how many chats and senders moved.
+pub fn Store.merge_lid_identities(mut s: Store) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    if !s.flags.has_lid_map {
+        return 0
+    }
+    let chats = s.first_column("SELECT jid FROM chats WHERE jid LIKE '%@lid'")?
+    let senders = s.first_column("SELECT DISTINCT sender FROM messages WHERE sender != ''")?
+    let moved: u64 = 0
+    for lid in chats {
+        let .Some(pn) = s.resolve_lid_to_phone(lid) else { continue }
+        let phone = "$pn@s.whatsapp.net"
+        s.merge_step("BEGIN IMMEDIATE", [])?
+        let done = try {
+            s.merge_step("INSERT INTO chats (jid) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM chats WHERE jid = ?)", [phone.clone(), phone.clone()])?
+            s.merge_step(
+                """
+                UPDATE chats SET
+                    name = CASE WHEN COALESCE(name, '') = '' THEN (SELECT name FROM chats WHERE jid = ?) ELSE name END,
+                    last_message_time = CASE WHEN COALESCE(julianday((SELECT last_message_time FROM chats WHERE jid = ?)), 0) > COALESCE(julianday(last_message_time), 0)
+                        THEN (SELECT last_message_time FROM chats WHERE jid = ?) ELSE last_message_time END,
+                    last_read_time = CASE WHEN COALESCE(julianday((SELECT last_read_time FROM chats WHERE jid = ?)), 0) > COALESCE(julianday(last_read_time), 0)
+                        THEN (SELECT last_read_time FROM chats WHERE jid = ?) ELSE last_read_time END
+                WHERE jid = ?
+                """,
+                [lid.clone(), lid.clone(), lid.clone(), lid.clone(), lid.clone(), phone.clone()],
+            )?
+            // A row already under the phone chat wins; the other copy goes.
+            for table in ["messages", "receipts"] {
+                s.merge_step("UPDATE OR IGNORE $table SET chat_jid = ? WHERE chat_jid = ?", [phone.clone(), lid.clone()])?
+                s.merge_step("DELETE FROM $table WHERE chat_jid = ?", [lid.clone()])?
+            }
+            s.merge_step("DELETE FROM chats WHERE jid = ?", [lid.clone()])?
+            s.merge_step("COMMIT", [])?
+        }
+        if done is .Err(e) {
+            let _ = try s.merge_step("ROLLBACK", [])
+            fail e
+        }
+        moved += 1
+    }
+    for sender in senders {
+        let .Some(pn) = s.resolve_lid_to_phone(sender) else { continue }
+        s.merge_step("UPDATE messages SET sender = ? WHERE sender = ?", [pn, sender.clone()])?
+        moved += 1
+    }
+    moved
+}
+
+priv fn Store.first_column(mut s: Store, sql: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = []
+    let rs = s.db.query_params(sql, params.view_of()) catch {
+        e => fail db_err("merge_lid_identities", e)
+    }
+    let out: Vec<str> = []
+    for row in 0..rs.len() {
+        out.push(cell_str(rs, row, 0))
+    }
+    out
+}
+
+priv fn Store.merge_step(mut s: Store, sql: str, values: [str]) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = []
+    for v in values {
+        params.push(bsqlite.OwnedVal.text(v))
+    }
+    let _ = s.db.exec_params(sql, params.view_of()) catch {
+        e => fail db_err("merge_lid_identities", e)
+    }
+}
+
 priv fn Store.resolve_phone_to_lid(mut s: Store, phone_or_jid: str) -> Option<str> needs { std.sys.Fs } {
     if !s.flags.has_lid_map {
         return .None

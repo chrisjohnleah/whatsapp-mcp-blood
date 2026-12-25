@@ -605,3 +605,38 @@ test "a chat's disappearing timer is kept and put on what we send" {
         release_store(move store)
     }
 }
+
+test "hidden identity chats and senders move to their phone numbers at start-up" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_lid_")?
+        defer dir.close_quiet()
+        let map = bsqlite.Database.open_rw(dir.join("whatsapp.db")?)?
+        let made = try map.exec("CREATE TABLE whatsmeow_lid_map (lid TEXT PRIMARY KEY, pn TEXT UNIQUE NOT NULL)")
+        let filled = try map.exec("INSERT INTO whatsmeow_lid_map VALUES ('990000000001', '440000000001')")
+        bsqlite.Database.close(move map)
+        assert made is .Ok(_) && filled is .Ok(_)
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let saved = try apply_event(mut st, "{\"type\":\"history_sync\",\"messages\":[${lid_row("A", "440000000001@s.whatsapp.net")},${lid_row("A", "990000000001@lid")},${lid_row("B", "990000000001@lid")}]}")
+        assert saved is .Ok(_)
+        let moved = try st.merge_lid_identities()
+        assert moved is .Ok(2)
+        let again = try st.merge_lid_identities()
+        assert again is .Ok(0)
+        let store = std.sync.Shared.new_mutex(move st)
+        let s_ref = store.share()
+        provide { LiveStore(s_ref) } {
+            let chats = StoreBackend.list_chats_json("{}")
+            assert chats.contains("440000000001@s.whatsapp.net") && !chats.contains("@lid")
+            for id in ["A", "B"] {
+                let row = StoreBackend.get_message_sender_json("440000000001@s.whatsapp.net", id) ?? ""
+                assert row.contains("\"sender\":\"440000000001\"")
+            }
+        }
+        release_store(move s_ref)
+        release_store(move store)
+    }
+}
+
+priv fn lid_row(id: str, chat: str) -> str {
+    "{\"id\":\"$id\",\"chat_jid\":\"$chat\",\"sender\":\"990000000001\",\"content\":\"x\",\"timestamp\":\"2026-12-25T10:00:00Z\"}"
+}
