@@ -969,7 +969,8 @@ priv fn handle_group_participants(body: str) -> http.Response needs { EngineBack
         return json_error(503u16, "Not connected to WhatsApp")
     }
     let resp = EngineBackend.call("group_participants", std.json.encode(req))
-    if !resp.ok {
+    // Someone refused is still an answer: 200 with ok:false and each person's result.
+    if !resp.ok && !resp.body.contains("\"results\":") {
         return json_error(500u16, engine_error_message(resp))
     }
     json_response(200u16, resp.body)

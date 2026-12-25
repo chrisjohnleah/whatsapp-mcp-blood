@@ -516,3 +516,17 @@ test "the edit and delete time limits apply to rows in the Go bridge's time form
         }
     }
 }
+
+test "one refused group member is reported per person, not as a failed request" {
+    let engine_state = std.sync.Shared.new_mutex(MockEngineState.new())
+    engine_state.with_mutex { mut st =>
+        st.canned.insert("group_participants", parse_engine_response("{\"ok\":false,\"results\":[{\"jid\":\"440000000001@s.whatsapp.net\",\"error\":403}]}"))
+    }
+    provide { MockEngine(engine_state), MockStore } {
+        let body = "{\"jid\":\"120363000000000001@g.us\",\"action\":\"add\",\"participants\":[\"440000000001\"]}"
+        let r = handle_http_request(.Post, "/api/group/participants", "", "127.0.0.1:8080", "Bearer secret-test-token-1234567890", body, test_now_ns(), test_cfg(), TypingStore.new())
+        assert r.status == 200u16
+        assert res_body(r).contains("\"ok\":false") && res_body(r).contains("403")
+    }
+    std.sync.Shared.release_mutex(move engine_state)
+}
