@@ -693,3 +693,24 @@ test "health says when events are waiting or were set aside" {
         release_store(move store)
     }
 }
+
+test "a one-to-one read receipt only covers what that contact sent" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_markread_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let store = std.sync.Shared.new_mutex(move st)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        let s_ref = store.share()
+        provide { LiveStore(s_ref), http.Client.Stub(http.ClientStubConfig.empty()) } {
+            for (id, sender) in [("THEIRS", "440000000001"), ("STRAY", "440000000002")] {
+                ingest_engine_event("{\"type\":\"message\",\"id\":\"$id\",\"chat_jid\":\"440000000001@s.whatsapp.net\",\"sender\":\"$sender\",\"content\":\"x\",\"timestamp\":\"2026-12-25T12:00:00Z\"}", store, typing, WebhookConfig { enabled: false }, true, 0)
+            }
+            assert StoreBackend.validate_mark_read("440000000001@s.whatsapp.net", "", "[\"THEIRS\"]") is .None
+            assert StoreBackend.validate_mark_read("440000000001@s.whatsapp.net", "", "[\"STRAY\"]") is .Some(_)
+        }
+        release_store(move s_ref)
+        release_store(move store)
+        std.sync.Shared.release_mutex(move typing)
+    }
+}

@@ -177,6 +177,8 @@ pub layer LiveStore(
         if ids.is_empty() {
             return Option.Some("message_ids must not be empty")
         }
+        // As Go: in a one-to-one chat the sender is the chat.
+        let expected = if sender_jid.is_empty() { chat_jid } else { sender_jid }
         store.with_mutex { mut s =>
             for msg_id in ids {
                 let res = try s.get_message_row_meta(msg_id, chat_jid)
@@ -190,7 +192,7 @@ pub layer LiveStore(
                 if meta.is_from_me {
                     return Option.Some("Cannot mark own message $msg_id as read")
                 }
-                if !sender_jid.is_empty() && !sender_matches(meta.sender, sender_jid) {
+                if !sender_matches(meta.sender, expected) {
                     return Option.Some("Message $msg_id sender does not match sender_jid")
                 }
             }
