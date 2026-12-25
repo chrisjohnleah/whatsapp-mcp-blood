@@ -567,7 +567,7 @@ priv fn handle_connection_reconnect() -> http.Response needs { EngineBackend } {
     json_no_store_response(200u16, resp.body)
 }
 
-priv fn handle_send(body: str) -> http.Response needs { EngineBackend } {
+priv fn handle_send(body: str) -> http.Response needs { EngineBackend, StoreBackend } {
     let req = std.json.decode<SendMessageRequest>(body) catch {
         std.json.Bad { .. } => return plain_error(400u16, "Invalid request format"),
     }
@@ -584,6 +584,8 @@ priv fn handle_send(body: str) -> http.Response needs { EngineBackend } {
     if !resp.ok {
         return json_status(500u16, false, engine_error_message(resp))
     }
+    // whatsmeow emits no event for a message this client sent itself, so it is saved here or never.
+    StoreBackend.record_sent_message(resp.body, req.message, req.quoted_message_id)
     json_response(200u16, resp.body)
 }
 

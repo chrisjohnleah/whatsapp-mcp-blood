@@ -69,7 +69,7 @@ priv fn sender_matches(stored_sender: str, expected_sender: str) -> bool {
 /// `StoreBackend` layer wrapping a pooled, mutex-protected `bsqlite` `Store`.
 pub layer LiveStore(
     store: std.sync.Shared<std.sync.Mutex<Store>>,
-): StoreBackend needs { std.sys.Fs } {
+): StoreBackend needs { std.sys.Fs, std.sys.Stdio } {
     fn search_contacts_json(query: str) -> str {
         let res = store.with_mutex { mut s =>
             try s.search_contacts(query)
@@ -233,6 +233,25 @@ pub layer LiveStore(
     fn mark_message_revoked(message_id: str, chat_jid: str, deleted_at: str) {
         let _ = store.with_mutex { mut s =>
             try s.mark_message_revoked(message_id, chat_jid, deleted_at)
+        }
+    }
+
+    fn record_sent_message(sent_json: str, content: str, quoted_message_id: str) {
+        let c = std.json.Cursor.new(std.bytes.of_str(sent_json))
+        let input = build_msg_input_from_cursor(c)
+        if input.id.is_empty() || input.chat_jid.is_empty() {
+            return
+        }
+        input.content = content.clone()
+        input.quoted_message_id = quoted_message_id.clone()
+        input.is_from_me = true
+        let saved = store.with_mutex { mut s =>
+            // Empty name: keep whatever name the chat already has.
+            let _ = try s.store_chat(input.chat_jid, "", input.timestamp)
+            try s.store_message(input)
+        }
+        if saved is .Err(e) {
+            std.sys.Stdio.eprintln("whatsapp-mcp-blood: sent message ${input.id} was not saved: ${std.text.show(e)}")
         }
     }
 

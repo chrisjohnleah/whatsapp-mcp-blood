@@ -74,7 +74,7 @@ test "live store and event ingestion end to end" {
         assert active_typing[0].is_typing
 
         let s_ref = store.share()
-        provide { LiveStore(s_ref), MockEngineConnected } {
+        provide { std.sys.SystemStdio } { provide { LiveStore(s_ref), MockEngineConnected } {
             let chats_json = StoreBackend.list_chats_json("{}")
             assert chats_json.contains("Alice")
             assert chats_json.contains("Bob")
@@ -114,7 +114,7 @@ test "live store and event ingestion end to end" {
                 handle_mcp_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_chats","arguments":{}}}"#, McpConfig {}) ?? ""
             }
             assert mcp_reply.contains("Alice")
-        }
+        } }
 
         release_store(move s_ref)
         std.sync.Shared.release_mutex(move typing)
@@ -131,4 +131,68 @@ test "bridge route mapping covers core actions" {
     assert bridge_route_for_action("group_participants") == .Some("/group/participants")
     assert bridge_route_for_action("group_name") == .Some("/group/name")
     assert bridge_route_for_action("unknown_op") == .None
+}
+
+/// Replies to `send` as `native/wa_engine` does: `NOPE` is a failed send, `PIC` carries media.
+layer SendingEngine: EngineBackend {
+    fn status() -> EngineResponse {
+        EngineResponse { ok: true, body: "{\"connected\":true}" }
+    }
+
+    fn call(_action: str, payload_json: str) -> EngineResponse {
+        if payload_json.contains("NOPE") {
+            return EngineResponse { ok: true, body: r#"{"success":false,"message":"Not connected to WhatsApp"}"# }
+        }
+        if payload_json.contains("PIC") {
+            return EngineResponse { ok: true, body: r#"{"success":true,"message":"Message sent to x","id":"S2","chat_jid":"120363000000000001@g.us","sender":"440000000002","timestamp":"2026-12-25T11:46:00Z","media_type":"image","filename":"pic.jpg","url":"https://example.invalid/pic.jpg","media_key":"AQID","file_sha256":"BAUG","file_enc_sha256":"BwgJ","file_length":123}"# }
+        }
+        EngineResponse { ok: true, body: r#"{"success":true,"message":"Message sent to x","id":"S1","chat_jid":"120363000000000001@g.us","sender":"440000000002","timestamp":"2026-12-25T11:45:51Z"}"# }
+    }
+
+    fn poll_event(_timeout_ms: i32) -> Option<str> {
+        Option.None
+    }
+
+    fn is_connected() -> bool {
+        true
+    }
+
+    fn is_paired() -> bool {
+        true
+    }
+}
+
+test "a sent message is saved as ours, with its quote and media" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_sent_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let store = std.sync.Shared.new_mutex(move st)
+        let typing = TypingStore.new()
+        let cfg = test_cfg()
+        let auth = "Bearer secret-test-token-1234567890"
+        let chat = "120363000000000001@g.us"
+        let s_ref = store.share()
+        provide { std.sys.SystemStdio } {
+            provide { LiveStore(s_ref), SendingEngine } {
+                let ok = handle_http_request(.Post, "/api/send", "", "127.0.0.1:8080", auth, r#"{"recipient":"120363000000000001@g.us","message":"Done.\n— Webby","quoted_message_id":"ASK1"}"#, test_now_ns(), cfg, typing)
+                assert ok.status == 200u16
+                let _ = handle_http_request(.Post, "/api/send", "", "127.0.0.1:8080", auth, r#"{"recipient":"120363000000000001@g.us","message":"PIC of it","media_path":"/x/pic.jpg"}"#, test_now_ns(), cfg, typing)
+                let _ = handle_http_request(.Post, "/api/send", "", "127.0.0.1:8080", auth, r#"{"recipient":"120363000000000001@g.us","message":"NOPE"}"#, test_now_ns(), cfg, typing)
+
+                let own = StoreBackend.get_own_message_json("S1", chat) ?? ""
+                assert own.contains("Done.")
+                assert own.contains("2026-12-25T11:45:51Z")
+                let pic = StoreBackend.get_own_message_json("S2", chat) ?? ""
+                assert pic.contains("PIC of it")
+                assert pic.contains("image")
+                assert (StoreBackend.get_message_media_json("S2", chat) ?? "").contains("AQID")
+                let all = StoreBackend.list_messages_json(r#"{"chat_jid":"120363000000000001@g.us","limit":10}"#)
+                assert all.contains("ASK1")
+                assert !all.contains("NOPE")
+            }
+        }
+        release_store(move s_ref)
+        release_store(move store)
+    }
 }

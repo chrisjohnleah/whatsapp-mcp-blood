@@ -80,6 +80,8 @@ pub service StoreBackend {
     fn get_own_message_json(message_id: str, chat_jid: str) -> Option<str>
     fn mark_message_edited(message_id: str, chat_jid: str, new_text: str, edited_at: str)
     fn mark_message_revoked(message_id: str, chat_jid: str, deleted_at: str)
+    /// Saves a message this client just sent. `sent_json` is the engine's `send` reply.
+    fn record_sent_message(sent_json: str, content: str, quoted_message_id: str)
     fn get_message_media_json(message_id: str, chat_jid: str) -> Option<str>
     fn get_oldest_message_json(chat_jid: str) -> Option<str>
     fn get_message_sender_json(chat_jid: str, message_id: str) -> Option<str>
