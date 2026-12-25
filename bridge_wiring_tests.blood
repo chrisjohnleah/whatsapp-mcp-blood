@@ -715,3 +715,36 @@ test "a one-to-one read receipt only covers what that contact sent" {
         std.sync.Shared.release_mutex(move typing)
     }
 }
+
+test "a stopping bridge with a locked database keeps every queued event" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("wa_drain_")?
+        defer dir.close_quiet()
+        let db_path = dir.join("messages.db")?
+        let st = open_and_migrate(db_path, dir.join("whatsapp.db")?)?
+        let store = std.sync.Shared.new_mutex(move st)
+        defer release_store(move store)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        defer std.sync.Shared.release_mutex(move typing)
+        let engine_state = std.sync.Shared.new_mutex(MockEngineState.new())
+        defer std.sync.Shared.release_mutex(move engine_state)
+        engine_state.with_mutex { mut m =>
+            for i in 0..60 {
+                m.events.push("{\"type\":\"message\",\"id\":\"Q${i}\",\"chat_jid\":\"440000000001@s.whatsapp.net\",\"sender\":\"440000000001\",\"content\":\"x\",\"timestamp\":\"2026-12-25T10:00:00Z\"}")
+            }
+        }
+        let other = bsqlite.Database.open_rw(db_path)?
+        defer bsqlite.Database.close(move other)
+        let _ = other.exec("BEGIN IMMEDIATE")?
+        // Already asked to stop: everything is drained, and the first save uses up the save window.
+        let stop = std.sync.Shared.new_atomic(true)
+        defer std.sync.Shared.release_atomic(move stop)
+        provide { MockEngine(engine_state), http.Client.Stub(http.ClientStubConfig.empty()) } {
+            run_event_loop(stop, store, typing, WebhookConfig { enabled: false }, true, false)
+        }
+        let held = std.sys.Fs.read_text(pending_path(db_path))?
+        for i in 0..60 {
+            assert held.contains("\"Q${i}\"")
+        }
+    }
+}
