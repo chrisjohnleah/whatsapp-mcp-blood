@@ -301,3 +301,29 @@ test "a file or voice reply quotes the original's text, and ours as ours" {
         release_store(move store)
     }
 }
+
+test "a reaction is kept against its message without moving the chat" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_react_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let store = std.sync.Shared.new_mutex(move st)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        let off = WebhookConfig { enabled: false }
+        let s_ref = store.share()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            ingest_engine_event(r#"{"type":"message","id":"A","chat_jid":"120363000000000001@g.us","sender":"440000000001","content":"hello","timestamp":"2026-12-25T10:00:00Z"}"#, store, typing, off, true, 0)
+            ingest_engine_event(r#"{"type":"message","id":"R1","chat_jid":"120363000000000001@g.us","sender":"440000000002","is_reaction":true,"reaction_emoji":"OK","reaction_target_id":"A","timestamp":"2026-12-25T11:00:00Z"}"#, store, typing, off, true, 0)
+            ingest_engine_event(r#"{"type":"message","id":"R2","chat_jid":"120363000000000001@g.us","sender":"440000000002","is_reaction":true,"reaction_emoji":"","reaction_target_id":"A","timestamp":"2026-12-25T11:01:00Z"}"#, store, typing, off, true, 0)
+        }
+        provide { LiveStore(s_ref) } {
+            let all = StoreBackend.list_messages_json(r#"{"chat_jid":"120363000000000001@g.us","limit":10}"#)
+            assert all.contains("\"reaction_to_message_id\":\"A\"")
+            assert all.contains("R1") && all.contains("R2")
+            assert !StoreBackend.list_chats_json("{}").contains("2026-12-25T11:0")
+        }
+        release_store(move s_ref)
+        std.sync.Shared.release_mutex(move typing)
+        release_store(move store)
+    }
+}

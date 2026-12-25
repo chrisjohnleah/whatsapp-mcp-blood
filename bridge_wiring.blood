@@ -807,12 +807,25 @@ priv fn apply_message(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fai
         return
     }
 
+    let push_name = c.str_or("push_name", "") catch { std.json.Bad { .. } => "" }
+    let chat_name = if !is_group_jid(chat_jid) && !is_from_me { push_name } else { "" }
+
+    // As Go: a reaction is kept as its own row, the emoji as content ("" means removed) and the
+    // message it is on in `filename`. It names the chat without moving it: not a new message.
     if c.bool_or("is_reaction", false) catch { std.json.Bad { .. } => false } {
+        let target_id = c.str_or("reaction_target_id", "") catch { std.json.Bad { .. } => "" }
+        if !target_id.is_empty() {
+            let reaction = build_msg_input_from_cursor(c)
+            reaction.content = c.str_or("reaction_emoji", "") catch { std.json.Bad { .. } => "" }
+            reaction.media_type = "reaction"
+            reaction.filename = target_id
+            reaction.quoted_message_id = ""
+            s.store_chat(chat_jid, chat_name, "")?
+            s.store_message(reaction)?
+        }
         return
     }
 
-    let push_name = c.str_or("push_name", "") catch { std.json.Bad { .. } => "" }
-    let chat_name = if !is_group_jid(chat_jid) && !is_from_me { push_name } else { "" }
     let input = build_msg_input_from_cursor(c)
     // Protocol traffic carries nothing to show and must not move the chat up or mark it unread.
     if input.content.is_empty() && input.media_type.is_empty() {
