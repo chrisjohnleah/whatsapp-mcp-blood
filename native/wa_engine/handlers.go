@@ -573,7 +573,7 @@ func (e *Engine) handleSend(payload string) string {
 		applyEphemeral(msg, req.EphemeralExpiration, req.EphemeralSettingTimestamp)
 	}
 
-	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
+	resp, err := e.sendMessage(client, recipientJID, msg)
 	if err != nil {
 		return marshalJSON(map[string]any{"success": false, "message": sendFailureMessage(err)})
 	}
@@ -714,7 +714,7 @@ func (e *Engine) handleReact(payload string) string {
 	sent := 0
 	for _, participant := range targets {
 		msg := client.BuildReaction(chatJID, participant, req.MessageID, *req.Emoji)
-		if _, err := client.SendMessage(context.Background(), chatJID, msg); err != nil {
+		if _, err := e.sendMessage(client, chatJID, msg); err != nil {
 			lastErr = err
 			continue
 		}
@@ -909,7 +909,9 @@ func (e *Engine) handleHistory(payload string) string {
 	if msg == nil {
 		return marshalJSON(map[string]any{"success": false, "message": "Failed to build history sync request"})
 	}
-	if _, err := client.SendPeerMessage(context.Background(), msg); err != nil {
+	if _, err := e.boundedSend(func(ctx context.Context) (whatsmeow.SendResponse, error) {
+		return client.SendPeerMessage(ctx, msg)
+	}); err != nil {
 		return marshalJSON(map[string]any{"success": false, "message": "Failed to send history request: " + err.Error()})
 	}
 	return marshalJSON(map[string]any{
@@ -946,7 +948,7 @@ func (e *Engine) handleEdit(payload string) string {
 		}
 	}
 	msg := client.BuildEdit(target, req.MessageID, &waProto.Message{Conversation: proto.String(req.Text)})
-	resp, err := client.SendMessage(context.Background(), target, msg)
+	resp, err := e.sendMessage(client, target, msg)
 	if err != nil {
 		return marshalJSON(map[string]any{"error": err.Error()})
 	}
@@ -981,7 +983,7 @@ func (e *Engine) handleRevoke(payload string) string {
 		}
 	}
 	msg := client.BuildRevoke(target, types.EmptyJID, req.MessageID)
-	resp, err := client.SendMessage(context.Background(), target, msg)
+	resp, err := e.sendMessage(client, target, msg)
 	if err != nil {
 		return marshalJSON(map[string]any{"error": err.Error()})
 	}
@@ -1223,6 +1225,25 @@ func (e *Engine) handleResolvePN(payload string) string {
 	return marshalJSON(map[string]any{"ok": true, "lid": req.LID, "pn": pnStr, "resolved": pn.String()})
 }
 
+// sendLimit starts when it is this send's turn. whatsmeow waits 75s for the server's answer
+// and, if the socket dropped first, waits for the resend's answer with no limit at all while
+// holding the lock every other send needs.
+var sendLimit = 90 * time.Second
+
+func (e *Engine) boundedSend(run func(context.Context) (whatsmeow.SendResponse, error)) (whatsmeow.SendResponse, error) {
+	e.sendMu.Lock()
+	defer e.sendMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), sendLimit)
+	defer cancel()
+	return run(ctx)
+}
+
+func (e *Engine) sendMessage(client *whatsmeow.Client, to types.JID, msg *waProto.Message) (whatsmeow.SendResponse, error) {
+	return e.boundedSend(func(ctx context.Context) (whatsmeow.SendResponse, error) {
+		return client.SendMessage(ctx, to, msg)
+	})
+}
+
 // sendFailureMessage says when a failed send may still have reached the recipient, so that
 // the caller looks before sending it a second time.
 func sendFailureMessage(err error) string {
@@ -1230,6 +1251,7 @@ func sendFailureMessage(err error) string {
 	// An unwrapped ErrIQTimedOut is the retry of a frame already sent; lookups made before
 	// sending wrap it.
 	if errors.Is(err, whatsmeow.ErrMessageTimedOut) || err == whatsmeow.ErrIQTimedOut ||
+		errors.Is(err, context.DeadlineExceeded) || // our own limit: it may be out already
 		(errors.As(err, &gone) && strings.HasPrefix(gone.Action, "message send")) { // or "(retry)"
 		return "Delivery unknown: WhatsApp did not confirm the message, but it may have arrived. " +
 			"Check the chat before sending it again (" + err.Error() + ")"

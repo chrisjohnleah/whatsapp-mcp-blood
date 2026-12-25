@@ -178,6 +178,8 @@ type Engine struct {
 	stopped      atomic.Bool
 	handlerID    atomic.Uint32
 
+	sendMu sync.Mutex // one send at a time, so each send's time limit starts at its turn
+
 	origTSMu sync.Mutex
 	origTS   map[string]time.Time
 }

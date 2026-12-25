@@ -306,6 +306,7 @@ func TestSendFailureSaysWhenDeliveryIsUnknown(t *testing.T) {
 		whatsmeow.ErrIQTimedOut,
 		&whatsmeow.DisconnectedError{Action: "message send"},
 		&whatsmeow.DisconnectedError{Action: "message send (retry)"},
+		context.DeadlineExceeded,
 	} {
 		if got := sendFailureMessage(err); !strings.HasPrefix(got, "Delivery unknown") {
 			t.Errorf("%v: %q", err, got)
@@ -399,5 +400,41 @@ func TestDisconnectTakesNoMoreButKeepsTheQueue(t *testing.T) {
 	}
 	if item, ok := eng.PollEvent(0); !ok || item != "queued" {
 		t.Fatalf("the queue was lost: %q %v", item, ok)
+	}
+}
+
+func TestAStuckSendIsGivenUpAndTheNextGetsItsTurn(t *testing.T) {
+	defer func(d time.Duration) { sendLimit = d }(sendLimit)
+	sendLimit = 50 * time.Millisecond
+	eng := &Engine{}
+	stuck := func(ctx context.Context) (whatsmeow.SendResponse, error) {
+		<-ctx.Done() // the answer to a resend that never comes
+		return whatsmeow.SendResponse{}, ctx.Err()
+	}
+	results := make(chan error)
+	for range 3 {
+		go func() {
+			_, err := eng.boundedSend(stuck)
+			results <- err
+		}()
+	}
+	for range 3 {
+		select {
+		case err := <-results:
+			if got := sendFailureMessage(err); !strings.HasPrefix(got, "Delivery unknown") {
+				t.Errorf("%q", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("a stuck send blocks the others")
+		}
+	}
+	src, err := os.ReadFile("handlers.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, unbounded := range []string{"SendMessage(context.Background()", "SendPeerMessage(context.Background()"} {
+		if bytes.Contains(src, []byte(unbounded)) {
+			t.Errorf("handlers.go sends without a time limit: %s", unbounded)
+		}
 	}
 }
