@@ -752,14 +752,20 @@ func (e *Engine) handleDownload(payload string) string {
 		return marshalJSON(map[string]any{"success": false, "message": "message_id, chat_jid, and media_type are required"})
 	}
 	ts := parseAnyTime(req.Timestamp)
-	chatDir, localPath, filename, err := mediaDownloadStorePaths(e.cfg.StoreDir, req.ChatJID, req.MediaType, req.MessageID, req.Filename, ts)
+	chatDir, localPath, filename, err := mediaDownloadStorePaths(e.cfg.StoreDir, req.ChatJID, req.MediaType, req.MessageID, ts)
 	if err != nil {
 		return marshalJSON(map[string]any{"success": false, "message": err.Error()})
 	}
 	if err := os.MkdirAll(chatDir, 0o700); err != nil {
 		return marshalJSON(map[string]any{"success": false, "message": "failed to create chat directory: " + err.Error()})
 	}
-	if _, err := os.Stat(localPath); err == nil {
+	_, statErr := os.Stat(localPath)
+	if statErr != nil {
+		if path, name, ok := savedUnderSenderName(chatDir, req.Filename, req.FileSHA256); ok {
+			localPath, filename, statErr = path, name, nil
+		}
+	}
+	if statErr == nil {
 		return marshalJSON(map[string]any{
 			"success":    true,
 			"message":    "Media already downloaded",
@@ -820,7 +826,8 @@ func (e *Engine) handleDownload(payload string) string {
 		},
 	)
 	if err != nil {
-		return marshalJSON(map[string]any{"success": false, "message": "failed to download media: " + err.Error()})
+		// A renewed link is kept even when the download then fails, as the old bridge did.
+		return marshalJSON(map[string]any{"success": false, "message": "failed to download media: " + err.Error(), "refreshed_url": refreshedURL})
 	}
 	if err := os.WriteFile(localPath, data, 0o600); err != nil {
 		return marshalJSON(map[string]any{"success": false, "message": "failed to save media file: " + err.Error()})

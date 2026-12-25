@@ -467,3 +467,31 @@ test "a chat is read only up to the newest message named" {
         release_store(move store)
     }
 }
+
+test "a renewed media link is saved, even when the download then fails" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_url_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let store = std.sync.Shared.new_mutex(move st)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        let off = WebhookConfig { enabled: false }
+        let engine_state = std.sync.Shared.new_mutex(MockEngineState.new())
+        engine_state.with_mutex { mut m =>
+            m.canned.insert("download", parse_engine_response(r#"{"success":false,"message":"gone","refreshed_url":"/v/renewed"}"#))
+        }
+        let s_ref = store.share()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            ingest_engine_event(r#"{"type":"message","id":"A","chat_jid":"440000000001@s.whatsapp.net","sender":"440000000001","media_type":"image","url":"https://old.invalid/x","timestamp":"2026-12-25T10:00:00Z"}"#, store, typing, off, true, 0)
+        }
+        provide { LiveStore(s_ref), MockEngine(engine_state) } {
+            let r = handle_http_request(.Post, "/api/download", "", "127.0.0.1:8080", "Bearer secret-test-token-1234567890", r#"{"message_id":"A","chat_jid":"440000000001@s.whatsapp.net"}"#, 0, ApiConfig.new("secret-test-token-1234567890", 8080u16), TypingStore.new())
+            assert r.status == 500u16
+            assert (StoreBackend.get_message_media_json("A", "440000000001@s.whatsapp.net") ?? "").contains("renewed")
+        }
+        release_store(move s_ref)
+        std.sync.Shared.release_mutex(move engine_state)
+        std.sync.Shared.release_mutex(move typing)
+        release_store(move store)
+    }
+}

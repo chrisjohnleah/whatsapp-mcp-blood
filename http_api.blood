@@ -721,6 +721,10 @@ priv fn handle_download(body: str) -> http.Response needs { EngineBackend, Store
         .None => std.json.encode(req),
     }
     let resp = EngineBackend.call("download", payload)
+    let renewed = std.json.Cursor.new(std.bytes.of_str(resp.body)).str_or("refreshed_url", "") catch { std.json.Bad { .. } => "" }
+    if !renewed.is_empty() {
+        StoreBackend.record_media_url(req.message_id, req.chat_jid, renewed)
+    }
     if !resp.ok {
         return json_status(500u16, false, "Failed to download media: ${engine_error_message(resp)}")
     }

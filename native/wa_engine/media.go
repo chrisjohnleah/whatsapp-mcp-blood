@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -129,7 +130,9 @@ func validateStorePathComponent(name, value string) error {
 	return nil
 }
 
-func mediaDownloadStorePaths(storeDir, chatJID, mediaType, messageID, overrideFilename string, timestamp time.Time) (string, string, string, error) {
+// mediaDownloadStorePaths names a download <type>_<time>_<message id>, as the old bridge did: one
+// file per message, whatever the sender called it.
+func mediaDownloadStorePaths(storeDir, chatJID, mediaType, messageID string, timestamp time.Time) (string, string, string, error) {
 	chatComponent := strings.ReplaceAll(chatJID, ":", "_")
 	if err := validateStorePathComponent("chat JID", chatComponent); err != nil {
 		return "", "", "", err
@@ -144,30 +147,21 @@ func mediaDownloadStorePaths(storeDir, chatJID, mediaType, messageID, overrideFi
 		return "", "", "", errors.New("invalid path component for media store")
 	}
 
-	filename := overrideFilename
-	if filename != "" {
-		filename = outboundFileName(filename)
-		if err := validateStorePathComponent("filename", filename); err != nil || !filepath.IsLocal(filename) {
-			filename = ""
-		}
+	var ext string
+	switch mediaType {
+	case "image":
+		ext = ".jpg"
+	case "video":
+		ext = ".mp4"
+	case "audio":
+		ext = ".ogg"
+	case "sticker":
+		ext = ".webp"
 	}
-	if filename == "" {
-		var ext string
-		switch mediaType {
-		case "image":
-			ext = ".jpg"
-		case "video":
-			ext = ".mp4"
-		case "audio":
-			ext = ".ogg"
-		case "sticker":
-			ext = ".webp"
-		}
-		if timestamp.IsZero() {
-			timestamp = time.Now().UTC()
-		}
-		filename = fmt.Sprintf("%s_%s_%s%s", mediaType, timestamp.Format("20060102_150405"), messageID, ext)
+	if timestamp.IsZero() {
+		timestamp = time.Now().UTC()
 	}
+	filename := fmt.Sprintf("%s_%s_%s%s", mediaType, timestamp.Format("20060102_150405"), messageID, ext)
 
 	if storeDir == "" {
 		storeDir = "store"
@@ -529,4 +523,20 @@ func waMediaTypeFromCategory(mediaType string) (whatsmeow.MediaType, error) {
 	default:
 		return "", fmt.Errorf("unsupported media type: %s", mediaType)
 	}
+}
+
+// savedUnderSenderName finds a file saved under the name the sender gave it. Two messages can
+// share that name, so it counts only when the bytes are this message's.
+func savedUnderSenderName(chatDir, filename string, sha []byte) (string, string, bool) {
+	name := outboundFileName(filename)
+	if len(sha) == 0 || validateStorePathComponent("filename", name) != nil || !filepath.IsLocal(name) {
+		return "", "", false
+	}
+	path := filepath.Join(chatDir, name)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", false
+	}
+	sum := sha256.Sum256(data)
+	return path, name, bytes.Equal(sum[:], sha)
 }

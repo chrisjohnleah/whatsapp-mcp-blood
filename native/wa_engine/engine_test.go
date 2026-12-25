@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -468,4 +469,42 @@ func TestAGroupMessageCarriesTheGroupsName(t *testing.T) {
 	eng.handleEvent(client, &events.GroupInfo{JID: group, Name: &types.GroupName{Name: "Renamed"}})
 	eng.events.Poll(0)
 	named("Renamed")
+}
+
+func TestEachMessagesDownloadHasItsOwnFile(t *testing.T) {
+	dir := t.TempDir()
+	eng := &Engine{cfg: EngineConfig{StoreDir: dir}}
+	chat := "120363000000000001@g.us"
+	chatDir := filepath.Join(dir, chat)
+	if err := os.MkdirAll(chatDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(chatDir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	download := func(id, body string) map[string]any {
+		sum := sha256.Sum256([]byte(body))
+		payload := marshalJSON(map[string]any{"message_id": id, "chat_jid": chat, "media_type": "document",
+			"filename": "quote.pdf", "timestamp": "2026-12-24 10:10:10+00:00", "file_sha256": sum[:]})
+		out := map[string]any{}
+		if err := json.Unmarshal([]byte(eng.handleDownload(payload)), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	write("document_20261224_101010_OLD", "old bridge")
+	write("quote.pdf", "saved since the switch")
+	for id, body := range map[string]string{"OLD": "old bridge", "NEW": "saved since the switch"} {
+		got := download(id, body)
+		want := map[string]string{"OLD": "document_20261224_101010_OLD", "NEW": "quote.pdf"}[id]
+		if got["success"] != true || got["filename"] != want {
+			t.Fatalf("%s: %v", id, got)
+		}
+	}
+	// A third file of the same name is not either of them.
+	if got := download("OTHER", "a different quote"); got["success"] == true {
+		t.Fatalf("another message's file was returned: %v", got)
+	}
 }

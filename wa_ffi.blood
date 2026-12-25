@@ -82,6 +82,8 @@ pub shareable service StoreBackend {
     fn mark_message_revoked(message_id: str, chat_jid: str, deleted_at: str)
     /// Saves a message this client just sent. `sent_json` is the engine's `send` reply.
     fn record_sent_message(sent_json: str, content: str, quoted_message_id: str)
+    /// Saves the link WhatsApp renewed for a file that had expired.
+    fn record_media_url(message_id: str, chat_jid: str, url: str)
     fn get_message_media_json(message_id: str, chat_jid: str) -> Option<str>
     fn get_oldest_message_json(chat_jid: str) -> Option<str>
     fn get_message_sender_json(chat_jid: str, message_id: str) -> Option<str>

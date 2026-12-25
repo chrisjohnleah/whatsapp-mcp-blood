@@ -3226,6 +3226,16 @@ pub fn Store.newest_message_time(mut s: Store, chat_jid: str, ids: [str]) -> Opt
     cell_opt_str(rs, 0, 0)
 }
 
+pub fn Store.update_media_url(mut s: Store, message_id: str, chat_jid: str, url: str) needs { std.sys.Fs } fails { StoreError } {
+    if url.is_empty() {
+        return
+    }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(url), bsqlite.OwnedVal.text(message_id), bsqlite.OwnedVal.text(chat_jid)]
+    let _ = s.db.exec_params("UPDATE messages SET url = ? WHERE id = ? AND chat_jid = ?", params.view_of()) catch {
+        e => fail db_err("update_media_url", e)
+    }
+}
+
 pub fn Store.update_chat_last_read(mut s: Store, chat_jid: str, read_at: str) needs { std.sys.Fs } fails { StoreError } {
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(chat_jid),

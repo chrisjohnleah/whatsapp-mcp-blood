@@ -257,6 +257,17 @@ pub layer LiveStore(
         save_locked(store, w.finish())
     }
 
+    fn record_media_url(message_id: str, chat_jid: str, url: str) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("type", "media_url")
+        w.field_str("id", message_id)
+        w.field_str("chat_jid", chat_jid)
+        w.field_str("url", url)
+        w.end_object()
+        save_locked(store, w.finish())
+    }
+
     fn record_sent_message(sent_json: str, content: str, quoted_message_id: str) {
         let c = std.json.Cursor.new(std.bytes.of_str(sent_json))
         let sent = build_msg_input_from_cursor(c)
@@ -993,6 +1004,11 @@ pub fn apply_event(mut s: Store, event_json: str) needs { std.sys.Fs } fails { S
         "receipt" => apply_receipt(mut s, c)?,
         "call" => apply_call(mut s, c)?,
         "group_info" => apply_group_info(mut s, c)?,
+        "media_url" => s.update_media_url(
+            c.str_or("id", "") catch { std.json.Bad { .. } => "" },
+            c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" },
+            c.str_or("url", "") catch { std.json.Bad { .. } => "" },
+        )?,
         _ => (),
     }
 }
