@@ -276,6 +276,18 @@ class LockedDatabase(Base):
         self.until(lambda: self.rows("SELECT 1 FROM messages WHERE id='AFTER'"), 30, "message")
         self.assertFalse(os.path.exists(self.db + ".failed"))
 
+    def test_health_does_not_wait_for_the_database(self):
+        self.start()
+        self.lock(10)
+        self.emit(message("HELD", "x"))
+        self.until(lambda: self.waiting_events() == 0, 5, "the event taken from the engine")
+        time.sleep(0.3)  # its save is now waiting for the database, holding the store
+        began = time.time()
+        self.assertEqual(self.api("GET", "/health", timeout=20)[0], 200)
+        took = time.time() - began
+        self.assertFalse(os.path.exists(self.db + ".pending"), "the save had already given up")
+        self.assertLess(took, 1.0, "health waited behind the store")
+
     def test_start_up_waits_for_a_writer(self):
         self.start_under_lock("immediate")
 

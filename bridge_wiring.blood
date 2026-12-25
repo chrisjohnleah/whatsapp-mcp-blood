@@ -66,10 +66,17 @@ priv fn sender_matches(stored_sender: str, expected_sender: str) -> bool {
     !s_user.is_empty() && s_user == e_user
 }
 
+priv fn store_db_path(store: std.sync.Shared<std.sync.Mutex<Store>>) -> str {
+    store.with_mutex { mut s => s.db_path.clone() }
+}
+
 /// `StoreBackend` layer wrapping a pooled, mutex-protected `bsqlite` `Store`.
 pub layer LiveStore(
     store: std.sync.Shared<std.sync.Mutex<Store>>,
 ): StoreBackend needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    // Read once: /api/health must not queue behind a save that is waiting for the database.
+    let db_path: str = store_db_path(store)
+
     fn search_contacts_json(query: str) -> str {
         let res = store.with_mutex { mut s =>
             try s.search_contacts(query)
@@ -260,13 +267,11 @@ pub layer LiveStore(
     }
 
     fn oldest_held_event() -> Option<str> {
-        let path = store.with_mutex { mut s => s.db_path.clone() }
-        oldest_held_time(path)
+        oldest_held_time(db_path)
     }
 
     fn has_failed_events() -> bool {
-        let path = store.with_mutex { mut s => s.db_path.clone() }
-        has_failed_file(path)
+        has_failed_file(db_path)
     }
 
     fn get_chat_timer_json(chat_jid: str) -> Option<str> {
