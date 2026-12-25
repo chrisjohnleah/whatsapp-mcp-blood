@@ -3,9 +3,10 @@
 
     BRIDGE_BIN=.blood/bridge-test python3 tests/old_suite/run.py [pytest args]
 
-OLD_SERVER_DIR is a checkout of the Python server with its .venv. SHIM_SEND_HOOK
-is the send hook the launcher would set, for the sign-off tests. Nothing outside
-a temporary folder is written, and no bridge is real.
+OLD_SERVER_DIR is a checkout of the Python server with its .venv. SHIM_SEND_HOOK,
+if set, is the send hook the launcher would set. The failures that are expected
+are listed, with reasons, in conftest.py. Nothing outside a temporary folder is
+written, and no bridge is real.
 """
 
 import os
@@ -47,7 +48,8 @@ def main():
             with open(env["RPCLOG"]) as log:
                 reached = {line.split("\t")[0] for line in log}
         print(f"tests that reached this server: {len(reached)} (the rest test Python code alone)")
-        return done.returncode
+        # A run that never reached the binary tested Python alone and proves nothing.
+        return done.returncode or (0 if reached else 1)
 
 
 if __name__ == "__main__":

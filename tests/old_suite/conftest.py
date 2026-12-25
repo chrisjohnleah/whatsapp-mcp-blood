@@ -27,6 +27,28 @@ ACTIONS = {"send_message", "send_file", "send_audio_message", "send_reaction", "
            "download_media"}
 
 
+# Tests that are expected to fail against this server, and why. Strict: one that
+# starts passing fails the run, so that the list stays true.
+_GUARD = "replaces Python's internal worker guard; tests/mcp_parity_test.py covers exit 3"
+_AUDIO = "fakes the conversion with a file outside the media folders, which are enforced here"
+EXPECTED_FAILURES = {
+    "test_bridge_auth.py::test_send_message_blocks_when_worker_guard_refuses": _GUARD,
+    "test_bridge_auth.py::test_send_file_blocks_when_worker_guard_refuses": _GUARD,
+    "test_message_receipts.py::test_each_reader_has_delivered_and_read_times": "patches Python's own name lookup",
+    "test_own_message_changes.py::test_edit_posts_signed_text_to_the_bridge":
+        "stale: fails on Python too unless WA_STAFF_SIGNOFF=1",
+    "test_send_audio_cleanup.py::test_send_audio_removes_converted_temp_file[200-True]": _AUDIO,
+    "test_send_audio_cleanup.py::test_send_audio_removes_converted_temp_file_after_request_exception": _AUDIO,
+}
+
+
+def pytest_collection_modifyitems(items):
+    for item in items:
+        why = EXPECTED_FAILURES.get(item.nodeid.split("/")[-1])
+        if why:
+            item.add_marker(pytest.mark.xfail(reason=why, strict=True))
+
+
 class Relay(http.server.BaseHTTPRequestHandler):
     """The bridge, as far as the binary can tell."""
 
