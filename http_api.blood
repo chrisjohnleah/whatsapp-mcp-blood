@@ -927,6 +927,14 @@ priv fn audited_group(path: str, body: str, now_ns: i64, move res: http.Response
     res
 }
 
+/// A length of time to the minute, written as Go writes durations: "16m0s", "49h2m0s".
+priv fn go_minutes(ns: i64) -> str {
+    let minutes = (ns + 30_000_000_000) / 60_000_000_000
+    let hours = minutes / 60
+    let rest = minutes % 60
+    if hours > 0 { "${hours}h${rest}m0s" } else { "${rest}m0s" }
+}
+
 priv fn handle_own_message(
     body: str,
     revoke: bool,
@@ -961,13 +969,12 @@ priv fn handle_own_message(
         return plain_error(400u16, "The new text is the same as the current text")
     }
     let window = if revoke { REVOKE_WINDOW_NS } else { EDIT_WINDOW_NS }
-    let too_old = match stored_time_ns(sent_ts) {
-        .Some(sent_ns) => now_ns - sent_ns > window
-        .None => true
-    }
-    if too_old {
+    let sent_ns = stored_time_ns(sent_ts)
+    let age = if sent_ns is .Some(at) { now_ns - at } else { 0 }
+    if sent_ns is .None || age > window {
         let label = if revoke { "2 days" } else { "15 minutes" }
-        return plain_error(409u16, "Too late: WhatsApp allows this within $label of sending")
+        let ago = if sent_ns is .Some(_) { ", and this message was sent ${go_minutes(age)} ago" } else { "" }
+        return plain_error(409u16, "Too late: WhatsApp allows this within $label of sending$ago")
     }
     if !EngineBackend.is_connected() {
         return plain_error(503u16, "Not connected to WhatsApp")

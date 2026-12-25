@@ -519,6 +519,9 @@ test "the edit and delete time limits apply to rows in the Go bridge's time form
             let body = "{\"chat_jid\":\"440000000001@s.whatsapp.net\",\"message_id\":\"${want.1}\",\"text\":\"fixed\"}"
             let r = handle_http_request(.Post, want.0, "", "127.0.0.1:8080", "Bearer secret-test-token-1234567890", body, test_now_ns(), test_cfg(), TypingStore.new())
             assert r.status == want.2
+            if want.1 == "OLD_SUMMER" {
+                assert res_body(r).contains("15 minutes of sending, and this message was sent 30m0s ago")
+            }
         }
     }
 }
