@@ -79,3 +79,87 @@ test "a row the database will never take is set aside and does not block the res
         assert done == .Some(true)
     }
 }
+
+/// A power cut at its worst: a tape of zeros keeps only what was forced to disk.
+priv fn cut_power() needs { std.sim.Disk } {
+    let worst = std.Tape.replaying_strict([])
+    std.sim.Disk.crash_from(mut worst)
+}
+
+test "a held event is forced to disk, so a power cut does not lose it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_power_")?
+        defer dir.close_quiet()
+        let db_path = dir.join("messages.db")?
+        let s = open_and_migrate(db_path, dir.join("whatsapp.db")?)?
+        defer s.close()
+        provide { std.sim.SimDisk() } {
+            provide { std.sys.SimFs } {
+                std.sys.Fs.make_dir_all(std.path.parent(db_path)?)?
+                // Already there, as once an event is held: the database is not tried again.
+                std.sys.Fs.write_durable(pending_path(db_path), [], .Stable)?
+                save_event(mut s, message_json("A", "held"))
+                cut_power()
+                assert std.sys.Fs.read_text(pending_path(db_path))?.contains("held")
+            }
+        }
+    }
+}
+
+/// Hands its three events over only once a stopping bridge has no time left to use the database.
+layer LateEngine: EngineBackend needs { std.sys.Clock } {
+    let polls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn status() -> EngineResponse {
+        EngineResponse { ok: true, body: "{}" }
+    }
+
+    fn call(_action: str, _payload_json: str) -> EngineResponse {
+        EngineResponse { ok: true, body: "{}" }
+    }
+
+    fn poll_event(_timeout_ms: i32) -> Option<str> {
+        let n = polls.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if n == 0 {
+            std.time.sleep(std.time.millis(5_100))
+        }
+        if n < 3 { Option.Some(message_json("L$n", "late")) } else { Option.None }
+    }
+
+    fn is_connected() -> bool {
+        false
+    }
+
+    fn is_paired() -> bool {
+        false
+    }
+}
+
+test "events a stopping bridge puts straight on disk are forced there too" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("wa_power_stop_")?
+        defer dir.close_quiet()
+        let db_path = dir.join("messages.db")?
+        let st = open_and_migrate(db_path, dir.join("whatsapp.db")?)?
+        let store = std.sync.Shared.new_mutex(move st)
+        defer release_store(move store)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        defer std.sync.Shared.release_mutex(move typing)
+        let stop = std.sync.Shared.new_atomic(true)
+        defer std.sync.Shared.release_atomic(move stop)
+        provide { std.sim.SimDisk() } {
+            provide { std.sys.SimFs } {
+                std.sys.Fs.make_dir_all(std.path.parent(db_path)?)?
+                std.sys.Fs.write_durable(pending_path(db_path), [], .Stable)?
+                provide { LateEngine, http.Client.Stub(http.ClientStubConfig.empty()) } {
+                    run_event_loop(stop, store, typing, WebhookConfig { enabled: false }, true, false)
+                }
+                cut_power()
+                let held = std.sys.Fs.read_text(pending_path(db_path))?
+                for i in 0..3 {
+                    assert held.contains("\"L$i\"")
+                }
+            }
+        }
+    }
+}
