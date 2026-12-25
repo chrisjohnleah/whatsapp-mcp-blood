@@ -8,6 +8,7 @@ import atexit
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -104,6 +105,12 @@ class Guards(unittest.TestCase):
             "WHATSAPP_BRIDGE_TOKEN": "test-token-not-a-secret-0123456789",
         }
         self.run_bin(["serve", "--offline"], "", {"WA_SEND_DISABLED": "1"})  # makes the database
+        db = sqlite3.connect(self.env["WHATSAPP_DB_PATH"])
+        with db:  # edits and deletes need a message of ours to act on
+            db.execute("INSERT INTO chats (jid, name) VALUES (?, 'group')", (GROUP,))
+            db.execute("INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me) "
+                       "VALUES ('OWN1', ?, 'me', 'old', '2026-01-01 10:00:00+00:00', 1)", (GROUP,))
+        db.close()
 
     def run_bin(self, args, stdin, env):
         return subprocess.run([BIN, *args], cwd=self.tmp, env=dict(self.env, **env), input=stdin,

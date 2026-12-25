@@ -6,39 +6,41 @@
 Needs a checkout of the Python server (OLD_SERVER_DIR, default
 ~/Repositories/whatsapp-mcp/whatsapp-mcp-server, with its .venv). Both run
 against a made-up database and a stub bridge; nothing real is read or sent.
-Exit status 1 when any difference is not one of the NORMALISED ones below.
 
-Normalised before comparing (reply formatting, not yet matched):
-  * timestamps are compared as instants ("2026-01-01 10:00:00+00:00" vs "...T...");
-  * a list is compared as a list whether it arrives as one text block per element
-    (Python) or as one JSON array;
-  * a field that is absent and a field that is null are the same;
-  * a message's empty "content" (Python leaves it out);
-  * get_chat / get_direct_chat_by_contact with nothing to show: null here, a
-    pydantic "DictModel" error there;
-  * get_last_interaction with nothing to show: null here, {} there.
+Compared to the character: the whole `result` of every call (text blocks,
+structuredContent with its field order, isError), initialize, tools/list, and
+for action tools the requests that reach the bridge. --slow adds a bridge that
+takes over 30 and over 60 seconds. Exit status 1 when anything differs that is
+not listed here.
+
+Treated as the same, because it cannot be equal between two runs:
+  * a Python object address in an error message ("object at 0x...");
+  * the random name of the temporary file a voice note is converted into;
+  * the order of keys in a request body;
+  * a GET /typing the bridge hung up on is tried a second time (it only reads).
 Kept on purpose, because this server does better (counted as "explained"):
-  * get_last_interaction also returns the quoted, reaction, edited and deleted fields;
   * search_contacts also returns lid, display_name, is_lid and resolved;
+  * get_last_interaction also returns the quoted, reaction, edited and deleted fields;
   * get_contact resolves numbers and LIDs through the LID map in both directions;
   * a search with non-ASCII letters ignores their case too: every Python hit is
     still found, and every extra one contains the words;
   * "%" and "_" in a chat or contact search mean themselves, not wildcards: every
     hit is one of Python's and contains the words.
-Action tools are compared by the requests that reach the bridge; their reply
-wording is only compared for the tools named in REPLIES.
 """
 
 import argparse
 import json
 import os
 import random
+import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -48,10 +50,9 @@ BIN = os.path.abspath(os.environ.get("BRIDGE_BIN", os.path.join(REPO, ".blood", 
 OLD = os.path.expanduser(os.environ.get("OLD_SERVER_DIR", "~/Repositories/whatsapp-mcp/whatsapp-mcp-server"))
 OLD_PYTHON = os.environ.get("OLD_PYTHON", os.path.join(OLD, ".venv", "bin", "python"))
 
-TIME_KEYS = {"timestamp", "last_message_time", "last_read_time", "edited_at", "deleted_at",
-             "delivered_at", "read_at", "played_at"}
-# Action tools whose reply must already match, not just the request they make.
-REPLIES = {"mark_as_read", "download_media", "get_typing_state"}
+EXTRA = {"search_contacts": ("lid", "display_name", "is_lid", "resolved"),
+         "get_last_interaction": ("quoted_message_id", "reaction_to_message_id", "edited_at",
+                                  "original_content", "deleted_at")}
 
 GROUPS = [f"1203630000000000{n:02d}@g.us" for n in range(1, 8)]
 PEOPLE = [f"4400000000{n:02d}" for n in range(1, 21)]
@@ -179,19 +180,7 @@ class Server:
                 return reply
 
     def call(self, name, arguments):
-        reply = self.request("tools/call", {"name": name, "arguments": arguments})
-        if "error" in reply:
-            return ("rpc error", reply["error"]["message"])
-        result = reply["result"]
-        content = result.get("content", [])
-        if result.get("isError") and content and content[0]["text"].startswith("Error executing tool"):
-            return ("tool error", content[0]["text"])
-        if content and content[0]["type"] == "image":
-            return ("image", content[0]["mimeType"], content[0]["data"])
-        structured = result.get("structuredContent")
-        if structured is not None:
-            return ("ok", structured["result"] if set(structured) == {"result"} else structured)
-        return ("ok", json.loads(content[0]["text"]))
+        return answer(self.request("tools/call", {"name": name, "arguments": arguments}))
 
     def close(self):
         self.process.stdin.close()
@@ -201,37 +190,56 @@ class Server:
             self.process.kill()
 
 
-def reply_shape(tool, answer):
-    """The reply-format differences listed at the top, and nothing else."""
-    if tool in ("get_chat", "get_direct_chat_by_contact"):
-        if answer == ("ok", None) or (answer[0] == "tool error" and "for DictModel" in answer[1]):
-            return ("ok", "nothing")
-    if answer[0] != "ok":
-        return answer
-    value = answer[1]
-    if tool == "get_last_interaction" and value in (None, {}):
-        return ("ok", "nothing")
-    if tool == "get_last_interaction":
-        extra = ("quoted_message_id", "reaction_to_message_id", "edited_at", "original_content", "deleted_at")
-        value = {k: v for k, v in value.items() if k not in extra}
-    if tool == "search_contacts":
-        value = [{"jid": c["jid"], "name": c["name"], "phone_number": c["phone_number"]} for c in value]
-    return ("ok", value)
+def answer(reply):
+    """What the client is given, in a form that keeps the order of every field."""
+    body = {"result": reply["result"]} if "result" in reply else {"error": reply["error"]}
+    text = json.dumps(body, ensure_ascii=False)
+    return json.loads(re.sub(r"(object at|@) 0x[0-9a-f]+", r"\1 0x?", text))
+
+
+def same(left, right):
+    return json.dumps(left, ensure_ascii=False) == json.dumps(right, ensure_ascii=False)
+
+
+def rows(reply):
+    """The values of a successful reply, checked to be laid out as Python lays them out."""
+    result = reply.get("result") or {}
+    value = result.get("structuredContent")
+    if result.get("isError") or value is None:
+        return None
+    listed = list(value) == ["result"]
+    values = value["result"] if listed else [value]
+    texts = [block["text"] for block in result["content"]]
+    if texts != [json.dumps(v, indent=2, ensure_ascii=False) for v in values]:
+        return None
+    return values
+
+
+def extra_fields_only(tool, old, new):
+    theirs, ours = rows(old), rows(new)
+    if theirs is None or ours is None or len(theirs) != len(ours):
+        return False
+    for a, b in zip(theirs, ours):
+        for key in EXTRA.get(tool, ()):
+            if a.get(key) is None:
+                a.pop(key, None), b.pop(key, None)
+    return same(theirs, ours)
 
 
 def lid_resolved(old, new):
     """get_contact: the same contact, with more of it resolved through the LID map."""
-    if old[0] != "ok" or new[0] != "ok":
+    theirs, ours = rows(old), rows(new)
+    if not theirs or not ours:
         return False
-    a, b = normalise(old[1]), normalise(new[1])
-    phones = dict(zip(LIDS[:5], PEOPLE[2:7]))
-    for lid, phone in phones.items():
+    a, b = theirs[0], ours[0]
+    for lid, phone in zip(LIDS[:5], PEOPLE[2:7]):
         if b.get("lid") == lid or lid in a.get("jid", ""):
             break
     else:
         return False
     same_person = {a["jid"].split("@")[0], b["jid"].split("@")[0]} <= {lid, phone}
-    return same_person and b.get("lid", lid) == lid and b.get("phone_number", phone) == phone
+    return (list(a) == list(b) and same_person and b.get("lid") in (lid, None)
+            and b.get("phone_number", phone) == phone)
 
 
 def wider_search(old, new, tool, args, old_server, new_server):
@@ -241,7 +249,7 @@ def wider_search(old, new, tool, args, old_server, new_server):
         return False
     folded = not query.isascii()
     literal = tool != "list_messages" and ("%" in query or "_" in query)
-    if not folded and not literal or old[0] != "ok" or new[0] != "ok":
+    if not folded and not literal or rows(old) is None or rows(new) is None:
         return False
     every = {"query": query}
     if tool != "search_contacts":
@@ -251,8 +259,7 @@ def wider_search(old, new, tool, args, old_server, new_server):
     def hits(server):
         found = []
         for page in range(8):
-            answer = server.call(tool, dict(every, page=page) if tool != "search_contacts" else every)
-            batch = reply_shape(tool, answer)[1]
+            batch = rows(server.call(tool, dict(every, page=page) if tool != "search_contacts" else every))
             found += batch
             if tool == "search_contacts" or len(batch) < (500 if tool == "list_messages" else 200):
                 break
@@ -272,20 +279,6 @@ def wider_search(old, new, tool, args, old_server, new_server):
     if literal and not folded:
         return our_ids <= their_ids
     return True
-
-
-def normalise(value, key=None):
-    if isinstance(value, dict):
-        return {k: normalise(v, k) for k, v in value.items() if v is not None and not (k == "content" and v == "")}
-    if isinstance(value, (list, tuple)):
-        return [normalise(v) for v in value]
-    if key in TIME_KEYS and isinstance(value, str):
-        try:
-            parsed = datetime.fromisoformat(value)
-        except ValueError:
-            return value
-        return parsed.astimezone(timezone.utc).isoformat() if parsed.tzinfo else parsed.isoformat()
-    return value
 
 
 def maybe(rng, args, key, values, often=0.5):
@@ -378,12 +371,13 @@ def read_case(rng):
 
 
 class Stub(ThreadingHTTPServer):
-    """A bridge that records every request and answers as told."""
+    """A bridge that records every request and answers as told: (status, body),
+    "drop" to hang up without a reply, or a number of seconds to wait first."""
 
     daemon_threads = True
 
     def __init__(self):
-        self.seen, self.answer = [], (200, {"success": True, "ok": True, "message": "done"})
+        self.seen, self.answer, self.delay = [], (200, {"success": True, "ok": True, "message": "done"}), 0
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -395,14 +389,25 @@ class Stub(ThreadingHTTPServer):
 
             def reply(self):
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                outer.seen.append((self.command, self.path, json.loads(raw) if raw else None))
+                body = json.loads(raw) if raw else None
+                if isinstance(body, dict) and "wa_voice_" in str(body.get("media_path")) \
+                        or isinstance(body, dict) and re.search(r"/tmp\w+\.ogg$", str(body.get("media_path"))):
+                    body["media_path"] = os.path.dirname(body["media_path"]) + "/<temporary>.ogg"
+                outer.seen.append((self.command, self.path, body, self.headers.get("Authorization")))
+                if outer.answer == "drop":
+                    self.close_connection = True
+                    return
+                time.sleep(outer.delay)
                 status, body = outer.answer
                 data = body if isinstance(body, bytes) else json.dumps(body).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except OSError:
+                    pass  # the caller gave up first
 
             def log_message(self, *args):
                 pass
@@ -454,84 +459,260 @@ def action_cases(media):
     return cases
 
 
+def more_action_cases(files):
+    """The rest of the action tools: sends, edits, groups and media."""
+    group, other = GROUPS[0], GROUPS[1]
+    person = PEOPLE[1] + "@s.whatsapp.net"
+    own, theirs, audio, picture = files["own"], files["theirs"], files["audio_row"], files["picture_row"]
+    cases = []
+    for qid in (own[0], theirs[0], "nope", "MSG-p01", ""):
+        cases.append(("send_message", {"recipient": own[1], "message": "made up", "quoted_message_id": qid,
+                                       "quoted_sender_jid": PEOPLE[2], "quoted_content": "earlier"}))
+        cases.append(("send_file", {"recipient": own[1], "media_path": files["picture"], "quoted_message_id": qid}))
+    for text in ("made up", "WAKE_RESULT: ok", "  sent : YES", "sent: yesterday", "see\nEVIDENCE:\nx",
+                 "the evidence: none", "call send_message (now)", "quoted_message_id = 1", "mcp whatsapp__send",
+                 "Verified:", "éàö 🎉", ""):
+        cases.append(("send_message", {"recipient": group, "message": text}))
+        cases.append(("send_file", {"recipient": group, "media_path": files["picture"], "caption": text}))
+    for path in (files["ogg"], files["mp3"], files["wav"], files["bad"], files["outside"], files["picture"] + ".no",
+                 "", files["folder"]):
+        cases.append(("send_audio_message", {"recipient": group, "media_path": path}))
+    cases.append(("send_audio_message", {"recipient": "", "media_path": files["ogg"]}))
+    cases.append(("send_file", {"recipient": "", "media_path": files["picture"]}))
+    for extra in ({"recipient": ""}, {"message_id": ""}, {"emoji": ""}, {}):
+        cases.append(("send_reaction", dict({"recipient": group, "message_id": "M1", "emoji": "+"}, **extra)))
+    for tool in ("edit_message", "delete_message"):
+        for chat_jid, mid in ((own[1], own[0]), (theirs[1], theirs[0]), (other, own[0]), (PEOPLE[1], "nope"),
+                              (own[1], "MSG-p01"), ("", own[0]), (own[1], "")):
+            args = {"chat_jid": chat_jid, "message_id": mid}
+            if tool == "edit_message":
+                args["new_text"] = "made up"
+            cases.append((tool, args))
+    cases += [("edit_message", {"chat_jid": own[1], "message_id": own[0], "new_text": t})
+              for t in ("  ", "", "SENT: no")]
+    for name in ("made up", "  made up  ", "", "  ", "OBJECTIVE: x", "é 🎉"):
+        cases.append(("create_group", {"name": name, "participants": ["+44 (0) 00-000", PEOPLE[2], PEOPLE[2]]}))
+        cases.append(("set_group_name", {"group_jid": group, "name": name}))
+    for participants in ([], [""], ["  "], ["+"], [PEOPLE[2] + "@s.whatsapp.net"], [" 440 000 000 003 "]):
+        cases.append(("create_group", {"name": "made up", "participants": participants}))
+    for jid in (group, " " + group + " ", "440000000001", ""):
+        cases.append(("set_group_name", {"group_jid": jid, "name": "made up"}))
+        for action in ("add", " REMOVE ", "promote", "demote", "ban", ""):
+            cases.append(("update_group_participants",
+                          {"group_jid": jid, "action": action, "participants": [PEOPLE[2]]}))
+    for row in (audio, picture, theirs, ("nope", group)):
+        for force in (False, True):
+            cases.append(("transcribe_audio", {"message_id": row[0], "chat_jid": row[1], "force": force}))
+    for row in (picture, ("nope", group)):
+        for size in (None, 16, 0, -1, 100000):
+            args = {"message_id": row[0], "chat_jid": row[1]}
+            if size is not None:
+                args["max_dimension"] = size
+            cases.append(("view_media", args))
+    return cases
+
+
+PICTURE_REPLY = {"success": True, "ok": True, "message": "done"}
+
+
+def bridge_answers(files):
+    """(label, status and body) for each way a bridge can answer."""
+    done = dict(PICTURE_REPLY, path=files["picture"], typing=[{"chat_jid": GROUPS[0], "sender": PEOPLE[2]}],
+                jid=GROUPS[2], failed=[], results=[{"jid": PEOPLE[2], "error": 0}], name="Renamed")
+    partly = dict(done, failed=[{"jid": PEOPLE[2] + "@s.whatsapp.net", "error": 403}, {"error": "409"}],
+                  results=[{"jid": PEOPLE[2], "error": 408}, {"jid": PEOPLE[3]}])
+    out = [("ok", (200, done)), ("partly", (200, partly)),
+           ("refused", (200, {"success": False, "ok": False, "message": "refused", "error": "refused"})),
+           ("bare", (200, {})), ("not json", (200, b"<html>nope</html>")), ("a list", (200, b"[1]")),
+           ("empty", (200, b""))]
+    for status in (400, 401, 403, 404, 409, 500, 502):
+        out.append((f"HTTP {status} json", (status, {"success": False, "ok": False, "error": "no", "message": "no"})))
+        out.append((f"HTTP {status} text", (status, b"  plain failure\n")))
+    out.append(("HTTP 500 empty", (500, b"")))
+    out.append(("HTTP 201", (201, done)))
+    out.append(("dropped", "drop"))
+    return out
+
+
+def picture_files(tmp, ffmpeg):
+    """Media in and outside the folder a bridge would accept."""
+    folder = os.path.join(tmp, "media")
+    os.makedirs(folder)
+    files = {"folder": folder}
+    for name, path in (("ogg", "n.ogg"), ("bad", "bad.mp3"), ("mp3", "n.mp3"), ("wav", "n.wav"),
+                       ("picture", "p.png"), ("outside", "../outside.wav")):
+        files[name] = os.path.normpath(os.path.join(folder, path))
+    with open(files["ogg"], "wb") as out:
+        out.write(b"OggS")
+    with open(files["bad"], "wb") as out:
+        out.write(b"not audio")
+
+    def make(source, target):
+        subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", source, *(
+            ["-frames:v", "1"] if target.endswith(".png") else []), target], check=True)
+
+    make("sine=duration=1", files["mp3"])
+    make("sine=duration=1", files["wav"])
+    make("sine=duration=1", files["outside"])
+    make("color=c=red:size=64x48", files["picture"])
+    return files
+
+
+def once(seen):
+    """The requests, with an immediately repeated typing read counted once."""
+    return [one for i, one in enumerate(seen) if not (i and one == seen[i - 1] and one[0] == "GET")]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--reads", type=int, default=3000)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--show", type=int, default=8)
+    parser.add_argument("--slow", action="store_true")
     options = parser.parse_args()
     if not os.path.isfile(os.path.join(OLD, "main.py")):
         print(f"skipped: no Python server at {OLD}")
         return 0
-    tmp = tempfile.mkdtemp(prefix="wa-compare-")
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        print("skipped: ffmpeg is needed")
+        return 0
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="wa-compare-"))
     stub = Stub()
+    servers = []
     try:
         os.makedirs(os.path.join(tmp, "store"))
         messages_db, wa_db = os.path.join(tmp, "store", "messages.db"), os.path.join(tmp, "store", "whatsapp.db")
         port = stub.server_address[1]
         assert port not in (8765, 8766)
-        ffmpeg = shutil.which("ffmpeg")
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            dead = probe.getsockname()[1]
+        assert dead not in (8765, 8766)
+        files = picture_files(tmp, ffmpeg)
         # Built from scratch: nothing of this shell's reaches either server.
         env = {
-            "PATH": "/usr/bin:/bin" + (os.pathsep + os.path.dirname(ffmpeg) if ffmpeg else ""),
+            "PATH": "/usr/bin:/bin" + os.pathsep + os.path.dirname(ffmpeg),
             "HOME": tmp, "TMPDIR": tmp, "TZ": "Europe/London", "LANG": "en_GB.UTF-8",
             "WHATSAPP_API_URL": f"http://127.0.0.1:{port}/api",
             "WHATSAPP_DB_PATH": messages_db, "WHATSMEOW_DB_PATH": wa_db,
+            "WHATSAPP_MEDIA_ROOTS": files["folder"],
             "WHATSAPP_BRIDGE_TOKEN": "test-token-not-a-secret-0123456789",
             "WA_ALLOW_OWN_MESSAGE_CHANGES": "1", "PYTHONDONTWRITEBYTECODE": "1",
         }
         make_databases(BIN, env, messages_db, wa_db, options.seed)
-        old = Server([OLD_PYTHON, "-B", os.path.join(OLD, "main.py")], env, tmp)
-        new = Server([BIN, "mcp"], env, tmp)
-        counts, differences = Counter(), {}
+        with sqlite3.connect(messages_db) as db:
+            pick = lambda where: db.execute(f"SELECT id, chat_jid FROM messages WHERE {where} ORDER BY id").fetchone()
+            files["own"] = pick(f"is_from_me = 1 AND deleted_at IS NULL AND chat_jid = '{GROUPS[0]}'")
+            files["theirs"] = pick(f"is_from_me = 0 AND chat_jid = '{GROUPS[0]}'")
+            files["audio_row"] = pick("media_type = 'audio'")
+            files["picture_row"] = pick("media_type = 'image'")
+        db.close()
 
-        explained = Counter()
+        def pair(**changed):
+            made = (Server([OLD_PYTHON, "-B", os.path.join(OLD, "main.py")], dict(env, **changed), tmp),
+                    Server([BIN, "mcp"], dict(env, **changed), tmp))
+            servers.extend(made)
+            return made
 
-        def compare(label, args, left, right):
+        old, new = pair()
+        counts, explained, differences = Counter(), Counter(), {}
+
+        def compare(label, args, left, right, servers_used=None):
             counts[label] += 1
-            if normalise(left) == normalise(right):
+            if same(left, right):
                 return
-            if label == "get_contact" and lid_resolved(left, right):
+            tool = label.split()[0]
+            if tool == "get_contact" and lid_resolved(left, right):
                 explained["get_contact through the LID map"] += 1
-            elif wider_search(left, right, label, args, old, new):
-                explained[f"{label} non-ASCII or wildcard search"] += 1
+            elif tool in EXTRA and extra_fields_only(tool, left, right):
+                explained[f"{tool} extra fields"] += 1
+            elif wider_search(left, right, tool, args, *(servers_used or (old, new))):
+                explained[f"{tool} non-ASCII or wildcard search"] += 1
             else:
                 differences.setdefault(label, []).append((args, left, right))
 
-        listed = [sorted(({k: t[k] for k in ("name", "description", "inputSchema")}
-                          for t in server.request("tools/list", {})["result"]["tools"]), key=lambda t: t["name"])
-                  for server in (old, new)]
-        compare("tools/list", {}, listed[0], listed[1])
+        def both(label, method, params, using=None):
+            a, b = using or (old, new)
+            compare(label, params, answer(a.request(method, params)), answer(b.request(method, params)))
+
+        for version in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2099-01-01", "", None):
+            both("protocol initialize", "initialize", {"protocolVersion": version or "1", "capabilities": {},
+                                                       "clientInfo": {"name": "compare", "version": "1"}})
+        for method in ("ping", "tools/list", "prompts/list", "resources/list", "resources/templates/list",
+                       "logging/setLevel", "completion/complete", "bogus/method"):
+            both(f"protocol {method}", method, {})
+        both("protocol unknown tool", "tools/call", {"name": "nope", "arguments": {}})
+        both("protocol no tool name", "tools/call", {"arguments": {}})
 
         rng = random.Random(options.seed)
         for _ in range(options.reads):
             tool, args = read_case(rng)
-            compare(tool, args, reply_shape(tool, old.call(tool, args)), reply_shape(tool, new.call(tool, args)))
+            compare(tool, args, old.call(tool, args), new.call(tool, args))
+        reads = sum(n for label, n in counts.items() if not label.startswith("protocol "))
 
-        media = os.path.join(tmp, "a.jpg")
-        with open(media, "wb") as out:
-            out.write(b"x")
-        answers = [(200, {"success": True, "ok": True, "message": "done", "path": media,
-                          "typing": [{"chat_jid": GROUPS[0], "sender": PEOPLE[2]}]}),
-                   (200, {"success": False, "ok": False, "message": "refused", "error": "refused"})]
-        for n, answer in enumerate(answers):
-            stub.answer = answer
-            for tool, args in action_cases(media):
-                stub.seen.clear()
-                left = old.call(tool, args)
-                asked = list(stub.seen)
-                stub.seen.clear()
-                right = new.call(tool, args)
-                compare(f"{tool} request", args, asked, list(stub.seen))
-                if tool in REPLIES or left[0] == "tool error" or right[0] == "tool error":
-                    compare(f"{tool} reply", args, left, right)
-        old.close()
-        new.close()
+        absent = os.path.join(tmp, "store", "none.db")
 
-        reads = sum(n for label, n in counts.items() if not label.endswith((" request", " reply")) and label != "tools/list")
+        def forget():
+            if os.path.exists(absent):
+                os.remove(absent)
+
+        def act(label, tool, args, using=None):
+            a, b = using or (old, new)
+            forget()
+            stub.seen.clear()
+            left = a.call(tool, args)
+            asked = once(stub.seen)
+            forget()
+            stub.seen.clear()
+            right = b.call(tool, args)
+            if label == "no database" and os.path.exists(absent):
+                differences.setdefault("a database was created", []).append((args, tool, "new server"))
+            compare(f"{tool} request", args, json.loads(json.dumps(asked, sort_keys=True)),
+                    json.loads(json.dumps(once(stub.seen), sort_keys=True)))
+            compare(f"{tool} reply ({label})", args, left, right, using)
+
+        answers = bridge_answers(files)
+        every = action_cases(files["picture"]) + more_action_cases(files)
+        for n, (label, reply) in enumerate(answers):
+            stub.answer = reply
+            # Every case against the plain answers, one in seven against each failure.
+            chosen = every if label in ("ok", "refused") else every[n % 7::7]
+            for tool, args in chosen:
+                act(label, tool, args)
+
+        one_of_each = list({tool: (tool, args) for tool, args in reversed(every)}.values())
+        for label, changed in (("dead bridge", {"WHATSAPP_API_URL": f"http://127.0.0.1:{dead}/api"}),
+                               ("no database", {"WHATSAPP_DB_PATH": absent}),
+                               ("read-only seat", {"WA_SEND_DISABLED": "1"})):
+            using = pair(**changed)
+            stub.answer = answers[0][1]
+            cases = every[::3] + one_of_each
+            for tool, args in cases:
+                if label == "read-only seat" and tool == "mark_as_read":
+                    continue  # this server sends no read receipts from a read-only seat
+                act(label, tool, args, using)
+            for tool, args in [read_case(rng) for _ in range(80)] if label == "no database" else []:
+                forget()
+                left = using[0].call(tool, args)
+                forget()
+                compare(f"{tool} ({label})", args, left, using[1].call(tool, args), using)
+
+        if options.slow:
+            stub.answer = answers[0][1]
+            for seconds, tool, args in (
+                    (33, "send_message", {"recipient": GROUPS[0], "message": "slow"}),
+                    (33, "mark_as_read", {"chat_jid": PEOPLE[1] + "@s.whatsapp.net", "message_id": "M1"}),
+                    (62, "set_group_name", {"group_jid": GROUPS[0], "name": "slow"})):
+                stub.delay = seconds
+                act(f"{seconds}s slow", tool, args)
+            stub.delay = 0
+
+        actions = sum(n for label, n in counts.items() if " reply (" in label)
         print(f"read calls: {reads}")
-        print(f"action requests: {sum(n for l, n in counts.items() if l.endswith(' request'))}, "
-              f"action replies: {sum(n for l, n in counts.items() if l.endswith(' reply'))}")
+        print(f"action calls: {actions}, bridge requests compared: "
+              f"{sum(n for label, n in counts.items() if label.endswith(' request'))}")
+        print(f"protocol checks: {sum(n for label, n in counts.items() if label.startswith('protocol '))}")
         for label, n in sorted(explained.items()):
             print(f"explained: {n} {label}")
         total = sum(len(v) for v in differences.values())
@@ -539,11 +720,15 @@ def main():
         for label, found in sorted(differences.items()):
             print(f"\n== {label}: {len(found)} of {counts[label]}")
             for args, left, right in found[:options.show]:
+                a, b = json.dumps(left, ensure_ascii=False), json.dumps(right, ensure_ascii=False)
+                differ = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
                 print("  args", json.dumps(args, ensure_ascii=False)[:300])
-                print("   old", json.dumps(normalise(left), ensure_ascii=False)[:600])
-                print("   new", json.dumps(normalise(right), ensure_ascii=False)[:600])
+                print("   old", a[max(0, differ - 200):differ + 400])
+                print("   new", b[max(0, differ - 200):differ + 400])
         return 1 if total else 0
     finally:
+        for server in servers:
+            server.close()
         stub.shutdown()
         stub.server_close()
         shutil.rmtree(tmp, ignore_errors=True)

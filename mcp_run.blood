@@ -1,0 +1,227 @@
+namespace whatsapp_mcp_blood
+
+// The life of a server process: reading requests, opening the store for each
+// one as the Python server does, and ending when the client is gone.
+
+pub shareable extern service ProcessC {
+    fn getppid() -> i32 = "getppid"
+}
+
+priv const READ_WAIT_NS: u64 = 5000000000u64
+priv const DEFAULT_WATCHDOG_S: f64 = 30.0
+
+priv struct McpRuntime {
+    pub db_path: str,
+    pub whatsmeow_db_path: str,
+    /// `WHATSAPP_BRIDGE_TOKEN`; the token file is read when it is blank.
+    pub env_token: str,
+    pub api_url: str,
+    pub offline: bool,
+}
+
+// ------------------------------------------------------------
+// One request
+// ------------------------------------------------------------
+
+/// The store's failure report, as its JSON readers give it.
+priv fn unreadable_store(problem: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", problem)
+    w.end_object()
+    w.finish()
+}
+
+/// Stands in while the database cannot be read: every read gives the reason.
+pub layer NoStore(problem: str): StoreBackend {
+    fn search_contacts_json(_query: str) -> str { unreadable_store(problem) }
+    fn get_contact_json(_identifier: str) -> str { unreadable_store(problem) }
+    fn list_messages_json(_params_json: str) -> str { unreadable_store(problem) }
+    fn list_chats_json(_params_json: str) -> str { unreadable_store(problem) }
+    fn get_chat_json(_chat_jid: str, _include_last_message: bool) -> str { unreadable_store(problem) }
+    fn get_direct_chat_by_contact_json(_phone: str) -> str { unreadable_store(problem) }
+    fn get_contact_chats_json(_jid: str, _limit: u64, _page: u64) -> str { unreadable_store(problem) }
+    fn get_last_interaction_json(_jid: str) -> str { unreadable_store(problem) }
+    fn get_message_context_json(_message_id: str, _before: u64, _after: u64) -> str { unreadable_store(problem) }
+    fn get_message_receipts_json(_message_id: str, _chat_jid: str) -> str { unreadable_store(problem) }
+    fn validate_mark_read(_chat_jid: str, _sender_jid: str, _message_ids_json: str) -> Option<str> { Option.None }
+    fn mark_chat_read(_chat_jid: str, _timestamp: str) {}
+    fn get_own_message_json(_message_id: str, _chat_jid: str) -> Option<str> { Option.None }
+    fn mark_message_edited(_message_id: str, _chat_jid: str, _new_text: str, _edited_at: str) {}
+    fn mark_message_revoked(_message_id: str, _chat_jid: str, _deleted_at: str) {}
+    fn record_sent_message(_sent_json: str, _content: str, _quoted_message_id: str) {}
+    fn get_message_media_json(_message_id: str, _chat_jid: str) -> Option<str> { Option.None }
+    fn get_oldest_message_json(_chat_jid: str) -> Option<str> { Option.None }
+    fn get_message_sender_json(_chat_jid: str, _message_id: str) -> Option<str> { Option.None }
+}
+
+priv fn open_for_reading(db_path: str, whatsmeow_db_path: str) -> Store
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { StoreError }
+{
+    let deadline = std.perf.now_ns() + READ_WAIT_NS
+    loop {
+        match move (try open_readonly(db_path, whatsmeow_db_path)) {
+            .Ok(st) => return move st,
+            .Err(e) => {
+                if !(e is .Busy) || std.perf.now_ns() >= deadline {
+                    fail e
+                }
+                std.time.sleep(std.time.millis(50))
+            },
+        }
+    }
+}
+
+priv fn with_engine(rt: McpRuntime, cfg: McpConfig, line: str) -> Option<str>
+    needs { StoreBackend, http.Client, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock }
+{
+    if rt.offline {
+        return provide { MockEngineConnected } {
+            handle_mcp_line(line, cfg)
+        }
+    }
+    let token = load_bridge_token_readonly(rt.env_token, rt.whatsmeow_db_path) ?? ""
+    provide { HttpBridgeEngine(rt.api_url, token) } {
+        handle_mcp_line(line, cfg)
+    }
+}
+
+/// Answers one request. The database and the bridge token are read afresh, so
+/// neither has to be there when the server starts.
+priv fn answer_request(rt: McpRuntime, line: str) -> Option<str>
+    needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio }
+{
+    let cfg = McpConfig.from_env()
+    cfg.messages_db = rt.db_path.clone()
+    match move (try open_for_reading(rt.db_path, rt.whatsmeow_db_path)) {
+        .Ok(st) => {
+            let store = std.sync.Shared.new_mutex(move st)
+            let held = store.share()
+            let reply = provide { LiveStore(held) } {
+                with_engine(rt, cfg, line)
+            }
+            release_store(move held)
+            release_store(move store)
+            reply
+        },
+        .Err(e) => {
+            cfg.store_problem = if e is .NotFound { detail } {
+                "$detail. Start the bridge once so it creates the store, or point WHATSAPP_DB_PATH at it."
+            } else {
+                std.text.show(e)
+            }
+            provide { NoStore(cfg.store_problem.clone()) } {
+                with_engine(rt, cfg, line)
+            }
+        },
+    }
+}
+
+// ------------------------------------------------------------
+// The stdio process
+// ------------------------------------------------------------
+
+/// The next line of standard input without its newline, or None at its end.
+/// `pending` holds what has been read and not yet returned.
+priv fn next_line(mut pending: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        let held = pending.view_of()
+        let end = held.len()
+        for i in 0..held.len() {
+            if held[i] == 10u8 {
+                end = i
+                break
+            }
+        }
+        if end == held.len() {
+            chunk.clear()
+            if std.sys.Stdio.read_in(mut chunk)? > 0u64 {
+                pending.push_bytes(chunk.view_of())
+                continue
+            }
+            if pending.len() == 0u64 {
+                return .None
+            }
+        }
+        let whole = pending.view_of()
+        let line = std.text.from_utf8_slice(whole[0u64..end]) catch { std.Malformed { .. } => "" }
+        let rest = std.bytes.Bytes.new()
+        if end < whole.len() {
+            rest.push_bytes(whole[end + 1u64..whole.len()])
+        }
+        pending.clear()
+        pending.push_bytes(rest.view_of())
+        return .Some(line)
+    }
+}
+
+priv fn write_line(reply: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(reply.len() + 1u64)
+    out.push_str(reply)
+    out.push_byte(10u8)
+    let _ = std.sys.Stdio.write_out(out.view_of())?
+}
+
+priv fn serve_requests(rt: McpRuntime) -> Result<(), std.sys.IoError>
+    needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio }
+{
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let .Some(line) = (try next_line(mut pending))? else { break }
+        if answer_request(rt, line) is .Some(reply) {
+            (try write_line(reply))?
+        }
+    }
+    Result<(), std.sys.IoError>.Ok(())
+}
+
+/// `WHATSAPP_PARENT_WATCHDOG_S` as the Python server reads it, in nanoseconds.
+priv fn watchdog_interval_ns(raw: str) -> u64 {
+    let given = std.num.parse_f64(raw.trim()) catch { std.Malformed { .. } => DEFAULT_WATCHDOG_S }
+    let seconds = if !(given > 0.0) { DEFAULT_WATCHDOG_S } else if given < 0.1 { 0.1 } else if given > 86400.0 { 86400.0 } else { given }
+    (seconds * 1.0e9).to_u64()
+}
+
+/// Ends the process when the one that started it is gone, which can happen while
+/// a wrapper still holds stdin open, and on SIGINT or SIGTERM.
+priv fn watch_parent(parent: i32, interval_ns: u64) needs { ProcessC, std.sys.Signals, std.os.Libc } {
+    let wanted: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
+    let watcher = std.sys.Signals.open(wanted) catch { std.sys.IoError { .. } => return }
+    loop {
+        let got = std.sys.Signals.wait(watcher, Option<u64>.Some(interval_ns)) catch {
+            std.sys.IoError { .. } => break
+        }
+        if got.is_some() || ProcessC.getppid() != parent {
+            std.os.exit(0u8)
+        }
+    }
+    std.sys.Signals.close(move watcher) catch { std.sys.IoError { .. } => () }
+}
+
+/// `whatsapp-mcp-blood mcp` over stdio.
+priv fn run_mcp_stdio(rt: McpRuntime) -> u8
+    needs { ProcessC, std.tasks.Tasks, std.sys.Signals, std.os.Libc, http.Client, std.sys.Process, std.sys.Fs,
+        std.sys.Env, std.sys.Clock, std.sys.Stdio }
+{
+    // Read before anything else: a parent that dies later must be noticed.
+    let parent = ProcessC.getppid()
+    let interval = watchdog_interval_ns(std.sys.Env.var("WHATSAPP_PARENT_WATCHDOG_S") ?? "")
+    scope {
+        let watch = fork {
+            watch_parent(parent, interval)
+        }
+        let code = match serve_requests(rt) {
+            .Ok(()) => 0u8,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("whatsapp-mcp-blood mcp error: ${std.text.show(e)}")
+                1u8
+            },
+        }
+        // The watcher never returns: leave before reaching the join.
+        std.os.exit(code)
+        watch.join_ok()
+        code
+    }
+}

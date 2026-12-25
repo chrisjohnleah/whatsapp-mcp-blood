@@ -20,6 +20,7 @@ Package {
             "wa_engine_call",
             "wa_engine_poll_event",
             "wa_engine_free",
+            "getppid",
         ]
         macos: Link {
             libs: ["wa_engine"]

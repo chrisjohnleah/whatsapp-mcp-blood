@@ -264,7 +264,7 @@ test "migrates legacy lharries schema preserving rows and adding columns and ind
             assert edited
             let msgs = s.list_messages(ListMessagesParams { chat_jid: .Some("447700900111@s.whatsapp.net") })?
             assert msgs.len() == 1
-            assert msgs[0].content == "Hello edited"
+            assert msgs[0].content == .Some("Hello edited")
             assert msgs[0].original_content == .Some("Hello from legacy")
 
             // Performance indexes created.
@@ -319,7 +319,7 @@ test "open_readonly reads legacy schema without migrating" {
 
         let msgs = s.list_messages(ListMessagesParams {})?
         assert msgs.len() == 1
-        assert msgs[0].content == "Hello from legacy"
+        assert msgs[0].content == .Some("Hello from legacy")
         assert msgs[0].edited_at is .None
         assert s.get_message_receipts("L1", "")?.is_empty()
     }
@@ -501,7 +501,7 @@ test "all 10 read queries, write ops, unicode search, and LID resolution" {
             s.mark_message_revoked("M3", "447700900333@s.whatsapp.net", "2026-10-10 10:05:00+00:00")?
             s.mark_message_revoked("M3", "447700900333@s.whatsapp.net", "2026-10-10 10:09:00+00:00")?
             let m3_list = s.list_messages(ListMessagesParams { chat_jid: .Some("447700900333@s.whatsapp.net"), limit: 1 })?
-            assert m3_list[0].content == "Edit 2"
+            assert m3_list[0].content == .Some("Edit 2")
             assert m3_list[0].original_content == .Some("See you soon")
             assert m3_list[0].deleted_at == .Some("2026-10-10 10:05:00+00:00")
 

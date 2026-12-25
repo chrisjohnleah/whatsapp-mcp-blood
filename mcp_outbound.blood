@@ -74,15 +74,30 @@ priv fn remove_quietly(path: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove_os(std.path.OsPath.from_str(path))
 }
 
+priv fn real_path(path: str) -> str needs { std.sys.Fs } {
+    std.path.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
+}
+
 /// Converts audio to Opus in an Ogg container, which WhatsApp needs for a voice
 /// note. Returns the path of a temporary `.ogg` the caller removes after sending.
-priv fn opus_ogg_temp(input: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
-    let held = std.fs_ops.TempFile.create("wa_voice_") catch {
-        std.sys.IoError { .. } => return Result<str, str>.Err("could not create a temporary file"),
+/// It is written in the first media root, the only place the bridge will read it
+/// from, and only a file already in a root is converted.
+priv fn opus_ogg_temp(input: str, media_roots: [str]) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let roots: Vec<str> = []
+    for root in media_roots {
+        roots.push(real_path(root))
     }
-    let base = std.fs_ops.TempFile.path(held)
-    std.fs_ops.TempFile.remove(move held)
-    let out = "$base.ogg"
+    let source = real_path(input)
+    let inside = false
+    for root in roots {
+        if source.starts_with("$root/") {
+            inside = true
+        }
+    }
+    if !inside {
+        return Result<str, str>.Err("$input is outside the media folders (${std.text.join(roots, ":")}); move it into one")
+    }
+    let out = "${roots[0]}/wa_voice_${std.sys.Clock.wall().ns}.ogg"
     let cmd = std.sys.command("ffmpeg")
     cmd.args = [
         "-nostdin", "-i", input.clone(), "-c:a", "libopus", "-b:a", "32k", "-ar", "24000",

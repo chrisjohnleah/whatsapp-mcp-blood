@@ -1,21 +1,16 @@
 namespace whatsapp_mcp_blood
 
-/// Server identifier returned by MCP `initialize`.
-pub const MCP_SERVER_NAME: str = "whatsapp-mcp-blood"
+/// The name and version the Python server answered `initialize` with.
+pub const MCP_SERVER_NAME: str = "whatsapp"
+pub const MCP_SERVER_VERSION: str = "1.30.0"
 
-/// Server version returned by MCP `initialize`.
-pub const MCP_SERVER_VERSION: str = "0.1.0"
-
-/// Supported MCP protocol versions (negotiated during `initialize`).
-pub const MCP_PROTOCOL_2025: str = "2025-03-26"
-pub const MCP_PROTOCOL_2024: str = "2024-11-05"
+/// Offered when a client asks for a protocol version that is not supported.
+pub const MCP_PROTOCOL_LATEST: str = "2025-11-25"
 
 /// Standard JSON-RPC 2.0 error codes.
 pub const JSONRPC_PARSE_ERROR: i64 = -32700
 pub const JSONRPC_INVALID_REQUEST: i64 = -32600
-pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601
 pub const JSONRPC_INVALID_PARAMS: i64 = -32602
-pub const JSONRPC_INTERNAL_ERROR: i64 = -32603
 
 /// Configuration for the MCP JSON-RPC 2.0 stdio server.
 @derive(std.Eq)
@@ -37,6 +32,11 @@ pub struct McpConfig {
     pub outbound_guard: str = "",
     /// The messages database, where `transcribe_audio` reads and writes transcripts.
     pub messages_db: str = "",
+    /// Folders the bridge accepts media from (`WHATSAPP_MEDIA_ROOTS`, else the
+    /// outbox). Voice notes are converted in the first one.
+    pub media_roots: Vec<str> = [],
+    /// Why the messages database cannot be read just now, or "". Set per call.
+    pub store_problem: str = "",
 }
 
 pub fn McpConfig.default() -> McpConfig {
@@ -53,11 +53,21 @@ pub fn McpConfig.from_env() -> McpConfig needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? ""
     let guard = std.sys.Env.var("HW_OUTBOUND_GUARD")
         ?? if home.is_empty() { "" } else { "$home/.config/whatsapp-mcp/outbound-guard.py" }
+    let listed = (std.sys.Env.var("WHATSAPP_MEDIA_ROOTS") ?? "").trim()
+    let wanted = if listed.is_empty() { "$home/.local/share/whatsapp-mcp/outbox" } else { listed }
+    let roots: Vec<str> = []
+    for part in wanted.split(":") {
+        let root = part.trim()
+        if root.starts_with("/") {
+            roots.push(root.clone())
+        }
+    }
     McpConfig {
         allow_own_message_changes: allow,
         send_disabled: disabled,
         send_hook: hook,
         outbound_guard: guard,
+        media_roots: roots,
     }
 }
 
@@ -128,15 +138,6 @@ priv fn run_send_hook(
     }
 }
 
-priv fn is_outbound_write_tool(tool_name: str) -> bool {
-    match tool_name {
-        "send_message" | "send_file" | "send_audio_message" | "send_reaction"
-        | "create_group" | "update_group_participants" | "set_group_name"
-        | "edit_message" | "delete_message" | "mark_as_read" => true,
-        _ => false,
-    }
-}
-
 priv fn write_id_raw(mut w: std.json.Writer, id_json: str) {
     w.key("id")
     w.raw(id_json) catch {
@@ -157,6 +158,21 @@ priv fn jsonrpc_result(id_json: str, result_raw: str) -> str {
     w.finish()
 }
 
+/// How the Python library answers a request it has no method or shape for.
+priv fn invalid_request_params(id_json: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    write_id_raw(mut w, id_json)
+    w.field_object("error") { err =>
+        err.field_i64("code", JSONRPC_INVALID_PARAMS)
+        err.field_str("message", "Invalid request parameters")
+        err.field_str("data", "")
+    }
+    w.end_object()
+    w.finish()
+}
+
 priv fn jsonrpc_error(id_json: str, code: i64, message: str) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -170,80 +186,26 @@ priv fn jsonrpc_error(id_json: str, code: i64, message: str) -> str {
     w.finish()
 }
 
-priv fn tool_text_result(text: str, is_error: bool) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_array("content") { arr =>
-        arr.object { item =>
-            item.field_str("type", "text")
-            item.field_str("text", text)
-        }
-    }
-    if is_error {
-        w.field_bool("isError", true)
-    }
-    w.end_object()
-    w.finish()
-}
-
-priv fn tool_status_json(success: bool, message: str) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("success", success)
-    w.field_str("message", message)
-    w.end_object()
-    w.finish()
-}
-
-priv fn blocked(id_json: str, reason: str) -> str {
-    jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "outbound blocked: $reason"), true))
-}
-
-priv fn media_refusal(recipient: str, media_path: str) -> Option<str> needs { std.sys.Fs } {
-    if recipient.is_empty() {
-        return .Some("Recipient must be provided")
-    }
-    if media_path.is_empty() {
-        return .Some("Media path must be provided")
-    }
-    if !is_file(media_path) {
-        return .Some("Media file not found: $media_path")
-    }
-    .None
-}
-
-/// The `/send` body for a file or voice note: optional fields only when set.
-priv fn media_payload(recipient: str, media_path: str, caption: str, qid: str, quoted_sender: str) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("recipient", recipient)
-    w.field_str("media_path", media_path)
-    if !caption.is_empty() {
-        w.field_str("message", caption)
-    }
-    if !qid.is_empty() {
-        w.field_str("quoted_message_id", qid)
-        w.field_str("quoted_sender_jid", quoted_sender)
-    }
-    w.end_object()
-    w.finish()
-}
-
 priv fn handle_initialize(id_json: str, params_opt: Option<std.json.Cursor>) -> str {
     let requested = match params_opt {
         .Some(p) => str_arg(p, "protocolVersion"),
         .None => "",
     }
-    let version = if requested == MCP_PROTOCOL_2024 {
-        MCP_PROTOCOL_2024
-    } else {
-        MCP_PROTOCOL_2025
+    let version = match requested {
+        "2024-11-05" | "2025-03-26" | "2025-06-18" => requested.clone(),
+        _ => MCP_PROTOCOL_LATEST,
     }
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("protocolVersion", version)
     w.field_object("capabilities") { caps =>
-        caps.field_object("tools") { _ => () }
+        caps.field_object("experimental") { _ => () }
+        caps.field_object("prompts") { p => p.field_bool("listChanged", false) }
+        caps.field_object("resources") { r =>
+            r.field_bool("subscribe", false)
+            r.field_bool("listChanged", false)
+        }
+        caps.field_object("tools") { t => t.field_bool("listChanged", false) }
     }
     w.field_object("serverInfo") { info =>
         info.field_str("name", MCP_SERVER_NAME)
@@ -307,14 +269,6 @@ priv fn page_size(n: i64, most: i64) -> u64 {
 priv fn page_number(n: i64) -> u64 {
     // Past any real store, and small enough that the offset cannot overflow.
     std.num.max(0i64, std.num.min(n, 1_000_000_000_000i64)).to_u64()
-}
-
-priv fn tool_failure(id_json: str, tool: str, reason: str) -> str {
-    jsonrpc_result(id_json, tool_text_result("Error executing tool $tool: $reason", true))
-}
-
-priv fn tool_reply(id_json: str, text: str) -> str {
-    jsonrpc_result(id_json, tool_text_result(text, false))
 }
 
 /// The `list_messages` parameters as the store takes them, or why a date is unusable.
@@ -385,54 +339,35 @@ priv fn contact_reply(identifier: str, body: str) -> str {
     w.finish()
 }
 
-priv fn refusal(id_json: str, reason: str) -> str {
-    tool_reply(id_json, tool_status_json(false, reason))
+/// The store's own failure report, when a reply is one.
+priv fn store_error(body: str) -> Option<str> {
+    if json_kind(body) != .Object || member(body, "error").is_none() {
+        return .None
+    }
+    .Some(member_text(body, "error"))
 }
 
-/// Python's `mark_as_read`: several ids or one, without blanks or repeats.
-priv fn mark_as_read_call(id_json: str, args: std.json.Cursor) -> str needs { EngineBackend } {
-    let chat_jid = str_arg(args, "chat_jid")
-    if chat_jid.is_empty() {
-        return refusal(id_json, "chat_jid must be provided")
+priv fn store_list(id_json: str, tool: str, body: str) -> str {
+    if store_error(body) is .Some(why) {
+        return tool_failure(id_json, tool, why)
     }
-    let wanted = str_list_arg(args, "message_ids")
-    wanted.push(str_arg(args, "message_id"))
-    let ids: Vec<str> = []
-    for raw in wanted {
-        let one = raw.trim()
-        if !one.is_empty() && !ids.contains(one) {
-            ids.push(one)
-        }
+    list_reply(id_json, python_rows(body))
+}
+
+priv fn store_dict(id_json: str, tool: str, body: str) -> str {
+    if store_error(body) is .Some(why) {
+        return tool_failure(id_json, tool, why)
     }
-    if ids.is_empty() {
-        return refusal(id_json, "message_id or message_ids must be provided")
+    dict_reply(id_json, python_rows(body))
+}
+
+/// A chat that is not there: the Python server fails validating its `None`.
+priv fn chat_reply(id_json: str, tool: str, body: str) -> str {
+    if body == "null" {
+        return tool_failure(id_json, tool,
+            "1 validation error for DictModel\n  Input should be a valid dictionary [type=dict_type, input_value=None, input_type=NoneType]\n    For further information visit https://errors.pydantic.dev/2.14/v/dict_type")
     }
-    let sender = str_arg(args, "sender_jid")
-    if chat_jid.ends_with("@g.us") && sender.is_empty() {
-        return refusal(id_json, "sender_jid must be provided for group read receipts")
-    }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("chat_jid", chat_jid)
-    w.field_array("message_ids") { arr =>
-        for one in ids {
-            arr.str(one)
-        }
-    }
-    if !sender.is_empty() {
-        w.field_str("sender_jid", sender)
-    }
-    let at = str_arg(args, "timestamp")
-    if !at.is_empty() {
-        w.field_str("timestamp", at)
-    }
-    w.end_object()
-    let resp = EngineBackend.call("mark_read", w.finish())
-    let root = std.json.Cursor.new(std.bytes.of_str(resp.body))
-    let succeeded = root.bool_or("success", resp.ok) catch { std.json.Bad { .. } => false }
-    let said = root.str_or("message", "") catch { std.json.Bad { .. } => resp.body.clone() }
-    let message = if !said.is_empty() { said } else if succeeded { "Marked as read" } else { "Unknown error" }
-    tool_reply(id_json, tool_status_json(succeeded, message))
+    store_dict(id_json, tool, body)
 }
 
 priv fn dispatch_tool_call(
@@ -443,19 +378,16 @@ priv fn dispatch_tool_call(
 ) -> str needs { StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     // The upstream project's name for the same tool: accepted, never listed.
     let tool_name = if called_name == "mark_messages_read" { "mark_as_read" } else { called_name }
-    if cfg.send_disabled && is_outbound_write_tool(tool_name) {
-        return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "outbound blocked: WA_SEND_DISABLED (read-only seat)"), true))
-    }
     if !mcp_tool_names(cfg.allow_own_message_changes).contains(tool_name) {
-        return jsonrpc_error(id_json, JSONRPC_INVALID_PARAMS, "Unknown tool: $called_name")
+        return error_reply(id_json, "Unknown tool: $called_name")
     }
     let args_json = match coerce_arguments(called_name, mcp_tool_spec(tool_name) ?? "{}", raw_args) {
         .Ok(normal) => normal,
-        .Err(text) => return jsonrpc_result(id_json, tool_text_result(text, true)),
+        .Err(text) => return error_reply(id_json, text),
     }
     let args = std.json.Cursor.new(std.bytes.of_str(args_json))
     match tool_name {
-        "search_contacts" => tool_reply(id_json, StoreBackend.search_contacts_json(str_arg(args, "query"))),
+        "search_contacts" => store_list(id_json, called_name, StoreBackend.search_contacts_json(str_arg(args, "query"))),
         "get_contact" => {
             let given: Option<str> = .None
             for key in ["identifier", "phone_number", "phone"] {
@@ -470,23 +402,32 @@ priv fn dispatch_tool_call(
             if identifier.trim().is_empty() {
                 return tool_failure(id_json, called_name, "identifier must be non-empty")
             }
-            tool_reply(id_json, contact_reply(identifier, StoreBackend.get_contact_json(identifier.trim())))
+            let found = StoreBackend.get_contact_json(identifier.trim())
+            if store_error(found) is .Some(why) {
+                return tool_failure(id_json, called_name, why)
+            }
+            store_dict(id_json, called_name, contact_reply(identifier, found))
         },
+        // The database is opened before the dates are read.
+        "list_messages" if !cfg.store_problem.is_empty() => tool_failure(id_json, called_name, cfg.store_problem),
         "list_messages" => match list_messages_params(args) {
-            .Ok(params) => tool_reply(id_json, StoreBackend.list_messages_json(params)),
+            .Ok(params) => store_list(id_json, called_name, StoreBackend.list_messages_json(params)),
             .Err(reason) => tool_failure(id_json, called_name, reason),
         },
-        "list_chats" => tool_reply(id_json, StoreBackend.list_chats_json(list_chats_params(args))),
-        "get_chat" => tool_reply(id_json,
+        "list_chats" => store_list(id_json, called_name, StoreBackend.list_chats_json(list_chats_params(args))),
+        "get_chat" => chat_reply(id_json, called_name,
             StoreBackend.get_chat_json(str_arg(args, "chat_jid"), bool_arg(args, "include_last_message", true))),
-        "get_direct_chat_by_contact" => tool_reply(id_json,
+        "get_direct_chat_by_contact" => chat_reply(id_json, called_name,
             StoreBackend.get_direct_chat_by_contact_json(str_arg(args, "sender_phone_number"))),
-        "get_contact_chats" => tool_reply(id_json, StoreBackend.get_contact_chats_json(
+        "get_contact_chats" => store_list(id_json, called_name, StoreBackend.get_contact_chats_json(
             str_arg(args, "jid"),
             page_size(int_arg(args, "limit", 20i64), 200i64),
             page_number(int_arg(args, "page", 0i64)),
         )),
-        "get_last_interaction" => tool_reply(id_json, StoreBackend.get_last_interaction_json(str_arg(args, "jid"))),
+        "get_last_interaction" => {
+            let found = StoreBackend.get_last_interaction_json(str_arg(args, "jid"))
+            store_dict(id_json, called_name, if found == "null" { "{}" } else { found })
+        },
         "get_message_context" => {
             let msg_id = str_arg(args, "message_id")
             let found = StoreBackend.get_message_context_json(
@@ -497,211 +438,33 @@ priv fn dispatch_tool_call(
             if found == "null" {
                 return tool_failure(id_json, called_name, "Message with ID $msg_id not found")
             }
-            tool_reply(id_json, found)
+            store_dict(id_json, called_name, found)
         },
         "get_message_receipts" => {
             let body = StoreBackend.get_message_receipts_json(str_arg(args, "message_id"), str_arg(args, "chat_jid"))
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.key("receipts")
-            w.raw(body) catch {
-                std.json.Bad { .. } => w.raw("[]") catch { std.json.Bad { .. } => () },
+            if store_error(body) is .Some(why) {
+                return tool_failure(id_json, called_name, why)
             }
-            w.end_object()
-            tool_reply(id_json, w.finish())
+            dict_reply(id_json, "{\"receipts\":$body}")
         },
-        "send_message" => {
-            let recipient = str_arg(args, "recipient")
-            let raw_message = str_arg(args, "message")
-            if recipient.is_empty() {
-                return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "Recipient must be provided"), true))
-            }
-            let message = match run_send_hook(cfg.send_hook, "send_message", recipient, raw_message, "") {
-                .Ok(m) => m,
-                .Err(reason) => return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "outbound blocked: $reason"), true)),
-            }
-            if has_internal_protocol(message) {
-                return blocked(id_json, "internal protocol")
-            }
-            if guard_refusal(cfg.outbound_guard, recipient, message) is .Some(reason) {
-                return blocked(id_json, reason)
-            }
-            let qid = str_arg(args, "quoted_message_id")
-            if quoted_refusal(recipient, qid) is .Some(reason) {
-                return blocked(id_json, reason)
-            }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_str("recipient", recipient)
-            w.field_str("message", message)
-            if !qid.is_empty() {
-                w.field_str("quoted_message_id", qid)
-                w.field_str("quoted_sender_jid", str_arg(args, "quoted_sender_jid"))
-                w.field_str("quoted_content", str_arg(args, "quoted_content"))
-            }
-            let mentions_json = list_arg_json(args, "mentions")
-            if mentions_json != "[]" {
-                w.key("mentions")
-                w.raw(mentions_json) catch { std.json.Bad { .. } => w.null() }
-            }
-            w.end_object()
-            let resp = EngineBackend.call("send", w.finish())
-            jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
-        },
-        "send_file" => {
-            let recipient = str_arg(args, "recipient")
-            let media_path = str_arg(args, "media_path")
-            if media_refusal(recipient, media_path) is .Some(problem) {
-                return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, problem), true))
-            }
-            let raw_caption = str_arg(args, "caption")
-            let caption = match run_send_hook(cfg.send_hook, "send_file", recipient, raw_caption, media_path) {
-                .Ok(m) => m,
-                .Err(reason) => return blocked(id_json, reason),
-            }
-            if has_internal_protocol(caption) {
-                return blocked(id_json, "internal protocol")
-            }
-            if !caption.is_empty() {
-                if guard_refusal(cfg.outbound_guard, recipient, caption) is .Some(reason) {
-                    return blocked(id_json, reason)
-                }
-            }
-            let qid = str_arg(args, "quoted_message_id")
-            if quoted_refusal(recipient, qid) is .Some(reason) {
-                return blocked(id_json, reason)
-            }
-            let quoted_sender = str_arg(args, "quoted_sender_jid")
-            let resp = EngineBackend.call("send", media_payload(recipient, media_path, caption, qid, quoted_sender))
-            jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
-        },
-        "send_audio_message" => {
-            let recipient = str_arg(args, "recipient")
-            let media_path = str_arg(args, "media_path")
-            if media_refusal(recipient, media_path) is .Some(problem) {
-                return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, problem), true))
-            }
-            match run_send_hook(cfg.send_hook, "send_audio_message", recipient, "", media_path) {
-                .Ok(_) => (),
-                .Err(reason) => return blocked(id_json, reason),
-            }
-            let qid = str_arg(args, "quoted_message_id")
-            if quoted_refusal(recipient, qid) is .Some(reason) {
-                return blocked(id_json, reason)
-            }
-            let ready = media_path.ends_with(".ogg")
-            let path = if ready {
-                media_path.clone()
-            } else {
-                match opus_ogg_temp(media_path) {
-                    .Ok(converted) => converted,
-                    .Err(detail) => return jsonrpc_result(id_json, tool_text_result(tool_status_json(false,
-                        "Error converting file to opus ogg. You likely need to install ffmpeg: $detail"), true)),
-                }
-            }
-            let quoted_sender = str_arg(args, "quoted_sender_jid")
-            let resp = EngineBackend.call("send", media_payload(recipient, path, "", qid, quoted_sender))
-            if !ready {
-                remove_quietly(path)
-            }
-            jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
-        },
-        "send_reaction" => {
-            // Every field, defaults included: the body the Python server posts.
-            let resp = EngineBackend.call("react", args_json)
-            jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
-        },
-        "create_group" => {
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_str("name", str_arg(args, "name"))
-            w.key("participants")
-            w.raw(list_arg_json(args, "participants")) catch { std.json.Bad { .. } => w.null() }
-            w.end_object()
-            let resp = EngineBackend.call("group_create", w.finish())
-            jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
-        },
-        "update_group_participants" => {
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_str("jid", str_arg(args, "group_jid"))
-            w.field_str("action", str_arg(args, "action"))
-            w.key("participants")
-            w.raw(list_arg_json(args, "participants")) catch { std.json.Bad { .. } => w.null() }
-            w.end_object()
-            let resp = EngineBackend.call("group_participants", w.finish())
-            jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
-        },
-        "set_group_name" => {
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_str("jid", str_arg(args, "group_jid"))
-            w.field_str("name", str_arg(args, "name"))
-            w.end_object()
-            let resp = EngineBackend.call("group_name", w.finish())
-            jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
-        },
-        "mark_as_read" => mark_as_read_call(id_json, args),
-        "download_media" => {
-            let w = std.json.Writer.new()
-            w.begin_object()
-            let fetched = download_path(str_arg(args, "message_id"), str_arg(args, "chat_jid"))
-            w.field_bool("success", fetched.is_some())
-            if fetched is .Some(path) {
-                w.field_str("message", "Media downloaded successfully")
-                w.field_str("file_path", path)
-            } else {
-                w.field_str("message", "Failed to download media")
-            }
-            w.end_object()
-            tool_reply(id_json, w.finish())
-        },
-        "get_typing_state" => tool_reply(id_json, typing_reply(str_arg(args, "chat_jid"))),
+        "send_message" => dict_reply(id_json, send_message_result(args, cfg)),
+        "send_file" => dict_reply(id_json, send_file_result(args, cfg)),
+        "send_audio_message" => dict_reply(id_json, send_audio_result(args, cfg)),
+        "send_reaction" => dict_reply(id_json, send_reaction_result(args, args_json, cfg)),
+        "create_group" => dict_reply(id_json, create_group_result(args, cfg)),
+        "update_group_participants" => dict_reply(id_json, update_participants_result(args, cfg)),
+        "set_group_name" => dict_reply(id_json, set_group_name_result(args, cfg)),
+        "edit_message" => dict_reply(id_json, edit_message_result(args, cfg)),
+        "delete_message" => dict_reply(id_json, change_own_message(
+            cfg, "revoke", str_arg(args, "chat_jid"), str_arg(args, "message_id"), "")),
+        "mark_as_read" => dict_reply(id_json, mark_as_read_result(args, cfg)),
+        "download_media" => dict_reply(id_json, download_media_result(args)),
+        "get_typing_state" => dict_reply(id_json, typing_reply(str_arg(args, "chat_jid"))),
         "view_media" => view_media_call(id_json, str_arg(args, "message_id"), str_arg(args, "chat_jid"),
             int_arg(args, "max_dimension", 1024i64)),
-        "transcribe_audio" => tool_reply(id_json, transcribe_reply(
+        "transcribe_audio" => dict_reply(id_json, transcribe_reply(
             cfg.messages_db, str_arg(args, "message_id"), str_arg(args, "chat_jid"), bool_arg(args, "force", false))),
-        "edit_message" => {
-            let chat_jid = str_arg(args, "chat_jid")
-            let msg_id = str_arg(args, "message_id")
-            let raw_text = str_arg(args, "new_text")
-            if chat_jid.is_empty() || msg_id.is_empty() || raw_text.trim().is_empty() {
-                return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "chat_jid, message_id, and new_text are required"), true))
-            }
-            let new_text = match run_send_hook(cfg.send_hook, "edit_message", chat_jid, raw_text, "") {
-                .Ok(m) => m,
-                .Err(reason) => return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "outbound blocked: $reason"), true)),
-            }
-            if has_internal_protocol(new_text) {
-                return blocked(id_json, "internal protocol")
-            }
-            if guard_refusal(cfg.outbound_guard, chat_jid, new_text) is .Some(reason) {
-                return blocked(id_json, reason)
-            }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_str("chat_jid", chat_jid)
-            w.field_str("message_id", msg_id)
-            w.field_str("text", new_text)
-            w.end_object()
-            let resp = EngineBackend.call("edit", w.finish())
-            jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
-        },
-        "delete_message" => {
-            let chat_jid = str_arg(args, "chat_jid")
-            let msg_id = str_arg(args, "message_id")
-            if chat_jid.is_empty() || msg_id.is_empty() {
-                return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "chat_jid and message_id are required"), true))
-            }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_str("chat_jid", chat_jid)
-            w.field_str("message_id", msg_id)
-            w.end_object()
-            let resp = EngineBackend.call("revoke", w.finish())
-            jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
-        },
-        _ => jsonrpc_error(id_json, JSONRPC_INVALID_PARAMS, "Unknown tool: $called_name"),
+        _ => error_reply(id_json, "Unknown tool: $called_name"),
     }
 }
 
@@ -760,15 +523,18 @@ pub fn handle_mcp_line(line: str, cfg: McpConfig) -> Option<str>
         "initialize" => Option.Some(handle_initialize(id_json, params_opt)),
         "ping" => Option.Some(jsonrpc_result(id_json, "{}")),
         "tools/list" => Option.Some(jsonrpc_result(id_json, mcp_tools_list_json(cfg))),
+        "prompts/list" => Option.Some(jsonrpc_result(id_json, "{\"prompts\":[]}")),
+        "resources/list" => Option.Some(jsonrpc_result(id_json, "{\"resources\":[]}")),
+        "resources/templates/list" => Option.Some(jsonrpc_result(id_json, "{\"resourceTemplates\":[]}")),
         "tools/call" => {
             let .Some(params) = params_opt else {
-                return Option.Some(jsonrpc_error(id_json, JSONRPC_INVALID_PARAMS, "Missing params"))
+                return Option.Some(invalid_request_params(id_json))
             }
             let name_opt = params.opt_str("name") catch {
-                std.json.Bad { .. } => return Option.Some(jsonrpc_error(id_json, JSONRPC_INVALID_PARAMS, "Invalid params")),
+                std.json.Bad { .. } => return Option.Some(invalid_request_params(id_json)),
             }
             let .Some(tool_name) = name_opt else {
-                return Option.Some(jsonrpc_error(id_json, JSONRPC_INVALID_PARAMS, "Missing tool name"))
+                return Option.Some(invalid_request_params(id_json))
             }
             let args_json = match params.opt_field("arguments") catch { std.json.Bad { .. } => Option<std.json.Cursor>.None } {
                 .Some(ac) => {
@@ -779,7 +545,7 @@ pub fn handle_mcp_line(line: str, cfg: McpConfig) -> Option<str>
             }
             Option.Some(dispatch_tool_call(id_json, tool_name, args_json, cfg))
         },
-        _ => Option.Some(jsonrpc_error(id_json, JSONRPC_METHOD_NOT_FOUND, "Method not found: $method")),
+        _ => Option.Some(invalid_request_params(id_json)),
     }
 }
 
@@ -790,40 +556,11 @@ pub fn serve_mcp_stdio(cfg: McpConfig)
     needs { std.sys.Stdio, StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock }
     fails { std.sys.IoError }
 {
-    let chunk = std.bytes.Bytes.new()
     let pending = std.bytes.Bytes.new()
-    while std.sys.Stdio.read_in(mut chunk)? > 0u64 {
-        let data = chunk.view_of()
-        let start: u64 = 0u64
-        for i in 0..data.len() {
-            if data[i] == 10u8 {
-                if i > start {
-                    pending.push_bytes(data[start..i])
-                }
-                let line = pending.to_str() catch { std.Malformed { .. } => "" }
-                pending.clear()
-                if handle_mcp_line(line, cfg) is .Some(reply) {
-                    let out = std.bytes.Bytes.with_capacity(reply.len() + 1u64)
-                    out.push_str(reply)
-                    out.push_byte(10u8)
-                    let _ = std.sys.Stdio.write_out(out.view_of())?
-                }
-                start = i + 1u64
-            }
-        }
-        if start < data.len() {
-            pending.push_bytes(data[start..data.len()])
-        }
-        chunk.clear()
-    }
-    // Handle final line if stdin closed without a trailing newline.
-    if !pending.is_empty() {
-        let line = pending.to_str() catch { std.Malformed { .. } => "" }
+    loop {
+        let .Some(line) = (try next_line(mut pending))? else { break }
         if handle_mcp_line(line, cfg) is .Some(reply) {
-            let out = std.bytes.Bytes.with_capacity(reply.len() + 1u64)
-            out.push_str(reply)
-            out.push_byte(10u8)
-            let _ = std.sys.Stdio.write_out(out.view_of())?
+            (try write_line(reply))?
         }
     }
 }

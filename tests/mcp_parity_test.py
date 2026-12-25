@@ -11,11 +11,13 @@ import base64
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -37,6 +39,7 @@ class Stub(ThreadingHTTPServer):
     def __init__(self):
         self.seen = []
         self.extra = {}  # fields added to every reply
+        self.status, self.raw = 200, None  # or another status, or these exact bytes
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -57,7 +60,9 @@ class Stub(ThreadingHTTPServer):
                 outer.seen.append({"path": self.path, "body": body, "head": head, "method": self.command,
                                    "upload": raw if upload else b"", "auth": self.headers.get("Authorization")})
                 reply = json.dumps(dict({"success": True, "ok": True, "message": "done"}, **outer.extra)).encode()
-                self.send_response(200)
+                if outer.raw is not None:
+                    reply = outer.raw
+                self.send_response(outer.status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(reply)))
                 self.end_headers()
@@ -124,9 +129,12 @@ class Server(unittest.TestCase):
         return replies[0]
 
     def call(self, name, arguments, **env):
-        """The tool's JSON answer."""
-        reply = self.rpc("tools/call", {"name": name, "arguments": arguments}, **env)
-        return json.loads(reply["result"]["content"][0]["text"])
+        """The tool's answer: the list for a list tool, else the object."""
+        result = self.rpc("tools/call", {"name": name, "arguments": arguments}, **env)["result"]
+        structured = result.get("structuredContent")
+        if structured is None:
+            return json.loads(result["content"][0]["text"])
+        return structured["result"] if list(structured) == ["result"] else structured
 
     def file(self, name, data=b""):
         path = os.path.join(self.tmp, name)
@@ -239,8 +247,14 @@ class OutboundGuard(Server):
 
 @unittest.skipUnless(FFMPEG, "ffmpeg is needed for voice notes")
 class VoiceNotes(Server):
-    def tone(self, name):
-        path = os.path.join(self.tmp, name)
+    def outbox(self):
+        """The bridge's default media folder under this test's home."""
+        path = os.path.join(os.path.realpath(self.tmp), ".local", "share", "whatsapp-mcp", "outbox")
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def tone(self, name, folder=None):
+        path = os.path.join(folder or self.outbox(), name)
         subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", path], check=True)
         return path
 
@@ -256,8 +270,8 @@ class VoiceNotes(Server):
                 self.assertTrue(path.endswith(".ogg"), path)
                 self.assertEqual(sent["head"][:4], b"OggS")
                 self.assertIn(b"OpusHead", sent["head"])
+                self.assertEqual(os.path.dirname(path), self.outbox(), "the bridge would refuse it")
                 self.assertFalse(os.path.exists(path), "temporary file left behind")
-                self.assertEqual(os.listdir(self.scratch), [])
                 self.assertTrue(os.path.exists(source))
 
     def test_an_ogg_is_sent_as_it_is(self):
@@ -266,20 +280,42 @@ class VoiceNotes(Server):
         self.assertEqual(self.stub.seen[0]["body"]["media_path"], source)
         self.assertTrue(os.path.exists(source))
 
+    def test_the_media_folders_come_from_the_environment(self):
+        allowed = os.path.join(os.path.realpath(self.tmp), "allowed")
+        os.makedirs(allowed)
+        source = self.tone("note.wav", allowed)
+        answer = self.call("send_audio_message", {"recipient": GROUP, "media_path": source},
+                           WHATSAPP_MEDIA_ROOTS=allowed)
+        self.assertTrue(answer["success"], answer)
+        [sent] = self.stub.seen
+        self.assertEqual(os.path.dirname(sent["body"]["media_path"]), allowed)
+        self.assertEqual(os.listdir(allowed), ["note.wav"])
+
+    def test_a_file_outside_the_media_folders_is_not_converted(self):
+        source = self.tone("note.wav", self.tmp)
+        answer = self.call("send_audio_message", {"recipient": GROUP, "media_path": source})
+        self.assertEqual(answer, {"success": False, "message":
+                         "Error converting file to opus ogg. You likely need to install ffmpeg: "
+                         f"{source} is outside the media folders ({self.outbox()}); move it into one"})
+        self.assertEqual(self.stub.seen, [])
+        self.assertEqual(os.listdir(self.outbox()), [])
+
     def test_a_file_that_cannot_be_converted_is_not_sent(self):
-        answer = self.call("send_audio_message",
-                           {"recipient": GROUP, "media_path": self.file("bad.mp3", b"not audio")})
+        bad = os.path.join(self.outbox(), "bad.mp3")
+        with open(bad, "wb") as out:
+            out.write(b"not audio")
+        answer = self.call("send_audio_message", {"recipient": GROUP, "media_path": bad})
         self.assertFalse(answer["success"])
         self.assertTrue(answer["message"].startswith(
             "Error converting file to opus ogg. You likely need to install ffmpeg: Failed to convert audio."), answer)
         self.assertEqual(self.stub.seen, [])
-        self.assertEqual(os.listdir(self.scratch), [])
+        self.assertEqual(os.listdir(self.outbox()), ["bad.mp3"])
 
 
 class Arguments(Server):
     def answer(self, name, arguments, **env):
         result = self.rpc("tools/call", {"name": name, "arguments": arguments}, **env)["result"]
-        return result.get("isError", False), result["content"][0]["text"]
+        return result.get("isError", False), "\n".join(block["text"] for block in result["content"])
 
     def test_a_mistyped_value_fails_the_call_instead_of_widening_it(self):
         for limit in ("ten", 1.5, [1]):
@@ -456,6 +492,161 @@ class Transcribing(Conversation):
         self.assertEqual(answer["success"], False)
         self.assertTrue(answer["message"].startswith("Set WHISPER_MODEL to a whisper.cpp model file"), answer)
         self.assertEqual(self.stored(), "")
+
+
+class Replies(Server):
+    """What the model reads: the Python server's layout, to the character."""
+
+    def result(self, name, arguments, **env):
+        return self.rpc("tools/call", {"name": name, "arguments": arguments}, **env)["result"]
+
+    def test_a_list_comes_as_one_block_per_row(self):
+        result = self.result("list_chats", {})
+        rows = result["structuredContent"]["result"]
+        self.assertEqual([r["jid"] for r in rows], [GROUP, PERSON_JID])
+        self.assertEqual([b["text"] for b in result["content"]], [json.dumps(r, indent=2) for r in rows])
+        self.assertEqual(rows[0]["last_message_time"], "2026-01-02T10:00:00+00:00")
+        self.assertIs(type(rows[0]["last_is_from_me"]), int)
+        self.assertIs(result["isError"], False)
+        empty = self.result("list_chats", {"query": "no such chat"})
+        self.assertEqual(empty, {"content": [], "structuredContent": {"result": []}, "isError": False})
+
+    def test_an_object_comes_indented_with_stored_nulls_kept(self):
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE messages SET content = NULL WHERE id = 'IN-GROUP'")
+        db.close()
+        result = self.result("get_last_interaction", {"jid": PERSON_JID})
+        row = result["structuredContent"]
+        self.assertIsNone(row["content"])
+        self.assertEqual(result["content"][0]["text"], json.dumps(row, indent=2))
+
+    def test_nothing_found_answers_as_before(self):
+        result = self.result("get_chat", {"chat_jid": "nobody@s.whatsapp.net"})
+        self.assertTrue(result["isError"])
+        self.assertIn("1 validation error for DictModel", result["content"][0]["text"])
+        result = self.result("get_last_interaction", {"jid": "nobody"})
+        self.assertEqual((result["content"][0]["text"], result["structuredContent"]), ("{}", {}))
+
+    def test_the_server_introduces_itself_as_before(self):
+        hello = self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                        "clientInfo": {"name": "t", "version": "1"}})["result"]
+        self.assertEqual(hello["serverInfo"], {"name": "whatsapp", "version": "1.30.0"})
+        self.assertEqual(hello["protocolVersion"], "2025-06-18")
+        tools = self.rpc("tools/list", {})["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools if "outputSchema" not in t], ["view_media"])
+        unknown = self.rpc("tools/call", {"name": "nope", "arguments": {}})["result"]
+        self.assertEqual(unknown, {"content": [{"type": "text", "text": "Unknown tool: nope"}], "isError": True})
+        self.assertEqual(self.rpc("bogus/method", {})["error"],
+                         {"code": -32602, "message": "Invalid request parameters", "data": ""})
+
+
+class ActionFailures(Server):
+    def answer(self, **env):
+        return self.call("send_message", {"recipient": GROUP, "message": "text"}, **env)
+
+    def test_the_bridge_refusing_is_reported_in_the_old_words(self):
+        self.stub.status, self.stub.raw = 500, b"boom"
+        self.assertEqual(self.answer(), {"success": False, "message": "Error: HTTP 500 - boom"})
+        self.stub.status, self.stub.raw = 200, b"<html>"
+        self.assertEqual(self.answer()["message"], "Request error: Expecting value: line 1 column 1 (char 0)")
+        self.stub.raw = b"[1]"
+        self.assertEqual(self.answer()["message"], "Unexpected error: 'list' object has no attribute 'get'")
+
+    def test_an_unreachable_bridge_is_reported_in_the_old_words(self):
+        message = self.answer(WHATSAPP_API_URL="http://127.0.0.1:9/api")["message"]
+        self.assertEqual(message, "Request error: HTTPConnectionPool(host='127.0.0.1', port=9): Max retries exceeded "
+                         'with url: /api/send (Caused by NewConnectionError("HTTPConnection(host=\'127.0.0.1\', '
+                         'port=9): Failed to establish a new connection: [Errno 61] Connection refused"))')
+
+    def test_edits_and_groups_are_judged_by_the_status(self):
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE messages SET is_from_me = 1 WHERE id = 'IN-GROUP'")
+        db.close()
+        self.stub.status, self.stub.raw = 409, b"too old\n"
+        answer = self.call("delete_message", {"chat_jid": GROUP, "message_id": "IN-GROUP"},
+                           WA_ALLOW_OWN_MESSAGE_CHANGES="1")
+        self.assertEqual(answer, {"success": False, "message": "refused: too old"})
+        self.stub.status, self.stub.raw = 200, None
+        self.stub.extra = {"jid": GROUP, "failed": [{"jid": PERSON_JID, "error": 403}]}
+        answer = self.call("create_group", {"name": "new", "participants": [PERSON]})
+        self.assertEqual(answer["message"], f"Group created: {GROUP}. WhatsApp refused 1 participant(s): "
+                         f"{PERSON_JID} (code 403)")
+
+
+class LongRunning(Server):
+    """One server kept open, as a client keeps it."""
+
+    def start(self, env=None, command=None, **kwargs):
+        process = subprocess.Popen(command or [BIN, "mcp"], cwd=self.tmp, env=env or self.env, text=True,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
+
+        def stop():
+            process.kill()
+            process.wait()
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                pipe.close()
+
+        self.addCleanup(stop)
+        return process
+
+    def ask(self, process, name, arguments):
+        process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                        "params": {"name": name, "arguments": arguments}}) + "\n")
+        process.stdin.flush()
+        return json.loads(process.stdout.readline())["result"]
+
+    def test_it_starts_without_a_database_and_finds_it_later(self):
+        os.rename(self.db, self.db + ".away")
+        server = self.start()
+        missing = self.ask(server, "list_chats", {})
+        self.assertEqual(missing["content"][0]["text"],
+                         f"Error executing tool list_chats: WhatsApp messages database not found at {self.db}. "
+                         "Start the bridge once so it creates the store, or point WHATSAPP_DB_PATH at it.")
+        self.assertFalse(os.path.exists(self.db), "a database was invented")
+        os.rename(self.db + ".away", self.db)
+        self.assertEqual(len(self.ask(server, "list_chats", {})["structuredContent"]["result"]), 2)
+
+    def test_a_token_written_after_the_start_is_used(self):
+        env = dict(self.env)
+        del env["WHATSAPP_BRIDGE_TOKEN"]
+        token = os.path.join(self.tmp, "store", ".bridge-token")
+        if os.path.exists(token):
+            os.remove(token)
+        server = self.start(env)
+        self.ask(server, "send_message", {"recipient": GROUP, "message": "one"})
+        with open(token, "w") as f:
+            f.write("written-later-0123456789\n")
+        os.chmod(token, 0o600)
+        self.ask(server, "send_message", {"recipient": GROUP, "message": "two"})
+        self.assertEqual([r["auth"] for r in self.stub.seen], [None, "Bearer written-later-0123456789"])
+
+    def test_sigterm_ends_it_cleanly(self):
+        server = self.start()
+        self.ask(server, "list_chats", {})
+        time.sleep(0.3)
+        server.send_signal(signal.SIGTERM)
+        self.assertEqual(server.wait(timeout=10), 0)
+
+    def test_it_exits_when_its_parent_goes_although_stdin_stays_open(self):
+        launch = ("import subprocess, sys, time\n"
+                  "child = subprocess.Popen([sys.argv[1], 'mcp'])\n"
+                  "print(child.pid, file=sys.stderr, flush=True)\n"
+                  "time.sleep(60)\n")
+        env = dict(self.env, WHATSAPP_PARENT_WATCHDOG_S="0.2")
+        parent = self.start(env, [sys.executable, "-B", "-c", launch, BIN])
+        child = int(parent.stderr.readline())
+        self.ask(parent, "list_chats", {})
+        parent.kill()
+        parent.wait()
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        os.kill(child, signal.SIGKILL)
+        self.fail("the server outlived its parent")
 
 
 if __name__ == "__main__":

@@ -383,6 +383,57 @@ priv fn bridge_route_for_action(action: str) -> Option<str> {
     }
 }
 
+priv fn download_ids(payload_json: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(payload_json))
+    let message_id = c.str_or("message_id", "") catch { std.json.Bad { .. } => "" }
+    let again = std.json.Cursor.new(std.bytes.of_str(payload_json))
+    let chat_jid = again.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("message_id", message_id)
+    w.field_str("chat_jid", chat_jid)
+    w.end_object()
+    w.finish()
+}
+
+/// A reply the tools have to judge by its status: see `ask_bridge`.
+priv fn bridge_reply(status: u16, body: str) -> EngineResponse {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("bridge_status", status.to_i64())
+    w.field_str("bridge_text", body)
+    w.end_object()
+    EngineResponse { ok: status == 200u16, body: w.finish() }
+}
+
+priv fn unreached(why: str) -> EngineResponse {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("bridge_unreached", why)
+    w.end_object()
+    EngineResponse { ok: false, body: w.finish() }
+}
+
+/// A request that got no reply, in the words the Python server's `requests` uses.
+priv fn requests_error(url: str, e: http.ClientError) -> str {
+    let rest = if url.contains("://") { url[(url.find("://") catch { NotFound => 0u64 }) + 3u64..url.len()].clone() } else { url.clone() }
+    let slash = rest.find("/") catch { NotFound => rest.len() }
+    let authority = rest[0u64..slash].clone()
+    let path = rest[slash..rest.len()].clone()
+    let colon = authority.find(":") catch { NotFound => authority.len() }
+    let host = authority[0u64..colon].clone()
+    let port = if colon < authority.len() { authority[colon + 1u64..authority.len()].clone() } else { "80" }
+    let pool = "HTTPConnectionPool(host='$host', port=$port)"
+    if e is .Request { kind: .Connect { detail }, .. } {
+        let why = if std.text.ascii_lower_str(detail).contains("refused") { "[Errno 61] Connection refused" } else { detail }
+        return "$pool: Max retries exceeded with url: $path (Caused by NewConnectionError(\"HTTPConnection(host='$host', port=$port): Failed to establish a new connection: $why\"))"
+    }
+    if e is .Request { kind: .Timeout { .. }, .. } {
+        return "$pool: Read timed out. (read timeout=60)"
+    }
+    "('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))"
+}
+
 priv fn http_bridge_request(
     method: http.Method,
     url: str,
@@ -400,7 +451,7 @@ priv fn http_bridge_request(
         connect_ms: 10_000u64,
         headers_ms: 0u64,
         total_ms,
-        idle_ms: 30_000u64,
+        idle_ms: 0u64,
     })
     let authed = if !token.is_empty() {
         let fallback = req.clone()
@@ -447,21 +498,23 @@ pub layer HttpBridgeEngine(
         let base = trim_trailing_slash(api_url)
         // As the Go bridge's client: group changes give up after 60s, nothing else does.
         let limit = if action.starts_with("group_") { 60_000u64 } else { 0u64 }
-        let res = http_bridge_request(.Post, "$base$route", token, payload_json, limit)
+        let url = "$base$route"
+        // The bridge looks the message up itself; the media details the tools add
+        // are for an engine that has no store of its own.
+        let posted = if action == "download" { download_ids(payload_json) } else { payload_json.clone() }
+        let res = http_bridge_request(.Post, url, token, posted, limit)
         match res {
             .Ok(resp) => {
                 let body = std.text.from_utf8_slice(resp.body.view_of()) catch {
-                    std.Malformed { .. } => return EngineResponse.error("invalid UTF-8 from bridge"),
+                    std.Malformed { .. } => return unreached("invalid UTF-8 from bridge"),
                 }
-                if resp.status >= 200u16 && resp.status < 300u16 {
-                    parse_engine_response(body)
-                } else if !body.is_empty() {
-                    EngineResponse { ok: false, body }
-                } else {
-                    EngineResponse.error("bridge returned HTTP ${resp.status}")
+                if resp.status == 200u16 && !judged_by_status(action)
+                    && (try std.json.Value.parse(body)) is .Ok(_) && json_kind(body) == .Object {
+                    return parse_engine_response(body)
                 }
+                bridge_reply(resp.status, body)
             },
-            .Err(e) => EngineResponse.error("bridge request failed: ${e.describe()}"),
+            .Err(e) => unreached(requests_error(url, e)),
         }
     }
 

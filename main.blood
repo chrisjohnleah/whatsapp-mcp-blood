@@ -191,46 +191,22 @@ priv fn serve_bridge(
     res
 }
 
-priv fn run_mcp_mode(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, http.HostLookup } {
-    let st = open_readonly(cfg.db_path, cfg.whatsmeow_db_path) catch {
-        e => {
-            std.sys.Stdio.eprintln("whatsapp-mcp-blood mcp: failed to open store: ${std.text.show(e)}")
-            return 1u8
-        },
+priv fn run_mcp_mode(cfg: Config, offline: bool) -> u8
+    needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, ProcessC, std.os.Libc }
+{
+    let rt = McpRuntime {
+        db_path: cfg.db_path.clone(),
+        whatsmeow_db_path: cfg.whatsmeow_db_path.clone(),
+        env_token: cfg.bridge_token.clone(),
+        api_url: cfg.api_url.clone(),
+        offline,
     }
-    let store = std.sync.Shared.new_mutex(move st)
-    let mcp_cfg = McpConfig.from_env()
-    mcp_cfg.messages_db = cfg.db_path.clone()
-    let token = load_bridge_token_readonly(cfg.bridge_token, cfg.whatsmeow_db_path) ?? ""
-
-    let s_mcp = store.share()
-    let res = if offline {
-        provide { LiveStore(s_mcp), MockEngineConnected } {
-            try serve_mcp_stdio(mcp_cfg)
-        }
-    } else {
-        let client_cfg = http.ClientFetchConfig {
-            allow_http: true,
-            allow_private_ips: true,
-        }
-        provide { http.ClientFetch(client_cfg) } {
-            provide {
-                LiveStore(s_mcp),
-                HttpBridgeEngine(cfg.api_url, token),
-            } {
-                try serve_mcp_stdio(mcp_cfg)
-            }
-        }
+    let client_cfg = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
     }
-
-    release_store(move s_mcp)
-    release_store(move store)
-    match res {
-        .Ok(()) => 0u8,
-        .Err(e) => {
-            std.sys.Stdio.eprintln("whatsapp-mcp-blood mcp error: ${std.text.show(e)}")
-            1u8
-        },
+    provide { http.ClientFetch(client_cfg) } {
+        run_mcp_stdio(rt)
     }
 }
 
@@ -340,7 +316,7 @@ priv fn run_serve_mode(cfg: Config, offline: bool) -> u8 needs { std.sys.Host, s
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { WaEngineC, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { WaEngineC, ProcessC, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup } {
         let args = std.os.args()
         if args.is_empty() {
             std.sys.Stdio.eprintln(usage_text())

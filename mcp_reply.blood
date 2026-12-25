@@ -1,0 +1,272 @@
+namespace whatsapp_mcp_blood
+
+// Replies laid out as the Python server lays them out. The model reads this text,
+// so it is kept to the character: two-space indent, one block per list element,
+// ISO-8601 timestamps with a "T" and 0/1 for the is_from_me columns.
+
+priv fn json_quote(s: str) -> str {
+    let data = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    let hex = std.bytes.of_str("0123456789abcdef")
+    out.push_byte(34u8)
+    for i in 0..data.len() {
+        let b = data[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b >= 32u8 {
+            out.push_byte(b)
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else {
+            out.push_str("\\u00")
+            out.push_byte(hex[(b / 16u8).to_u64()])
+            out.push_byte(hex[(b % 16u8).to_u64()])
+        }
+    }
+    out.push_byte(34u8)
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+/// `count` digits of `data` from `at`, as their value.
+priv fn fixed_number(data: [u8], at: u64, count: u64) -> Option<u64> {
+    if at + count > data.len() {
+        return .None
+    }
+    let value = 0u64
+    for i in at..at + count {
+        if data[i] < 48u8 || data[i] > 57u8 {
+            return .None
+        }
+        value = value * 10u64 + (data[i] - 48u8).to_u64()
+    }
+    .Some(value)
+}
+
+priv fn padded(value: u64, width: u64) -> str {
+    let text = "$value"
+    while text.len() < width {
+        text = "0$text"
+    }
+    text
+}
+
+priv fn byte_is(data: [u8], at: u64, wanted: u8) -> bool {
+    at < data.len() && data[at] == wanted
+}
+
+/// A stored timestamp as Python's `fromisoformat(x).isoformat()` prints it, or
+/// unchanged when it is not one of the forms the stores write.
+priv fn py_iso(stored: str) -> str {
+    let data = std.bytes.of_str(stored)
+    if fixed_number(data, 0u64, 4u64).is_none() || !byte_is(data, 4u64, 45u8) || fixed_number(data, 5u64, 2u64).is_none()
+        || !byte_is(data, 7u64, 45u8) || fixed_number(data, 8u64, 2u64).is_none() {
+        return stored.clone()
+    }
+    let date = stored[0u64..10u64].clone()
+    if data.len() == 10u64 {
+        return "${date}T00:00:00"
+    }
+    let at = 11u64
+    let .Some(hour) = fixed_number(data, at, 2u64) else { return stored.clone() }
+    at += 2u64
+    let minute = 0u64
+    let second = 0u64
+    let micros = 0u64
+    if byte_is(data, at, 58u8) {
+        let .Some(m) = fixed_number(data, at + 1u64, 2u64) else { return stored.clone() }
+        minute = m
+        at += 3u64
+        if byte_is(data, at, 58u8) {
+            let .Some(s) = fixed_number(data, at + 1u64, 2u64) else { return stored.clone() }
+            second = s
+            at += 3u64
+            if byte_is(data, at, 46u8) || byte_is(data, at, 44u8) {
+                at += 1u64
+                let digits = 0u64
+                while fixed_number(data, at, 1u64) is .Some(d) {
+                    if digits < 6u64 {
+                        micros = micros * 10u64 + d
+                        digits += 1u64
+                    }
+                    at += 1u64
+                }
+                while digits < 6u64 {
+                    micros *= 10u64
+                    digits += 1u64
+                }
+            }
+        }
+    }
+    let zone = ""
+    if byte_is(data, at, 90u8) && at + 1u64 == data.len() {
+        zone = "+00:00"
+    } else if byte_is(data, at, 43u8) || byte_is(data, at, 45u8) {
+        let sign = if data[at] == 43u8 { "+" } else { "-" }
+        let .Some(zone_hour) = fixed_number(data, at + 1u64, 2u64) else { return stored.clone() }
+        let next = if byte_is(data, at + 3u64, 58u8) { at + 4u64 } else { at + 3u64 }
+        let zone_minute = if next < data.len() { fixed_number(data, next, 2u64) } else { Option<u64>.Some(0u64) }
+        let .Some(zm) = zone_minute else { return stored.clone() }
+        zone = "$sign${padded(zone_hour, 2u64)}:${padded(zm, 2u64)}"
+    } else if at != data.len() {
+        return stored.clone()
+    }
+    let fraction = if micros == 0u64 { "" } else { ".${padded(micros, 6u64)}" }
+    "${date}T${padded(hour, 2u64)}:${padded(minute, 2u64)}:${padded(second, 2u64)}$fraction$zone"
+}
+
+priv fn is_time_key(key: str) -> bool {
+    match key {
+        "timestamp" | "last_message_time" | "last_read_time" | "edited_at" | "deleted_at" => true,
+        _ => false,
+    }
+}
+
+priv fn break_line(mut out: str, indent: u64, pretty: bool) {
+    if pretty {
+        out.push("\n")
+        for _ in 0u64..indent {
+            out.push(" ")
+        }
+    }
+}
+
+/// Writes `c` again: indented or compact, and with `rows` the two store values
+/// Python prints differently (timestamps and the is_from_me flags).
+priv fn render_value(mut out: str, raw: str, key: str, indent: u64, pretty: bool, rows: bool) {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let kind = c.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }
+    match kind {
+        .Object => {
+            out.push("{")
+            let empty = true
+            loop {
+                let next = c.next_field() catch { std.json.Bad { .. } => break }
+                let .Some(field) = next else { break }
+                let name = field.key_str() catch { std.json.Bad { .. } => continue }
+                if !empty {
+                    out.push(",")
+                }
+                empty = false
+                break_line(mut out, indent + 2u64, pretty)
+                out.push(json_quote(name))
+                out.push(if pretty { ": " } else { ":" })
+                render_value(mut out, cursor_text(field.value), name, indent + 2u64, pretty, rows)
+            }
+            if !empty {
+                break_line(mut out, indent, pretty)
+            }
+            out.push("}")
+        },
+        .Array => {
+            out.push("[")
+            let empty = true
+            loop {
+                let next = c.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(element) = next else { break }
+                if !empty {
+                    out.push(",")
+                }
+                empty = false
+                break_line(mut out, indent + 2u64, pretty)
+                render_value(mut out, cursor_text(element), "", indent + 2u64, pretty, rows)
+            }
+            if !empty {
+                break_line(mut out, indent, pretty)
+            }
+            out.push("]")
+        },
+        .Str => {
+            let text = c.as_str() catch { std.json.Bad { .. } => "" }
+            out.push(json_quote(if rows && is_time_key(key) { py_iso(text) } else { text }))
+        },
+        .Bool => {
+            let value = c.as_bool() catch { std.json.Bad { .. } => false }
+            if rows && (key == "is_from_me" || key == "last_is_from_me") {
+                out.push(if value { "1" } else { "0" })
+            } else {
+                out.push(if value { "true" } else { "false" })
+            }
+        },
+        .Number => out.push(raw.trim()),
+        .Null => out.push("null"),
+    }
+}
+
+priv fn rendered(raw: str, pretty: bool, rows: bool) -> str {
+    let out = ""
+    render_value(mut out, raw, "", 0u64, pretty, rows)
+    out
+}
+
+/// Store rows with the values Python prints: see `render_value`.
+priv fn python_rows(raw: str) -> str {
+    rendered(raw, false, true)
+}
+
+/// A tool result: the text blocks, then the structured copy where the tool has one.
+priv fn tool_result(texts: [str], structured: Option<str>, is_error: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_array("content") { arr =>
+        for text in texts {
+            arr.object { item =>
+                item.field_str("type", "text")
+                item.field_str("text", text)
+            }
+        }
+    }
+    if structured is .Some(body) {
+        w.key("structuredContent")
+        w.raw(body) catch { std.json.Bad { .. } => w.null() }
+    }
+    w.field_bool("isError", is_error)
+    w.end_object()
+    w.finish()
+}
+
+/// A tool that returns a dictionary.
+priv fn dict_reply(id_json: str, object_json: str) -> str {
+    jsonrpc_result(id_json, tool_result([rendered(object_json, true, false)], .Some(object_json.clone()), false))
+}
+
+/// A tool that returns a list: one text block for each element.
+priv fn list_reply(id_json: str, array_json: str) -> str {
+    let texts: Vec<str> = []
+    let c = std.json.Cursor.new(std.bytes.of_str(array_json))
+    loop {
+        let next = c.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(element) = next else { break }
+        texts.push(rendered(cursor_text(element), true, false))
+    }
+    let structured = "{\"result\":$array_json}"
+    jsonrpc_result(id_json, tool_result(texts.view_of(), .Some(structured), false))
+}
+
+priv fn error_reply(id_json: str, text: str) -> str {
+    jsonrpc_result(id_json, tool_result([text.clone()], .None, true))
+}
+
+/// What an exception inside a Python tool looks like to the client.
+priv fn tool_failure(id_json: str, tool: str, reason: str) -> str {
+    error_reply(id_json, "Error executing tool $tool: $reason")
+}
+
+/// `{"success": ..., "message": ...}`, the shape every action tool answers with.
+priv fn tool_status_json(success: bool, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("success", success)
+    w.field_str("message", message)
+    w.end_object()
+    w.finish()
+}

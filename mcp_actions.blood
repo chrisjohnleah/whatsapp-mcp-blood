@@ -1,0 +1,736 @@
+namespace whatsapp_mcp_blood
+
+// The action tools, ported from the Python server's whatsapp.py: the same checks
+// in the same order, the same request to the bridge and the same words back.
+
+/// What the bridge did with a request: its status and text, or why none came.
+priv struct Answer {
+    pub status: i64,
+    pub text: str,
+    pub unreached: str,
+}
+
+/// Edits, deletes and group changes, where the status alone says what happened.
+priv fn judged_by_status(action: str) -> bool {
+    action == "edit" || action == "revoke" || action == "group_create" || action == "group_participants"
+        || action == "group_name"
+}
+
+/// `HttpBridgeEngine` wraps any reply that is not a readable 200, and every
+/// reply `judged_by_status`. An engine linked into this process has no status:
+/// its replies are read as a 200, except such a failure, which the body alone
+/// would hide.
+priv fn ask_bridge(action: str, payload: str) -> Answer needs { EngineBackend } {
+    let resp = EngineBackend.call(action, payload)
+    if resp.body.starts_with("{\"bridge_status\":") {
+        let status = member(resp.body, "bridge_status") ?? ""
+        let code = std.json.Cursor.new(std.bytes.of_str(status)).as_i64() catch { std.json.Bad { .. } => 0i64 }
+        return Answer { status: code, text: member_text(resp.body, "bridge_text"), unreached: "" }
+    }
+    if !resp.ok {
+        let why = member_text(resp.body, "bridge_unreached")
+        if !why.is_empty() {
+            return Answer { status: 0i64, text: "", unreached: why }
+        }
+    }
+    let failed_change = !resp.ok && judged_by_status(action)
+    Answer { status: if failed_change { 409i64 } else { 200i64 }, text: resp.body.clone(), unreached: "" }
+}
+
+/// The raw JSON of one member of an object.
+priv fn member(object: str, key: str) -> Option<str> {
+    for field in object_pairs(object) {
+        if field.0 == key {
+            return .Some(field.1.clone())
+        }
+    }
+    .None
+}
+
+/// A string member as its text; anything else as its JSON, or "" when absent.
+priv fn member_text(object: str, key: str) -> str {
+    let .Some(raw) = member(object, key) else { return "" }
+    if json_kind(raw) == .Str { json_text(raw) } else { raw }
+}
+
+/// Python's idea of an empty value.
+priv fn falsy(raw: Option<str>) -> bool {
+    let .Some(value) = raw else { return true }
+    match value.trim() {
+        "" | "null" | "false" | "0" | "0.0" | "\"\"" | "[]" | "{}" => true,
+        _ => false,
+    }
+}
+
+priv fn not_answered(a: Answer) -> Option<str> {
+    if !a.unreached.is_empty() {
+        return .Some("Request error: ${a.unreached}")
+    }
+    if a.status != 200i64 {
+        return .Some("Error: HTTP ${a.status} - ${a.text}")
+    }
+    .None
+}
+
+/// What Python's JSON decoder says about a body that is not JSON at all.
+priv fn python_json_error(text: str) -> str {
+    let data = std.bytes.of_str(text)
+    let at = past_space(data, 0u64)
+    let line = 1u64
+    let line_start = 0u64
+    for i in 0u64..at {
+        if data[i] == 10u8 {
+            line += 1u64
+            line_start = i + 1u64
+        }
+    }
+    "Expecting value: line $line column ${at - line_start + 1u64} (char $at)"
+}
+
+/// A 200 body that should have been a JSON object. Python's decode error is a
+/// `requests` exception too, hence the wording.
+priv fn unreadable(a: Answer) -> Option<str> {
+    if not_answered(a) is .Some(why) {
+        return .Some(why)
+    }
+    if (try std.json.Value.parse(a.text)) is .Err(_) {
+        return .Some("Request error: ${python_json_error(a.text)}")
+    }
+    if json_kind(a.text) != .Object {
+        return .Some("Unexpected error: '${python_type(a.text)}' object has no attribute 'get'")
+    }
+    .None
+}
+
+priv fn result_json(success: str, message: str) -> str {
+    "{\"success\":$success,\"message\":$message}"
+}
+
+priv fn refused(reason: str) -> str {
+    tool_status_json(false, reason)
+}
+
+priv fn blocked(reason: str) -> str {
+    tool_status_json(false, "outbound blocked: $reason")
+}
+
+priv fn read_only_seat() -> str {
+    blocked("WA_SEND_DISABLED (read-only seat)")
+}
+
+// ------------------------------------------------------------
+// The internal-protocol check: the Python server's pattern
+// ------------------------------------------------------------
+
+/// How many bytes of whitespace start at `at`, or 0.
+priv fn space_at(data: [u8], at: u64) -> u64 {
+    if at >= data.len() {
+        return 0u64
+    }
+    let b = data[at]
+    if b == 32u8 || (b >= 9u8 && b <= 13u8) || (b >= 28u8 && b <= 31u8) {
+        return 1u64
+    }
+    if b == 194u8 && at + 1u64 < data.len() && (data[at + 1u64] == 133u8 || data[at + 1u64] == 160u8) {
+        return 2u64
+    }
+    if at + 2u64 >= data.len() {
+        return 0u64
+    }
+    let c = data[at + 1u64]
+    let d = data[at + 2u64]
+    let wide = (b == 226u8 && c == 128u8 && (d <= 138u8 || d == 168u8 || d == 169u8 || d == 175u8))
+        || (b == 226u8 && c == 129u8 && d == 159u8)
+        || (b == 227u8 && c == 128u8 && d == 128u8)
+    if wide { 3u64 } else { 0u64 }
+}
+
+priv fn past_space(data: [u8], from: u64) -> u64 {
+    let at = from
+    while space_at(data, at) > 0u64 {
+        at += space_at(data, at)
+    }
+    at
+}
+
+priv fn starts_at(data: [u8], at: u64, word: str) -> bool {
+    let wanted = std.bytes.of_str(word)
+    if at + wanted.len() > data.len() {
+        return false
+    }
+    for i in 0..wanted.len() {
+        if data[at + i] != wanted[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// True for staff-wake footers and fake MCP calls, which never go to a chat.
+priv fn protocol_leak(message: str) -> bool {
+    let lower = std.text.ascii_lower_str(message)
+    if lower.contains("whatsapp-business__") || lower.contains("whatsapp__send") {
+        return true
+    }
+    let data = std.bytes.of_str(lower)
+    let line_start = true
+    for at in 0..data.len() {
+        if starts_at(data, at, "send_message") && starts_at(data, past_space(data, at + 12u64), "(") {
+            return true
+        }
+        if starts_at(data, at, "quoted_message_id") && starts_at(data, past_space(data, at + 17u64), "=") {
+            return true
+        }
+        if line_start {
+            for label in ["wake_result", "verified", "open_items", "artifacts", "objective", "evidence", "sent"] {
+                if !starts_at(data, at, label) {
+                    continue
+                }
+                let colon = past_space(data, at + label.len())
+                if !starts_at(data, colon, ":") {
+                    continue
+                }
+                if label != "sent" {
+                    return true
+                }
+                let value = past_space(data, colon + 1u64)
+                for word in ["yes", "no"] {
+                    let end = value + word.len()
+                    let joined = end < data.len() && space_at(data, end) == 0u64
+                        && (data[end] >= 128u8 || data[end] == 95u8 || (data[end] >= 48u8 && data[end] <= 57u8)
+                        || (data[end] >= 97u8 && data[end] <= 122u8))
+                    if starts_at(data, value, word) && !joined {
+                        return true
+                    }
+                }
+            }
+        }
+        line_start = data[at] == 10u8
+    }
+    false
+}
+
+// ------------------------------------------------------------
+// Sending
+// ------------------------------------------------------------
+
+/// `send_message`, `send_file` and `send_audio_message` read the bridge alike.
+priv fn sent_reply(a: Answer) -> str {
+    if unreadable(a) is .Some(why) {
+        return refused(why)
+    }
+    result_json(member(a.text, "success") ?? "false", member(a.text, "message") ?? "\"Unknown response\"")
+}
+
+/// Text on its way out: the operator's hook (which signs it), then the checks.
+priv fn outgoing_text(
+    cfg: McpConfig,
+    tool: str,
+    recipient: str,
+    text: str,
+    media_path: str,
+) -> Result<str, str> needs { std.sys.Process } {
+    let shaped = match run_send_hook(cfg.send_hook, tool, recipient, text, media_path) {
+        .Ok(m) => m,
+        .Err(reason) => return Result<str, str>.Err(reason),
+    }
+    if protocol_leak(shaped) {
+        return Result<str, str>.Err("internal protocol")
+    }
+    if !shaped.is_empty() {
+        if guard_refusal(cfg.outbound_guard, recipient, shaped) is .Some(reason) {
+            return Result<str, str>.Err(reason)
+        }
+    }
+    Result<str, str>.Ok(shaped)
+}
+
+/// A quoted id must be a message of that chat; an unreadable store refuses it too.
+priv fn quote_block(cfg: McpConfig, recipient: str, qid: str) -> Option<str> needs { StoreBackend } {
+    if !qid.is_empty() && !cfg.store_problem.is_empty() && !std.text.upper(qid.trim()).starts_with("MSG-") {
+        return .Some("quoted-id check failed: ${cfg.store_problem}")
+    }
+    quoted_refusal(recipient, qid)
+}
+
+priv fn send_message_result(args: std.json.Cursor, cfg: McpConfig) -> str needs { StoreBackend, EngineBackend, std.sys.Process } {
+    let recipient = str_arg(args, "recipient")
+    if recipient.is_empty() {
+        return refused("Recipient must be provided")
+    }
+    if cfg.send_disabled {
+        return read_only_seat()
+    }
+    let message = match outgoing_text(cfg, "send_message", recipient, str_arg(args, "message"), "") {
+        .Ok(m) => m,
+        .Err(reason) => return blocked(reason),
+    }
+    let qid = str_arg(args, "quoted_message_id")
+    if quote_block(cfg, recipient, qid) is .Some(reason) {
+        return blocked(reason)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("recipient", recipient)
+    w.field_str("message", message)
+    if !qid.is_empty() {
+        w.field_str("quoted_message_id", qid)
+        w.field_str("quoted_sender_jid", str_arg(args, "quoted_sender_jid"))
+        w.field_str("quoted_content", str_arg(args, "quoted_content"))
+    }
+    let mentions = list_arg_json(args, "mentions")
+    if mentions != "[]" {
+        w.key("mentions")
+        w.raw(mentions) catch { std.json.Bad { .. } => w.null() }
+    }
+    w.end_object()
+    sent_reply(ask_bridge("send", w.finish()))
+}
+
+priv fn media_payload(recipient: str, media_path: str, caption: str, qid: str, quoted_sender: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("recipient", recipient)
+    w.field_str("media_path", media_path)
+    if !caption.is_empty() {
+        w.field_str("message", caption)
+    }
+    if !qid.is_empty() {
+        w.field_str("quoted_message_id", qid)
+        w.field_str("quoted_sender_jid", quoted_sender)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Why a media send cannot start, checked in the Python server's order.
+priv fn media_refusal(recipient: str, media_path: str) -> Option<str> needs { std.sys.Fs } {
+    if recipient.is_empty() {
+        return .Some("Recipient must be provided")
+    }
+    if media_path.is_empty() {
+        return .Some("Media path must be provided")
+    }
+    if !is_file(media_path) {
+        return .Some("Media file not found: $media_path")
+    }
+    .None
+}
+
+priv fn send_file_result(args: std.json.Cursor, cfg: McpConfig) -> str
+    needs { StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs }
+{
+    let recipient = str_arg(args, "recipient")
+    let media_path = str_arg(args, "media_path")
+    if media_refusal(recipient, media_path) is .Some(problem) {
+        return refused(problem)
+    }
+    if cfg.send_disabled {
+        return read_only_seat()
+    }
+    let caption = match outgoing_text(cfg, "send_file", recipient, str_arg(args, "caption"), media_path) {
+        .Ok(m) => m,
+        .Err(reason) => return blocked(reason),
+    }
+    let qid = str_arg(args, "quoted_message_id")
+    if quote_block(cfg, recipient, qid) is .Some(reason) {
+        return blocked(reason)
+    }
+    let quoted_sender = str_arg(args, "quoted_sender_jid")
+    sent_reply(ask_bridge("send", media_payload(recipient, media_path, caption, qid, quoted_sender)))
+}
+
+priv fn send_audio_result(args: std.json.Cursor, cfg: McpConfig) -> str
+    needs { StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs, std.sys.Clock }
+{
+    let recipient = str_arg(args, "recipient")
+    let media_path = str_arg(args, "media_path")
+    if media_refusal(recipient, media_path) is .Some(problem) {
+        return refused(problem)
+    }
+    if cfg.send_disabled {
+        return read_only_seat()
+    }
+    if run_send_hook(cfg.send_hook, "send_audio_message", recipient, "", media_path) is .Err(reason) {
+        return blocked(reason)
+    }
+    let qid = str_arg(args, "quoted_message_id")
+    if quote_block(cfg, recipient, qid) is .Some(reason) {
+        return blocked(reason)
+    }
+    let ready = media_path.ends_with(".ogg")
+    let path = if ready {
+        media_path.clone()
+    } else {
+        match opus_ogg_temp(media_path, cfg.media_roots.view_of()) {
+            .Ok(converted) => converted,
+            .Err(detail) => return refused("Error converting file to opus ogg. You likely need to install ffmpeg: $detail"),
+        }
+    }
+    let quoted_sender = str_arg(args, "quoted_sender_jid")
+    let answer = ask_bridge("send", media_payload(recipient, path, "", qid, quoted_sender))
+    if !ready {
+        remove_quietly(path)
+    }
+    sent_reply(answer)
+}
+
+priv fn send_reaction_result(args: std.json.Cursor, args_json: str, cfg: McpConfig) -> str needs { EngineBackend } {
+    if str_arg(args, "recipient").is_empty() {
+        return refused("Recipient must be provided")
+    }
+    if str_arg(args, "message_id").is_empty() {
+        return refused("Message ID must be provided")
+    }
+    if cfg.send_disabled {
+        return read_only_seat()
+    }
+    // Every field, defaults included: the body the Python server posts.
+    let a = ask_bridge("react", args_json)
+    if unreadable(a) is .Some(why) {
+        return refused(why)
+    }
+    if !falsy(member(a.text, "ok")) {
+        return tool_status_json(true, "Reaction sent")
+    }
+    result_json("false", member(a.text, "error") ?? "\"Unknown error\"")
+}
+
+// ------------------------------------------------------------
+// Editing and deleting our own messages
+// ------------------------------------------------------------
+
+/// Why an edit or delete must not reach the bridge. The bridge checks its own
+/// store and is the authority; this fails earlier and clearly.
+priv fn own_message_block(cfg: McpConfig, chat_jid: str, message_id: str) -> Option<str> needs { StoreBackend } {
+    let shown = first_chars(message_id, 40u64)
+    if std.text.upper(message_id).starts_with("MSG-") {
+        return .Some("fixture message id $shown")
+    }
+    if !cfg.store_problem.is_empty() {
+        return .Some("own-message check failed: ${cfg.store_problem}")
+    }
+    let .Some(row) = StoreBackend.get_message_sender_json(chat_jid, message_id) else {
+        return .Some("message $shown not in chat $chat_jid")
+    }
+    if (member(row, "is_from_me") ?? "false") != "true" {
+        return .Some("message $shown was not sent by us")
+    }
+    .None
+}
+
+priv fn change_own_message(
+    cfg: McpConfig,
+    action: str,
+    chat: str,
+    message_id: str,
+    new_text: str,
+) -> str needs { StoreBackend, EngineBackend } {
+    if chat.is_empty() || message_id.is_empty() {
+        return refused("chat_jid and message_id must be provided")
+    }
+    if cfg.send_disabled {
+        return read_only_seat()
+    }
+    let chat_jid = if chat.contains("@") { chat.clone() } else { "$chat@s.whatsapp.net" }
+    if own_message_block(cfg, chat_jid, message_id) is .Some(reason) {
+        return refused("refused: $reason")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("chat_jid", chat_jid)
+    w.field_str("message_id", message_id)
+    if action == "edit" {
+        w.field_str("text", new_text)
+    }
+    w.end_object()
+    let a = ask_bridge(action, w.finish())
+    if !a.unreached.is_empty() {
+        return refused("Request error: ${a.unreached}")
+    }
+    match a.status {
+        200i64 => tool_status_json(true, if action == "edit" { "Message edited" } else { "Message deleted for everyone" }),
+        400i64 | 403i64 | 404i64 | 409i64 => refused("refused: ${a.text.trim()}"),
+        _ => refused("Error: HTTP ${a.status} - ${a.text}"),
+    }
+}
+
+priv fn edit_message_result(args: std.json.Cursor, cfg: McpConfig) -> str
+    needs { StoreBackend, EngineBackend, std.sys.Process }
+{
+    let chat_jid = str_arg(args, "chat_jid")
+    let raw_text = str_arg(args, "new_text")
+    if raw_text.trim().is_empty() {
+        return refused("new_text must be provided")
+    }
+    let new_text = match outgoing_text(cfg, "edit_message", chat_jid, raw_text, "") {
+        .Ok(m) => m,
+        .Err(reason) => return blocked(reason),
+    }
+    change_own_message(cfg, "edit", chat_jid, str_arg(args, "message_id"), new_text)
+}
+
+// ------------------------------------------------------------
+// Groups
+// ------------------------------------------------------------
+
+/// Phone numbers lose spaces, dashes, brackets and a leading "+"; JIDs pass
+/// through. The bridge does the real validation.
+priv fn group_members(participants: [str]) -> Result<Vec<str>, str> {
+    let members: Vec<str> = []
+    for raw in participants {
+        let entry = raw.trim()
+        if !entry.contains("@") {
+            let data = std.bytes.of_str(entry)
+            let kept = std.bytes.Bytes.new()
+            let at = 0u64
+            while at < data.len() {
+                let skip = space_at(data, at)
+                if skip > 0u64 {
+                    at += skip
+                    continue
+                }
+                let b = data[at]
+                at += 1u64
+                if b == 45u8 || b == 40u8 || b == 41u8 || (b == 43u8 && kept.is_empty()) {
+                    continue
+                }
+                kept.push_byte(b)
+            }
+            entry = kept.to_str() catch { std.Malformed { .. } => "" }
+        }
+        if entry.is_empty() {
+            return Result<Vec<str>, str>.Err("participants must not contain an empty entry")
+        }
+        if !members.contains(entry) {
+            members.push(entry)
+        }
+    }
+    Result<Vec<str>, str>.Ok(members)
+}
+
+priv fn write_strings(mut w: std.json.Writer, key: str, items: [str]) {
+    w.field_array(key) { arr =>
+        for item in items {
+            arr.str(item)
+        }
+    }
+}
+
+/// POSTs to a bridge `/group/...` route: the 200 body, or why it failed.
+priv fn group_post(action: str, payload: str) -> Result<str, str> needs { EngineBackend } {
+    let a = ask_bridge(action, payload)
+    if !a.unreached.is_empty() {
+        return Result<str, str>.Err("Request error: ${a.unreached}")
+    }
+    let data = if (try std.json.Value.parse(a.text)) is .Ok(_) && json_kind(a.text) == .Object { a.text.clone() } else { "{}" }
+    if a.status == 200i64 {
+        return Result<str, str>.Ok(data)
+    }
+    let detail = (if falsy(member(data, "error")) { a.text.clone() } else { member_text(data, "error") }).trim()
+    match a.status {
+        400i64 | 403i64 | 404i64 | 409i64 => Result<str, str>.Err("refused: $detail"),
+        _ => Result<str, str>.Err("Error: HTTP ${a.status} - $detail"),
+    }
+}
+
+priv fn array_elements(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    loop {
+        let next = c.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(element) = next else { break }
+        out.push(cursor_text(element))
+    }
+    out
+}
+
+priv fn describe_refused(refusals: [str]) -> str {
+    let parts: Vec<str> = []
+    for one in refusals {
+        let jid = if member(one, "jid").is_some() { member_text(one, "jid") } else { "?" }
+        let code = if member(one, "error").is_some() { member_text(one, "error") } else { "?" }
+        parts.push("$jid (code $code)")
+    }
+    std.text.join(parts, ", ")
+}
+
+/// `{"success", "message", **data}`; `extra` is already JSON members.
+priv fn group_json(success: bool, message: str, extra: str) -> str {
+    let head = tool_status_json(success, message)
+    "${head[0u64..head.len() - 1u64]},$extra}"
+}
+
+priv fn create_group_result(args: std.json.Cursor, cfg: McpConfig) -> str needs { EngineBackend } {
+    if cfg.send_disabled {
+        return read_only_seat()
+    }
+    let name = str_arg(args, "name").trim()
+    if name.is_empty() {
+        return refused("name must be provided")
+    }
+    if protocol_leak(name) {
+        return blocked("internal protocol")
+    }
+    let members = match group_members(str_list_arg(args, "participants").view_of()) {
+        .Ok(found) => found,
+        .Err(reason) => return refused(reason),
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", name)
+    write_strings(mut w, "participants", members.view_of())
+    w.end_object()
+    let data = match group_post("group_create", w.finish()) {
+        .Ok(body) => body,
+        .Err(reason) => return refused(reason),
+    }
+    let jid = member(data, "jid") ?? "\"\""
+    let failed = if falsy(member(data, "failed")) { "[]" } else { member(data, "failed") ?? "[]" }
+    let message = "Group created: ${member_text(data, "jid")}"
+    let turned_away = array_elements(failed)
+    if !turned_away.is_empty() {
+        message = "$message. WhatsApp refused ${turned_away.len()} participant(s): ${describe_refused(turned_away.view_of())}"
+    }
+    group_json(true, message, "\"jid\":$jid,\"failed\":$failed")
+}
+
+priv fn update_participants_result(args: std.json.Cursor, cfg: McpConfig) -> str needs { EngineBackend } {
+    if cfg.send_disabled {
+        return read_only_seat()
+    }
+    let group_jid = str_arg(args, "group_jid").trim()
+    if !group_jid.ends_with("@g.us") {
+        return refused("group_jid must be a group JID ending in @g.us")
+    }
+    let action = std.text.ascii_lower_str(str_arg(args, "action").trim())
+    if action != "add" && action != "remove" && action != "promote" && action != "demote" {
+        return refused("action must be one of: add, remove, promote, demote")
+    }
+    let members = match group_members(str_list_arg(args, "participants").view_of()) {
+        .Ok(found) => found,
+        .Err(reason) => return refused(reason),
+    }
+    if members.is_empty() {
+        return refused("participants must be provided")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jid", group_jid)
+    w.field_str("action", action)
+    write_strings(mut w, "participants", members.view_of())
+    w.end_object()
+    let data = match group_post("group_participants", w.finish()) {
+        .Ok(body) => body,
+        .Err(reason) => return refused(reason),
+    }
+    let results = if falsy(member(data, "results")) { "[]" } else { member(data, "results") ?? "[]" }
+    let rows = array_elements(results)
+    let turned_away: Vec<str> = []
+    for row in rows {
+        if !falsy(member(row, "error")) {
+            turned_away.push(row.clone())
+        }
+    }
+    let extra = "\"results\":$results"
+    if falsy(member(data, "ok")) || !turned_away.is_empty() {
+        let message = "$action: WhatsApp refused ${turned_away.len()} of ${rows.len()}: ${describe_refused(turned_away.view_of())}"
+        return group_json(false, message, extra)
+    }
+    group_json(true, "$action: ${rows.len()} participant(s) done", extra)
+}
+
+priv fn set_group_name_result(args: std.json.Cursor, cfg: McpConfig) -> str needs { EngineBackend } {
+    if cfg.send_disabled {
+        return read_only_seat()
+    }
+    let group_jid = str_arg(args, "group_jid").trim()
+    if !group_jid.ends_with("@g.us") {
+        return refused("group_jid must be a group JID ending in @g.us")
+    }
+    let name = str_arg(args, "name").trim()
+    if name.is_empty() {
+        return refused("name must be provided")
+    }
+    if protocol_leak(name) {
+        return blocked("internal protocol")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jid", group_jid)
+    w.field_str("name", name)
+    w.end_object()
+    let data = match group_post("group_name", w.finish()) {
+        .Ok(body) => body,
+        .Err(reason) => return refused(reason),
+    }
+    let shown = if member(data, "name").is_some() { member_text(data, "name") } else { name.clone() }
+    group_json(true, "Group renamed to $shown", "\"jid\":${json_quote(group_jid)}")
+}
+
+// ------------------------------------------------------------
+// Read receipts and downloads
+// ------------------------------------------------------------
+
+/// Python's `mark_as_read`: several ids or one, without blanks or repeats.
+priv fn mark_as_read_result(args: std.json.Cursor, cfg: McpConfig) -> str needs { EngineBackend } {
+    // Python lets a read-only seat send read receipts; this one sends nothing.
+    if cfg.send_disabled {
+        return read_only_seat()
+    }
+    let chat_jid = str_arg(args, "chat_jid")
+    if chat_jid.is_empty() {
+        return refused("chat_jid must be provided")
+    }
+    let wanted = str_list_arg(args, "message_ids")
+    wanted.push(str_arg(args, "message_id"))
+    let ids: Vec<str> = []
+    for raw in wanted {
+        let one = raw.trim()
+        if !one.is_empty() && !ids.contains(one) {
+            ids.push(one)
+        }
+    }
+    if ids.is_empty() {
+        return refused("message_id or message_ids must be provided")
+    }
+    let sender = str_arg(args, "sender_jid")
+    if chat_jid.ends_with("@g.us") && sender.is_empty() {
+        return refused("sender_jid must be provided for group read receipts")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("chat_jid", chat_jid)
+    write_strings(mut w, "message_ids", ids.view_of())
+    if !sender.is_empty() {
+        w.field_str("sender_jid", sender)
+    }
+    let at = str_arg(args, "timestamp")
+    if !at.is_empty() {
+        w.field_str("timestamp", at)
+    }
+    w.end_object()
+    let a = ask_bridge("mark_read", w.finish())
+    if unreadable(a) is .Some(why) {
+        return refused(why)
+    }
+    if !falsy(member(a.text, "success")) {
+        return result_json("true", member(a.text, "message") ?? "\"Marked as read\"")
+    }
+    result_json("false", member(a.text, "message") ?? "\"Unknown error\"")
+}
+
+priv fn download_media_result(args: std.json.Cursor) -> str needs { StoreBackend, EngineBackend } {
+    let fetched = download_path(str_arg(args, "message_id"), str_arg(args, "chat_jid"))
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("success", fetched.is_some())
+    if fetched is .Some(path) {
+        w.field_str("message", "Media downloaded successfully")
+        w.field_str("file_path", path)
+    } else {
+        w.field_str("message", "Failed to download media")
+    }
+    w.end_object()
+    w.finish()
+}

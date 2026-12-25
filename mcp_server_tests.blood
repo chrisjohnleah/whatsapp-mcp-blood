@@ -33,7 +33,7 @@ test "mcp initialize negotiates protocol version and returns serverInfo" {
             return
         }
         assert s24.contains("\"protocolVersion\":\"2024-11-05\"")
-        assert s24.contains("\"name\":\"whatsapp-mcp-blood\"")
+        assert s24.contains("\"name\":\"whatsapp\"")
 
         let r25 = handle_mcp_line(
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}",
@@ -44,6 +44,12 @@ test "mcp initialize negotiates protocol version and returns serverInfo" {
             return
         }
         assert s25.contains("\"protocolVersion\":\"2025-03-26\"")
+
+        let later = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\"}}",
+            cfg,
+        ) ?? ""
+        assert later.contains("\"protocolVersion\":\"2025-11-25\"")
 
         // Notification produces no stdout reply.
         let notif = handle_mcp_line(
@@ -139,24 +145,31 @@ test "mcp tools/call dispatches read, write, and opt-in tools" {
         assert snd.contains("Message sent")
 
         let r_edit = handle_mcp_line(
-            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"edit_message\",\"arguments\":{\"chat_jid\":\"12025551234@s.whatsapp.net\",\"message_id\":\"M1\",\"new_text\":\"fixed\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"edit_message\",\"arguments\":{\"chat_jid\":\"12025551234@s.whatsapp.net\",\"message_id\":\"SELF_MSG\",\"new_text\":\"fixed\"}}}",
             cfg,
         )
         let .Some(ed) = r_edit else {
             assert false
             return
         }
-        assert ed.contains("\\\"ok\\\":true")
+        assert ed.contains("Message edited")
 
         let r_del = handle_mcp_line(
-            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_message\",\"arguments\":{\"chat_jid\":\"12025551234@s.whatsapp.net\",\"message_id\":\"M1\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_message\",\"arguments\":{\"chat_jid\":\"12025551234@s.whatsapp.net\",\"message_id\":\"SELF_MSG\"}}}",
             cfg,
         )
         let .Some(dl) = r_del else {
             assert false
             return
         }
-        assert dl.contains("\\\"ok\\\":true")
+        assert dl.contains("Message deleted for everyone")
+
+        // Somebody else's message never reaches the engine.
+        let other = handle_mcp_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_message\",\"arguments\":{\"chat_jid\":\"12025551234\",\"message_id\":\"M1\"}}}",
+            cfg,
+        ) ?? ""
+        assert other.contains("refused: message M1 was not sent by us")
     }
 
     let n = check_state.with_mutex { st => st.calls.len() }
@@ -187,7 +200,7 @@ test "mcp returns proper JSON-RPC error codes" {
             assert false
             return
         }
-        assert response_error_code(um) == JSONRPC_METHOD_NOT_FOUND
+        assert response_error_code(um) == JSONRPC_INVALID_PARAMS
 
         let unknown_tool = handle_mcp_line(
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"edit_message\",\"arguments\":{\"chat_jid\":\"a@s.whatsapp.net\",\"message_id\":\"1\",\"new_text\":\"x\"}}}",
@@ -197,7 +210,8 @@ test "mcp returns proper JSON-RPC error codes" {
             assert false
             return
         }
-        assert response_error_code(ut) == JSONRPC_INVALID_PARAMS
+        assert ut.contains("Unknown tool: edit_message")
+        assert ut.contains("\"isError\":true")
     }
 }
 
@@ -230,7 +244,8 @@ test "mcp send_disabled blocks outbound writes but allows reads" {
             cfg,
         ) ?? ""
         assert r_send.contains("WA_SEND_DISABLED")
-        assert r_send.contains("\"isError\":true")
+        assert r_send.contains("\"success\":false")
+        assert r_send.contains("\"isError\":false")
 
         let r_read = handle_mcp_line(
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_messages\",\"arguments\":{\"limit\":5}}}",

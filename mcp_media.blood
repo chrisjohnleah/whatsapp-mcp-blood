@@ -209,19 +209,25 @@ priv fn image_result(data: str, format: str) -> str {
             item.field_str("mimeType", "image/$format")
         }
     }
+    w.field_bool("isError", false)
     w.end_object()
     w.finish()
+}
+
+/// `view_media` has no output schema: a refusal is text alone.
+priv fn untyped_reply(id_json: str, object_json: str) -> str {
+    jsonrpc_result(id_json, tool_result([rendered(object_json, true, false)], .None, false))
 }
 
 priv fn view_media_call(id_json: str, message_id: str, chat_jid: str, max_dimension: i64) -> str
     needs { StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs, std.sys.Env }
 {
     let .Some(path) = download_path(message_id, chat_jid) else {
-        return jsonrpc_result(id_json, tool_text_result(tool_status_json(false, "Failed to download media"), false))
+        return untyped_reply(id_json, tool_status_json(false, "Failed to download media"))
     }
     match render_preview(path, max_dimension) {
         .Ok(rendered) => jsonrpc_result(id_json, image_result(rendered.0, rendered.1)),
-        .Err(reason) => jsonrpc_result(id_json, tool_text_result(file_status_json(false, reason, path), false)),
+        .Err(reason) => untyped_reply(id_json, file_status_json(false, reason, path)),
     }
 }
 
