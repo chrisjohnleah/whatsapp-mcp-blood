@@ -30,6 +30,8 @@ pub struct McpConfig {
     /// `{"allow":false,"reason":"..."}` blocks). Non-zero exit, any other output, a hook that
     /// cannot be run and one still running after 8s all block.
     pub send_hook: str = "",
+    /// True in `serve` mode, where no bridge saves what this client sends, edits or deletes.
+    pub records_changes: bool = false,
 }
 
 pub fn McpConfig.default() -> McpConfig {
@@ -113,6 +115,25 @@ priv fn run_send_hook(
         .Some(m) => Result<str, str>.Ok(m),
         .None => Result<str, str>.Ok(message.clone()),
     }
+}
+
+/// Calls the engine and, in `serve` mode, saves what was done: whatsmeow emits no event for
+/// a change this client made itself.
+priv fn call_and_record(cfg: McpConfig, action: str, payload: str) -> EngineResponse needs { StoreBackend, EngineBackend } {
+    let resp = EngineBackend.call(action, payload)
+    if !cfg.records_changes || !resp.ok {
+        return resp
+    }
+    let asked = std.json.Cursor.new(std.bytes.of_str(payload))
+    let done = std.json.Cursor.new(std.bytes.of_str(resp.body))
+    match action {
+        // A send that failed has no id and is not saved.
+        "send" => StoreBackend.record_sent_message(resp.body, opt_str_arg(asked, "message"), opt_str_arg(asked, "quoted_message_id")),
+        "edit" => StoreBackend.mark_message_edited(opt_str_arg(asked, "message_id"), opt_str_arg(asked, "chat_jid"), opt_str_arg(asked, "text"), opt_str_arg(done, "timestamp")),
+        "revoke" => StoreBackend.mark_message_revoked(opt_str_arg(asked, "message_id"), opt_str_arg(asked, "chat_jid"), opt_str_arg(done, "timestamp")),
+        _ => (),
+    }
+    resp
 }
 
 priv fn is_outbound_write_tool(tool_name: str) -> bool {
@@ -442,7 +463,7 @@ priv fn dispatch_tool_call(
                 w.end_object()
                 w.finish()
             }
-            let resp = EngineBackend.call("send", payload)
+            let resp = call_and_record(cfg, "send", payload)
             jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
         },
         "send_file" => {
@@ -467,7 +488,7 @@ priv fn dispatch_tool_call(
             w.field_str("quoted_message_id", opt_str_arg(args, "quoted_message_id"))
             w.field_str("quoted_sender_jid", opt_str_arg(args, "quoted_sender_jid"))
             w.end_object()
-            let resp = EngineBackend.call("send", w.finish())
+            let resp = call_and_record(cfg, "send", w.finish())
             jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
         },
         "send_audio_message" => {
@@ -487,7 +508,7 @@ priv fn dispatch_tool_call(
             w.field_str("quoted_message_id", opt_str_arg(args, "quoted_message_id"))
             w.field_str("quoted_sender_jid", opt_str_arg(args, "quoted_sender_jid"))
             w.end_object()
-            let resp = EngineBackend.call("send", w.finish())
+            let resp = call_and_record(cfg, "send", w.finish())
             jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
         },
         "send_reaction" => {
@@ -598,7 +619,7 @@ priv fn dispatch_tool_call(
             w.field_str("message_id", msg_id)
             w.field_str("text", new_text)
             w.end_object()
-            let resp = EngineBackend.call("edit", w.finish())
+            let resp = call_and_record(cfg, "edit", w.finish())
             jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
         },
         "delete_message" if cfg.allow_own_message_changes => {
@@ -612,7 +633,7 @@ priv fn dispatch_tool_call(
             w.field_str("chat_jid", chat_jid)
             w.field_str("message_id", msg_id)
             w.end_object()
-            let resp = EngineBackend.call("revoke", w.finish())
+            let resp = call_and_record(cfg, "revoke", w.finish())
             jsonrpc_result(id_json, tool_text_result(resp.body, !resp.ok))
         },
         _ => jsonrpc_error(id_json, JSONRPC_INVALID_PARAMS, "Unknown tool: $tool_name"),

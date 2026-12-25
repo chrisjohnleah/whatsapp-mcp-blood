@@ -289,10 +289,12 @@ priv fn run_serve_locked(cfg: Config, offline: bool) -> u8 needs { std.sys.Host,
     let store = std.sync.Shared.new_mutex(move st)
     let typing = std.sync.Shared.new_mutex(TypingStore.new())
     let mcp_cfg = McpConfig.from_env()
+    mcp_cfg.records_changes = true
 
     if offline {
         let s_mcp = store.share()
-        let res = provide { LiveStore(s_mcp), MockEngineConnected } {
+        let script = OfflineScript.from_env()
+        let res = provide { LiveStore(s_mcp), OfflineEngine(script.events_dir.clone(), script.send_log.clone(), script.options) } {
             try serve_mcp_stdio(mcp_cfg)
         }
         release_store(move s_mcp)

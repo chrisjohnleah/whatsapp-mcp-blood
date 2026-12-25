@@ -7,6 +7,7 @@
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -167,6 +168,14 @@ class Guards(unittest.TestCase):
         [allowed] = self.call(edit, serve, WA_ALLOW_OWN_MESSAGE_CHANGES="1")
         [refused] = self.call(edit, serve)
         self.assertNotEqual(allowed, refused)
+
+    def test_serve_mode_saves_what_it_sends(self):
+        [sent] = self.call(CHANGES[:1], ("serve", "--offline"))
+        self.assertIn("Message sent", sent)
+        db = sqlite3.connect(self.env["WHATSAPP_DB_PATH"])
+        self.addCleanup(db.close)
+        rows = db.execute("SELECT chat_jid, content, is_from_me FROM messages").fetchall()
+        self.assertEqual(rows, [(GROUP, "text", 1)])
 
 
 if __name__ == "__main__":
