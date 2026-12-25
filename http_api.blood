@@ -1180,7 +1180,9 @@ const REST_QUEUE: u64 = 256
 pub fn serve_rest_api(
     cfg: ApiConfig,
     typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> Result<(), str> needs {
+    std.sys.Signals,
     EngineBackend,
     StoreBackend,
     http.Ticker,
@@ -1200,15 +1202,21 @@ pub fn serve_rest_api(
         let sc = http.ServerConfig {
             addr: http.LOOPBACK,
             port: cfg.port,
+            drain_ms: 3000,
         }
+        // launchd stops the bridge with SIGTERM: finish up instead of dying with events queued.
+        let signals = std.sys.Signals.open([.Term, .Int])?
+        defer { let _ = try signals.close() }
         let (server, handle) = http.BoundServer.bind(move sc)?
         defer handle.release()
         provide { RestWorker(cfg, typing) } {
             scope {
                 let workers = fork { pool.run() }
                 let served: Option<()> = provide { http.WorkerLane.FromPool(pool), RestExchange(cfg, typing) } {
-                    try server.run()
+                    try server.run_on_signals(signals)
                 }
+                // Before waiting for the workers: a slow send must not delay saving the queue.
+                stop.with { a => a.store(true, std.sync.Ordering.Release) }
                 // Close before joining, or the workers never finish.
                 pool.close()
                 std.tasks.Task.join_ok<()>(move workers)

@@ -202,6 +202,7 @@ priv fn serve_bridge(
     let stop_loop = stop_flag.share()
     let s_api = store.share()
     let t_api = typing.share()
+    let stop_api = stop_flag.share()
     let res = scope {
         let ev_task = fork {
             run_event_loop(stop_loop, s_loop, t_loop, wh_cfg, forward_self)
@@ -212,7 +213,7 @@ priv fn serve_bridge(
             http.SseHub.None,
             http.PipeLane.None,
         } {
-            serve_rest_api(api_cfg, t_api)
+            serve_rest_api(api_cfg, t_api, stop_api)
         }
         stop_flag.with { a => a.store(true, std.sync.Ordering.Release) }
         ev_task.join_ok()
@@ -221,6 +222,7 @@ priv fn serve_bridge(
         srv
     }
     std.sync.Shared.release_atomic(move stop_loop)
+    std.sync.Shared.release_atomic(move stop_api)
     std.sync.Shared.release_mutex(move t_loop)
     release_store(move s_loop)
     std.sync.Shared.release_atomic(move stop_flag)

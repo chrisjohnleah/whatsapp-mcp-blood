@@ -384,3 +384,19 @@ func TestEncryptedEditBecomesAnEditEvent(t *testing.T) {
 		t.Fatalf("unexpected event: %s", raw)
 	}
 }
+
+func TestDisconnectTakesNoMoreButKeepsTheQueue(t *testing.T) {
+	disconnected := false
+	eng := &Engine{events: newEventQueue(4), connection: newConnectionManager(false)}
+	eng.connection.disconnect = func() { disconnected = true }
+	eng.events.Push("queued")
+	if res := eng.Call("disconnect", "{}"); !strings.Contains(res, `"ok":true`) {
+		t.Fatalf("disconnect: %s", res)
+	}
+	if !disconnected {
+		t.Fatal("still connected")
+	}
+	if item, ok := eng.PollEvent(0); !ok || item != "queued" {
+		t.Fatalf("the queue was lost: %q %v", item, ok)
+	}
+}

@@ -1002,7 +1002,24 @@ priv fn post_webhooks(queued: std.sync.Channel<str>, wh_cfg: WebhookConfig, forw
     }
 }
 
-/// Continuously polls `EngineBackend.poll_event` and ingests events until `stop` becomes true.
+/// How long a stopping bridge saves queued events to the database before writing the rest to
+/// the pending file. launchd kills it 20s after asking it to stop.
+const STOP_SAVE_NS: u64 = 5_000_000_000
+
+priv fn take_event(
+    ev: str,
+    store: std.sync.Shared<std.sync.Mutex<Store>>,
+    typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
+    queued: std.sync.Channel<str>,
+    post: bool,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if keep_engine_event(ev, store, typing, std.sys.Clock.wall().ns) && post && queued.try_send(ev.clone()) is .Err(_) {
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: webhook queue full, a webhook was dropped (the message is saved)")
+    }
+}
+
+/// Continuously polls `EngineBackend.poll_event` and ingests events until `stop` becomes true,
+/// then disconnects and saves what is still queued.
 pub fn run_event_loop(
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     store: std.sync.Shared<std.sync.Mutex<Store>>,
@@ -1025,12 +1042,24 @@ pub fn run_event_loop(
                 next_flush = std.perf.now_ns() + if healthy { 1_000_000_000 } else { 5_000_000_000 }
             }
             if EngineBackend.poll_event(250) is .Some(ev) {
-                let now_ns = std.sys.Clock.wall().ns
-                if keep_engine_event(ev, store, typing, now_ns) && post && queued.try_send(ev.clone()) is .Err(_) {
-                    std.sys.Stdio.eprintln("whatsapp-mcp-blood: webhook queue full, a webhook was dropped (the message is saved)")
-                }
+                take_event(ev, store, typing, queued, post)
             }
         }
+        // WhatsApp was told we have everything in the engine's queue, so it must not die with us.
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: stopping, saving queued events")
+        let _ = EngineBackend.call("disconnect", "{}")
+        let db_until = std.perf.now_ns() + STOP_SAVE_NS
+        let saved: u64 = 0
+        loop {
+            let .Some(ev) = EngineBackend.poll_event(200) else { break }
+            saved += 1
+            if std.perf.now_ns() < db_until {
+                take_event(ev, store, typing, queued, post)
+            } else {
+                store.with_mutex { mut s => hold_event(mut s, ev) }
+            }
+        }
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: saved $saved queued events")
         queued.close()
         poster.join_ok()
     }

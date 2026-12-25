@@ -356,6 +356,10 @@ func (e *Engine) PollEvent(timeoutMS int) (string, bool) {
 
 func (e *Engine) Call(action, payload string) string {
 	switch action {
+	case "disconnect":
+		// Stops intake ahead of exit; what is already queued can still be polled.
+		e.connection.close()
+		return okJSON()
 	case "reconnect":
 		e.connection.reconnect()
 		return marshalJSON(e.connection.snapshot())

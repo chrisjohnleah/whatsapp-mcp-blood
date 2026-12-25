@@ -255,6 +255,7 @@ priv fn default_mock_action_response(action: str, connected: bool) -> EngineResp
     }
     match action {
         "send" => EngineResponse.success("{\"success\":true,\"message\":\"Message sent\"}"),
+        "disconnect" => EngineResponse.success("{\"ok\":true}"),
         "mark_read" => EngineResponse.success("{\"success\":true,\"message\":\"Messages marked as read\"}"),
         "react" => EngineResponse.success("{\"ok\":true}"),
         "download" => EngineResponse.success("{\"success\":true,\"message\":\"Successfully downloaded image media\",\"filename\":\"photo.jpg\",\"path\":\"/tmp/wa/photo.jpg\"}"),

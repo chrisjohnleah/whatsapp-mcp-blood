@@ -10,6 +10,7 @@ import fcntl
 import json
 import os
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -376,6 +377,51 @@ class HangingWebhook(Base):
         self.until(lambda: len(self.rows("SELECT 1 FROM messages WHERE id LIKE 'H%'")) == 10, 5,
                    "rows, while the first webhook still hangs")
         self.until(lambda: len(self.hooks.seen) >= 2, 15, "the first POST to time out and the next to go")
+
+
+class Stopping(Base):
+    """launchd sends SIGTERM and kills 20s later. Events still queued were already acknowledged
+    to WhatsApp, so whatever is not on disk by then is gone."""
+    delay_ms = 30_000  # only sends and downloads are slow
+
+    def burst_then_stop(self, locked_for):
+        self.start()
+        self.lock(locked_for)
+        for i in range(40):
+            self.emit(message(f"S{i:02d}", "queued"))
+        time.sleep(0.5)  # the first is being saved, the rest wait in the engine
+        self.assertGreater(self.waiting_events(), 30)
+        self.proc.send_signal(signal.SIGTERM)
+        self.assertEqual(self.proc.wait(19), 0, self.logs())
+        self.assertEqual(self.waiting_events(), 0, self.logs())
+
+    def saved_rows(self):
+        return len(self.rows("SELECT 1 FROM messages WHERE id LIKE 'S%'"))
+
+    def test_the_queue_is_saved_on_sigterm(self):
+        self.burst_then_stop(3)
+        self.assertEqual(self.saved_rows(), 40)
+
+    def test_with_the_database_locked_it_is_held_on_disk(self):
+        self.burst_then_stop(25)
+        with open(self.db + ".pending") as f:
+            held = sum(1 for line in f if '"S' in line)
+        self.assertEqual(held, 40)
+        self.start()
+        self.until(lambda: self.saved_rows() == 40, 20, "replay after the restart")
+
+    def test_a_slow_send_does_not_delay_it(self):
+        self.start()
+        threading.Thread(target=lambda: self.try_send("slow"), daemon=True).start()
+        time.sleep(0.5)
+        self.proc.send_signal(signal.SIGTERM)
+        self.until(lambda: "saved 0 queued events" in self.logs(), 8, "intake to stop while the send hangs")
+
+    def try_send(self, text):
+        try:
+            self.api("POST", "/send", {"recipient": CHAT, "message": text})
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

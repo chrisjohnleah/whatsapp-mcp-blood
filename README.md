@@ -191,6 +191,9 @@ and saved, in order, once the database takes it. Rows the database can never tak
 The webhook does not wait for any of this. Webhooks are posted from their own queue (10s limit
 each, 1000 waiting), so a receiver that hangs cannot hold events up.
 
+On SIGTERM (or Ctrl-C) the bridge disconnects from WhatsApp, saves what the engine had already
+taken (to the database, then after 5s to the pending file) and exits, inside launchd's 20s.
+
 ### One bridge per session
 
 `bridge` and `serve` hold `.bridge.lock` beside `whatsapp.db` while they run (the same lock the
