@@ -6,6 +6,7 @@
 The database lock is held by a separate process using real SQLite. Every path, port and
 token is a throwaway one, and the environment is built from scratch.
 """
+import base64
 import contextlib
 import fcntl
 import json
@@ -373,6 +374,36 @@ class OneBridge(Base):
             holder.bind(("127.0.0.1", self.port))
             holder.listen()
             self.assertIn("is in use", self.refused())
+
+
+class Media(Base):
+    PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+
+    def arrive(self, **env):
+        self.env.update(env)
+        with open(os.path.join(self.events, "download.jpg"), "wb") as f:
+            f.write(self.PNG)
+        self.start()
+        link = dict(url="https://example.invalid/f")
+        self.emit(message("DOC", "", media_type="document", filename="a.pdf", **link))
+        self.emit(message("PIC", "", media_type="image", filename="a.jpg", **link))
+        self.until(lambda: any(h.get("messageId") == "PIC" for h in self.hooks.seen), 20, "the picture's webhook")
+        return next(h for h in self.hooks.seen if h.get("messageId") == "PIC")
+
+    def fetched(self):
+        path = os.path.join(self.events, "download.jpg.log")
+        return self.read(path).split() if os.path.exists(path) else []
+
+    def test_files_are_fetched_and_a_picture_goes_in_its_webhook(self):
+        hook = self.arrive()
+        self.assertEqual(base64.b64decode(hook["mediaBase64"]), self.PNG)
+        self.assertEqual(hook["mimeType"], "image/png")
+        self.until(lambda: len(self.fetched()) >= 2, 10, "both files fetched")
+
+    def test_switched_off_nothing_is_fetched(self):
+        hook = self.arrive(WHATSAPP_AUTO_DOWNLOAD_MEDIA="false")
+        self.assertNotIn("mediaBase64", hook)
+        self.assertEqual(self.fetched(), [])
 
 
 class StartUp(Base):

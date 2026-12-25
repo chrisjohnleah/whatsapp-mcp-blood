@@ -71,7 +71,7 @@ priv fn make_engine_init_config(cfg: Config) -> EngineInitConfig {
     }
 }
 
-priv fn release_store(move s: std.sync.Shared<std.sync.Mutex<Store>>) needs { std.sys.Fs } {
+pub fn release_store(move s: std.sync.Shared<std.sync.Mutex<Store>>) needs { std.sys.Fs } {
     std.sync.Shared.release_mutex_with(move s) { move st =>
         st.close()
     }
@@ -174,11 +174,11 @@ priv fn run_bridge_locked(cfg: Config, offline: bool) -> u8 needs { std.sys.Host
         if offline {
             let script = OfflineScript.from_env()
             provide { OfflineEngine(script.events_dir.clone(), script.send_log.clone(), script.options) } {
-                serve_bridge(api_cfg, wh_cfg, cfg.forward_self, move s_run, move t_run)
+                serve_bridge(api_cfg, wh_cfg, cfg.forward_self, cfg.auto_download_media, move s_run, move t_run)
             }
         } else {
             provide { NativeWaEngine } {
-                serve_bridge(api_cfg, wh_cfg, cfg.forward_self, move s_run, move t_run)
+                serve_bridge(api_cfg, wh_cfg, cfg.forward_self, cfg.auto_download_media, move s_run, move t_run)
             }
         }
     }
@@ -202,6 +202,7 @@ priv fn serve_bridge(
     api_cfg: ApiConfig,
     wh_cfg: WebhookConfig,
     forward_self: bool,
+    auto_download: bool,
     move store: std.sync.Shared<std.sync.Mutex<Store>>,
     move typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
 ) -> Result<(), str> needs { EngineBackend, std.sys.Host, std.tasks.Tasks, http.Client } {
@@ -214,7 +215,7 @@ priv fn serve_bridge(
     let stop_api = stop_flag.share()
     let res = scope {
         let ev_task = fork {
-            run_event_loop(stop_loop, s_loop, t_loop, wh_cfg, forward_self)
+            run_event_loop(stop_loop, s_loop, t_loop, wh_cfg, forward_self, auto_download)
         }
         let srv: Result<(), str> = provide {
             LiveStore(s_api),
@@ -362,9 +363,10 @@ priv fn run_serve_locked(cfg: Config, offline: bool) -> u8 needs { std.sys.Host,
         let stop_loop = stop_flag.share()
         let s_mcp = store.share()
         let forward_self = cfg.forward_self
+        let auto_download = cfg.auto_download_media
         let r = scope {
             let ev_task = fork {
-                run_event_loop(stop_loop, s_loop, t_loop, wh_cfg, forward_self)
+                run_event_loop(stop_loop, s_loop, t_loop, wh_cfg, forward_self, auto_download)
             }
             let srv = provide { LiveStore(s_mcp) } {
                 try serve_mcp_stdio(mcp_cfg)

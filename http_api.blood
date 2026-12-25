@@ -715,6 +715,20 @@ priv fn handle_react(body: str) -> http.Response needs { EngineBackend } {
     json_response(200u16, resp.body)
 }
 
+/// Fetches a message's file, keeping the link WhatsApp renewed if the old one had expired.
+pub fn download_media(req: DownloadMediaRequest) -> EngineResponse needs { EngineBackend, StoreBackend } {
+    let payload = match StoreBackend.get_message_media_json(req.message_id, req.chat_jid) {
+        .Some(meta) => meta,
+        .None => std.json.encode(req),
+    }
+    let resp = EngineBackend.call("download", payload)
+    let renewed = std.json.Cursor.new(std.bytes.of_str(resp.body)).str_or("refreshed_url", "") catch { std.json.Bad { .. } => "" }
+    if !renewed.is_empty() {
+        StoreBackend.record_media_url(req.message_id, req.chat_jid, renewed)
+    }
+    resp
+}
+
 priv fn handle_download(body: str) -> http.Response needs { EngineBackend, StoreBackend } {
     if !EngineBackend.is_connected() {
         return json_status(503u16, false, "WhatsApp client is not connected. Please wait for reconnection.")
@@ -725,15 +739,7 @@ priv fn handle_download(body: str) -> http.Response needs { EngineBackend, Store
     if req.message_id.is_empty() || req.chat_jid.is_empty() {
         return plain_error(400u16, "Message ID and Chat JID are required")
     }
-    let payload = match StoreBackend.get_message_media_json(req.message_id, req.chat_jid) {
-        .Some(meta) => meta,
-        .None => std.json.encode(req),
-    }
-    let resp = EngineBackend.call("download", payload)
-    let renewed = std.json.Cursor.new(std.bytes.of_str(resp.body)).str_or("refreshed_url", "") catch { std.json.Bad { .. } => "" }
-    if !renewed.is_empty() {
-        StoreBackend.record_media_url(req.message_id, req.chat_jid, renewed)
-    }
+    let resp = download_media(req)
     if !resp.ok {
         return json_status(500u16, false, "Failed to download media: ${engine_error_message(resp)}")
     }

@@ -68,6 +68,17 @@ pub layer OfflineEngine(
         if options.delay_ms > 0 && (action == "send" || action == "download") {
             std.time.sleep(std.time.millis(options.delay_ms.to_i64()))
         }
+        // A `download.jpg` beside the events is what every download "fetches", and is logged.
+        let file = std.path.join(events_dir, "download.jpg")
+        if action == "download" && !events_dir.is_empty() && file_exists(file) {
+            let _ = append_line("$file.log", payload_json)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("success", true)
+            w.field_str("path", file)
+            w.end_object()
+            return EngineResponse.success(w.finish())
+        }
         if action != "send" {
             return default_mock_action_response(action, true)
         }

@@ -21,12 +21,12 @@ pub fn failed_path(db_path: str) -> str {
     "$db_path.failed"
 }
 
-priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
 }
 
 /// Appends one line to a file only its owner can read.
-priv fn append_line(path: str, line: str) -> bool needs { std.sys.Fs } {
+pub fn append_line(path: str, line: str) -> bool needs { std.sys.Fs } {
     let buf = std.bytes.Bytes.new()
     // The leading newline walls off a half-written line left by a crash.
     buf.push_str("\n")

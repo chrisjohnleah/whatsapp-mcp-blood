@@ -739,7 +739,8 @@ priv fn notify_message_event(
     c: std.json.Cursor,
     wh_cfg: WebhookConfig,
     forward_self: bool,
-) needs { http.Client } {
+    image_path: str,
+) needs { http.Client, std.sys.Fs } {
     let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
     let msg_id = c.str_or("id", "") catch { std.json.Bad { .. } => "" }
     let sender = c.str_or("sender", "") catch { std.json.Bad { .. } => "" }
@@ -783,9 +784,9 @@ priv fn notify_message_event(
             mentions,
             msg_id,
             media_type,
-            "",
+            image_mime_type(image_path),
             filename,
-            "",
+            encode_media_base64(image_path),
         )
     } else {
         build_message_webhook(
@@ -1088,14 +1089,73 @@ priv fn keep_engine_event(
     }
 }
 
+/// What a saved image's first bytes say it is; the file name always ends ".jpg".
+priv fn image_mime_type(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() {
+        return ""
+    }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "" }
+    let head = std.text.from_utf8_lossy(bytes.view_of()[0..std.num.min(bytes.len(), 12u64)])
+    if head.contains("PNG") {
+        return "image/png"
+    }
+    if head.starts_with("GIF8") {
+        return "image/gif"
+    }
+    if head.starts_with("RIFF") && head.contains("WEBP") {
+        return "image/webp"
+    }
+    if bytes.len() >= 3u64 && bytes.view_of()[0] == 255u8 && bytes.view_of()[1] == 216u8 {
+        return "image/jpeg"
+    }
+    "application/octet-stream"
+}
+
+/// The file an arriving message carries, if the bridge should fetch it: never a status post's.
+priv fn arriving_media(event_json: str) -> Option<DownloadMediaRequest> {
+    let c = std.json.Cursor.new(std.bytes.of_str(event_json))
+    let kind = c.str_or("type", "") catch { std.json.Bad { .. } => "" }
+    let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
+    let message_id = c.str_or("id", "") catch { std.json.Bad { .. } => "" }
+    let media_type = c.str_or("media_type", "") catch { std.json.Bad { .. } => "" }
+    let url = c.str_or("url", "") catch { std.json.Bad { .. } => "" }
+    if kind != "message" || media_type.is_empty() || url.is_empty() || chat_jid == "status@broadcast" {
+        return .None
+    }
+    .Some(DownloadMediaRequest { message_id, chat_jid })
+}
+
+/// Downloads one file and returns where it landed, or "".
+priv fn fetch_file(req: DownloadMediaRequest) -> str needs { EngineBackend, StoreBackend, std.sys.Stdio } {
+    let resp = download_media(req)
+    if !resp.ok {
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: auto-download of ${req.message_id} failed: ${engine_error_message(resp)}")
+        return ""
+    }
+    std.json.Cursor.new(std.bytes.of_str(resp.body)).str_or("path", "") catch { std.json.Bad { .. } => "" }
+}
+
+/// Fetches queued files. A stopping bridge leaves the rest: they can be asked for later.
+priv fn fetch_files(files: std.sync.Channel<str>) needs { EngineBackend, StoreBackend, std.sys.Stdio } {
+    loop {
+        let ev = files.recv() catch { std.sync.ChannelClosed { .. } => break }
+        if files.is_closed() {
+            continue
+        }
+        if arriving_media(ev) is .Some(req) {
+            let _ = fetch_file(req)
+        }
+    }
+}
+
 /// The webhook half, for an event `keep_engine_event` answered true for.
-priv fn post_engine_event(event_json: str, wh_cfg: WebhookConfig, forward_self: bool, now_ns: i64) needs { http.Client } {
+priv fn post_engine_event(event_json: str, wh_cfg: WebhookConfig, forward_self: bool, now_ns: i64, image_path: str) needs { http.Client, std.sys.Fs } {
     let c = std.json.Cursor.new(std.bytes.of_str(event_json))
     let ev_type = c.str_or("type", "") catch {
         std.json.Bad { .. } => return,
     }
     match ev_type {
-        "message" => notify_message_event(c, wh_cfg, forward_self),
+        "message" => notify_message_event(c, wh_cfg, forward_self, image_path),
         "typing" => notify_typing_event(c, wh_cfg, now_ns),
         _ => (),
     }
@@ -1111,7 +1171,7 @@ pub fn ingest_engine_event(
     now_ns: i64,
 ) needs { std.sys.Fs, std.sys.Stdio, http.Client } {
     if keep_engine_event(event_json, store, typing, now_ns) {
-        post_engine_event(event_json, wh_cfg, forward_self, now_ns)
+        post_engine_event(event_json, wh_cfg, forward_self, now_ns, "")
     }
 }
 
@@ -1121,7 +1181,15 @@ const WEBHOOK_QUEUE: u64 = 1000
 const WEBHOOK_STOP_NS: u64 = 3_000_000_000
 
 /// Posts queued webhooks beside the event path, so a slow or hanging receiver holds nothing up.
-priv fn post_webhooks(queued: std.sync.Channel<str>, wh_cfg: WebhookConfig, forward_self: bool) needs { std.sys.Stdio, std.sys.Clock, http.Client } {
+/// With `auto_download`, a picture is fetched first so its bytes go in the webhook, and other
+/// files are passed on to `fetch_files`.
+priv fn post_webhooks(
+    queued: std.sync.Channel<str>,
+    files: std.sync.Channel<str>,
+    wh_cfg: WebhookConfig,
+    forward_self: bool,
+    auto_download: bool,
+) needs { EngineBackend, StoreBackend, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
     let give_up: u64 = 0
     let unsent: u64 = 0
     loop {
@@ -1135,8 +1203,22 @@ priv fn post_webhooks(queued: std.sync.Channel<str>, wh_cfg: WebhookConfig, forw
                 continue
             }
         }
-        post_engine_event(ev, wh_cfg, forward_self, std.sys.Clock.wall().ns)
+        let image_path = ""
+        if auto_download && arriving_media(ev) is .Some(req) {
+            let c = std.json.Cursor.new(std.bytes.of_str(ev))
+            let image = (c.str_or("media_type", "") catch { std.json.Bad { .. } => "" }) == "image"
+            let ours = c.bool_or("is_from_me", false) catch { std.json.Bad { .. } => false }
+            if image && wh_cfg.enabled && (forward_self || !ours) && !queued.is_closed() {
+                image_path = fetch_file(req)
+            } else {
+                let _ = files.try_send(ev.clone())
+            }
+        }
+        if wh_cfg.enabled {
+            post_engine_event(ev, wh_cfg, forward_self, std.sys.Clock.wall().ns, image_path)
+        }
     }
+    files.close()
     if unsent > 0 {
         std.sys.Stdio.eprintln("whatsapp-mcp-blood: stopping with $unsent webhooks not posted (the messages are saved)")
     }
@@ -1166,11 +1248,24 @@ pub fn run_event_loop(
     typing: std.sync.Shared<std.sync.Mutex<TypingStore>>,
     wh_cfg: WebhookConfig,
     forward_self: bool,
+    auto_download: bool,
 ) needs { EngineBackend, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, http.Client } {
     let queued = std.sync.Channel.new<str>(WEBHOOK_QUEUE)
-    let post = wh_cfg.enabled
+    let files = std.sync.Channel.new<str>(WEBHOOK_QUEUE)
+    let post = wh_cfg.enabled || auto_download
+    let s_post = store.share()
+    let s_files = store.share()
     scope {
-        let poster = fork { post_webhooks(queued, wh_cfg, forward_self) }
+        let poster = fork {
+            provide { LiveStore(s_post) } {
+                post_webhooks(queued, files, wh_cfg, forward_self, auto_download)
+            }
+        }
+        let fetcher = fork {
+            provide { LiveStore(s_files) } {
+                fetch_files(files)
+            }
+        }
         // Zero, so events held by an earlier run are saved straight away.
         let next_flush: u64 = 0
         loop {
@@ -1202,6 +1297,11 @@ pub fn run_event_loop(
         std.sys.Stdio.eprintln("whatsapp-mcp-blood: saved $saved queued events")
         queued.close()
         poster.join_ok()
+        fetcher.join_ok()
     }
     queued.release()
+    files.release()
+    // Never the last share: the caller still holds the store and closes it.
+    release_store(move s_post)
+    release_store(move s_files)
 }
