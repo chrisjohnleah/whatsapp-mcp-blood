@@ -647,3 +647,26 @@ func TestTheQRCodeIsDrawnForATerminal(t *testing.T) {
 		}
 	}
 }
+
+func TestTheDisappearingTimerComesWithTheMessage(t *testing.T) {
+	chat := types.NewJID("440000000001", types.DefaultUserServer)
+	client := whatsmeow.NewClient(&store.Device{}, waLog.Noop)
+	eng := &Engine{events: newEventQueue(8), origTS: map[string]time.Time{}}
+	sent := time.Unix(1766570400, 0)
+	saw := func(msg *waE2E.Message, want string) {
+		t.Helper()
+		eng.emitMessageEvent(client, &events.Message{
+			Info:    types.MessageInfo{ID: "M", Timestamp: sent, MessageSource: types.MessageSource{Chat: chat, Sender: chat}},
+			Message: msg,
+		})
+		if raw, ok := eng.events.Poll(0); !ok || !strings.Contains(raw, want) {
+			t.Fatalf("want %s in %s", want, raw)
+		}
+	}
+	saw(&waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("x"), ContextInfo: &waE2E.ContextInfo{
+		Expiration: proto.Uint32(86400), EphemeralSettingTimestamp: proto.Int64(2000)}}},
+		`"ephemeral_expiration":86400,"ephemeral_setting_timestamp":2000`)
+	// Switching it off says 0, and a change with no time of its own takes the message's.
+	saw(&waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{Type: waE2E.ProtocolMessage_EPHEMERAL_SETTING.Enum()}},
+		`"ephemeral_expiration":0,"ephemeral_setting_timestamp":1766570400`)
+}

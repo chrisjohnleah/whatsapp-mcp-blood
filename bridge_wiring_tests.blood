@@ -568,3 +568,40 @@ test "a refused history message does not lose the ones after it" {
         release_store(move store)
     }
 }
+
+test "a chat's disappearing timer is kept and put on what we send" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_timer_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let chat = "440000000001@s.whatsapp.net"
+        // Switched on, then a late copy of an older setting, which must not undo it.
+        for event in [
+            "{\"type\":\"message\",\"id\":\"T1\",\"chat_jid\":\"440000000001@s.whatsapp.net\",\"content\":\"\",\"ephemeral_expiration\":86400,\"ephemeral_setting_timestamp\":2000}",
+            "{\"type\":\"history_sync\",\"chats\":[{\"jid\":\"440000000001@s.whatsapp.net\",\"ephemeral_expiration\":0,\"ephemeral_setting_timestamp\":1000}]}",
+        ] {
+            let done = try apply_event(mut st, event)
+            assert done is .Ok(_)
+        }
+        let store = std.sync.Shared.new_mutex(move st)
+        let s_ref = store.share()
+        provide { LiveStore(s_ref) } {
+            let req = std.json.decode<SendMessageRequest>("{\"recipient\":\"440000000001\",\"message\":\"hi\"}") catch {
+                std.json.Bad { .. } => SendMessageRequest {},
+            }
+            fill_media_quote(mut req)
+            assert req.ephemeral_expiration == 86400 && req.ephemeral_setting_timestamp == 2000
+        }
+        let s_ref2 = store.share()
+        store.with_mutex { mut s =>
+            let off = try apply_event(mut s, "{\"type\":\"group_info\",\"chat_jid\":\"440000000001@s.whatsapp.net\",\"ephemeral_expiration\":0,\"ephemeral_setting_timestamp\":3000}")
+            assert off is .Ok(_)
+        }
+        provide { LiveStore(s_ref2) } {
+            assert StoreBackend.get_chat_timer_json(chat) is .None
+        }
+        release_store(move s_ref)
+        release_store(move s_ref2)
+        release_store(move store)
+    }
+}

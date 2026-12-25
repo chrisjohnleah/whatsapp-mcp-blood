@@ -257,6 +257,19 @@ pub layer LiveStore(
         save_locked(store, w.finish())
     }
 
+    fn get_chat_timer_json(chat_jid: str) -> Option<str> {
+        let res = store.with_mutex { mut s =>
+            try s.chat_timer(chat_jid)
+        }
+        let .Ok(.Some(timer)) = res else { return Option.None }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_i64("ephemeral_expiration", timer.0)
+        w.field_i64("ephemeral_setting_timestamp", timer.1)
+        w.end_object()
+        Option.Some(w.finish())
+    }
+
     fn record_media_url(message_id: str, chat_jid: str, url: str) {
         let w = std.json.Writer.new()
         w.begin_object()
@@ -798,6 +811,13 @@ priv fn name_group(mut s: Store, chat_jid: str, c: std.json.Cursor) needs { std.
     }
 }
 
+/// Saves the disappearing-message timer an event carries, if it carries one.
+priv fn keep_timer(mut s: Store, jid: str, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
+    let set_at = c.i64_or("ephemeral_setting_timestamp", 0) catch { std.json.Bad { .. } => 0 }
+    let expiration = c.i64_or("ephemeral_expiration", 0) catch { std.json.Bad { .. } => 0 }
+    s.update_chat_timer(jid, expiration, set_at)?
+}
+
 priv fn apply_message(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
     let chat_jid = c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }
     if chat_jid.is_empty() {
@@ -806,6 +826,8 @@ priv fn apply_message(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fai
     let ts = c.str_or("timestamp", "") catch { std.json.Bad { .. } => "" }
     let sender = c.str_or("sender", "") catch { std.json.Bad { .. } => "" }
     let is_from_me = c.bool_or("is_from_me", false) catch { std.json.Bad { .. } => false }
+    // Before any early return: a change of timer comes on a message with nothing to show.
+    keep_timer(mut s, chat_jid, c)?
 
     let is_revoke = c.bool_or("is_revoke", false) catch { std.json.Bad { .. } => false }
     if is_revoke {
@@ -882,6 +904,7 @@ priv fn apply_history_sync(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs 
                         ""
                     }
                     s.store_chat(jid, kept, "")?
+                    keep_timer(mut s, jid, ch)?
                     // Set by the engine when WhatsApp reports nothing unread.
                     let read_up_to = ch.str_or("read_up_to", "") catch { std.json.Bad { .. } => "" }
                     if !read_up_to.is_empty() {
@@ -1009,6 +1032,7 @@ priv fn apply_group_info(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } 
     if !chat_jid.is_empty() && !name.is_empty() {
         s.store_chat(chat_jid, name, ts)?
     }
+    keep_timer(mut s, chat_jid, c)?
 }
 
 /// The database half of one engine event. Safe to run twice on the same event.

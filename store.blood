@@ -3238,6 +3238,44 @@ pub fn Store.mark_message_revoked(mut s: Store, message_id: str, chat_jid: str, 
     }
 }
 
+/// Records the chat's disappearing-message timer. A setting time of 0 says nothing, and an
+/// older one (a replay, late history) does not undo a newer one. As Go.
+pub fn Store.update_chat_timer(mut s: Store, jid: str, expiration: i64, set_at: i64) needs { std.sys.Fs } fails { StoreError } {
+    if jid.is_empty() || set_at == 0 {
+        return
+    }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(jid), bsqlite.OwnedVal.Int(expiration), bsqlite.OwnedVal.Int(set_at)]
+    let _ = s.db.exec_params(
+        """
+        INSERT INTO chats (jid, ephemeral_expiration, ephemeral_setting_timestamp)
+        VALUES (?, ?, ?)
+        ON CONFLICT(jid) DO UPDATE SET
+            ephemeral_expiration = CASE WHEN excluded.ephemeral_setting_timestamp >= chats.ephemeral_setting_timestamp
+                THEN excluded.ephemeral_expiration ELSE chats.ephemeral_expiration END,
+            ephemeral_setting_timestamp = CASE WHEN excluded.ephemeral_setting_timestamp >= chats.ephemeral_setting_timestamp
+                THEN excluded.ephemeral_setting_timestamp ELSE chats.ephemeral_setting_timestamp END
+        """,
+        params.view_of(),
+    ) catch {
+        e => fail db_err("update_chat_timer", e)
+    }
+}
+
+/// (seconds a message lasts, when that was set) for a chat whose messages disappear.
+pub fn Store.chat_timer(mut s: Store, jid: str) -> Option<(i64, i64)> needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(jid)]
+    let rs = s.db.query_params(
+        "SELECT ephemeral_expiration, ephemeral_setting_timestamp FROM chats WHERE jid = ? AND ephemeral_expiration > 0",
+        params.view_of(),
+    ) catch {
+        e => fail db_err("chat_timer", e)
+    }
+    if rs.len() == 0 {
+        return .None
+    }
+    .Some((cell_i64(rs, 0, 0), cell_i64(rs, 0, 1)))
+}
+
 /// The time of the newest of these messages, if we hold any of them.
 pub fn Store.newest_message_time(mut s: Store, chat_jid: str, ids: [str]) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
     if ids.len == 0 {

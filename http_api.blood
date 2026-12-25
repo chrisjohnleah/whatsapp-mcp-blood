@@ -353,6 +353,9 @@ pub struct SendMessageRequest {
     pub quoted_sender_jid: str = "",
     pub quoted_content: str = "",
     pub mentions: Vec<str> = [],
+    /// Filled from the store: the chat's disappearing-message timer.
+    pub ephemeral_expiration: i64 = 0,
+    pub ephemeral_setting_timestamp: i64 = 0,
 }
 
 @derive(std.Json)
@@ -579,10 +582,16 @@ priv fn handle_connection_reconnect() -> http.Response needs { EngineBackend } {
 /// As Go: a reply sent with a file or voice note shows the original's text, which callers seldom
 /// have, and is quoted as ours when the store says it is.
 pub fn fill_media_quote(mut req: SendMessageRequest) needs { StoreBackend } {
+    let chat = if req.recipient.contains("@") { req.recipient.clone() } else { "${req.recipient}@s.whatsapp.net" }
+    // As Go: a message sent into a chat whose messages disappear has to disappear too.
+    if StoreBackend.get_chat_timer_json(chat) is .Some(timer) {
+        let t = std.json.Cursor.new(std.bytes.of_str(timer))
+        req.ephemeral_expiration = t.i64_or("ephemeral_expiration", 0) catch { std.json.Bad { .. } => 0 }
+        req.ephemeral_setting_timestamp = t.i64_or("ephemeral_setting_timestamp", 0) catch { std.json.Bad { .. } => 0 }
+    }
     if req.media_path.is_empty() || req.quoted_message_id.is_empty() {
         return
     }
-    let chat = if req.recipient.contains("@") { req.recipient.clone() } else { "${req.recipient}@s.whatsapp.net" }
     let .Some(found) = StoreBackend.get_message_sender_json(chat, req.quoted_message_id) else { return }
     let c = std.json.Cursor.new(std.bytes.of_str(found))
     if req.quoted_content.is_empty() {

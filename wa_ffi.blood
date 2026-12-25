@@ -89,6 +89,8 @@ pub shareable service StoreBackend {
     fn get_message_media_json(message_id: str, chat_jid: str) -> Option<str>
     fn get_oldest_message_json(chat_jid: str) -> Option<str>
     fn get_message_sender_json(chat_jid: str, message_id: str) -> Option<str>
+    /// The chat's disappearing-message timer, if its messages disappear.
+    fn get_chat_timer_json(chat_jid: str) -> Option<str>
 }
 
 /// Encodes `EngineInitConfig` into JSON for `wa_engine_init(config_json)`.

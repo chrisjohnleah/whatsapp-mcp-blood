@@ -334,30 +334,34 @@ func extractVCardPhones(vcard string) []string {
 	return phones
 }
 
+func contextInfoOf(msg *waProto.Message) *waProto.ContextInfo {
+	switch {
+	case msg.GetExtendedTextMessage() != nil:
+		return msg.GetExtendedTextMessage().GetContextInfo()
+	case msg.GetImageMessage() != nil:
+		return msg.GetImageMessage().GetContextInfo()
+	case msg.GetVideoMessage() != nil:
+		return msg.GetVideoMessage().GetContextInfo()
+	case msg.GetDocumentMessage() != nil:
+		return msg.GetDocumentMessage().GetContextInfo()
+	case msg.GetAudioMessage() != nil:
+		return msg.GetAudioMessage().GetContextInfo()
+	case msg.GetContactMessage() != nil:
+		return msg.GetContactMessage().GetContextInfo()
+	case msg.GetContactsArrayMessage() != nil:
+		return msg.GetContactsArrayMessage().GetContextInfo()
+	case msg.GetStickerMessage() != nil:
+		return msg.GetStickerMessage().GetContextInfo()
+	}
+	return nil
+}
+
 func extractQuotedMessageInfo(msg *waProto.Message) (quotedMessageID, quotedSender, quotedContent string) {
 	msg = unwrapMessageContent(msg)
 	if msg == nil {
 		return "", "", ""
 	}
-	var ctx *waProto.ContextInfo
-	switch {
-	case msg.GetExtendedTextMessage() != nil:
-		ctx = msg.GetExtendedTextMessage().GetContextInfo()
-	case msg.GetImageMessage() != nil:
-		ctx = msg.GetImageMessage().GetContextInfo()
-	case msg.GetVideoMessage() != nil:
-		ctx = msg.GetVideoMessage().GetContextInfo()
-	case msg.GetDocumentMessage() != nil:
-		ctx = msg.GetDocumentMessage().GetContextInfo()
-	case msg.GetAudioMessage() != nil:
-		ctx = msg.GetAudioMessage().GetContextInfo()
-	case msg.GetContactMessage() != nil:
-		ctx = msg.GetContactMessage().GetContextInfo()
-	case msg.GetContactsArrayMessage() != nil:
-		ctx = msg.GetContactsArrayMessage().GetContextInfo()
-	case msg.GetStickerMessage() != nil:
-		ctx = msg.GetStickerMessage().GetContextInfo()
-	}
+	ctx := contextInfoOf(msg)
 	if ctx == nil || ctx.GetStanzaID() == "" {
 		return "", "", ""
 	}
@@ -370,23 +374,7 @@ func extractMentionedJIDs(msg *waProto.Message) []string {
 	if msg == nil {
 		return nil
 	}
-	var ctx *waProto.ContextInfo
-	switch {
-	case msg.GetExtendedTextMessage() != nil:
-		ctx = msg.GetExtendedTextMessage().GetContextInfo()
-	case msg.GetImageMessage() != nil:
-		ctx = msg.GetImageMessage().GetContextInfo()
-	case msg.GetVideoMessage() != nil:
-		ctx = msg.GetVideoMessage().GetContextInfo()
-	case msg.GetDocumentMessage() != nil:
-		ctx = msg.GetDocumentMessage().GetContextInfo()
-	case msg.GetAudioMessage() != nil:
-		ctx = msg.GetAudioMessage().GetContextInfo()
-	case msg.GetContactMessage() != nil:
-		ctx = msg.GetContactMessage().GetContextInfo()
-	case msg.GetContactsArrayMessage() != nil:
-		ctx = msg.GetContactsArrayMessage().GetContextInfo()
-	}
+	ctx := contextInfoOf(msg)
 	if ctx == nil {
 		return nil
 	}

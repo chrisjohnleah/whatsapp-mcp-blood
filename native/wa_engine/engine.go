@@ -558,6 +558,7 @@ func (e *Engine) handleEvent(client *whatsmeow.Client, evt any) {
 				exp = v.Ephemeral.DisappearingTimer
 			}
 			ev["ephemeral_expiration"] = exp
+			ev["ephemeral_setting_timestamp"] = v.Timestamp.Unix()
 		}
 		if len(v.Join) > 0 {
 			ev["participants_added"] = jidsToStrings(v.Join)
@@ -670,6 +671,12 @@ func (e *Engine) emitMessageEvent(client *whatsmeow.Client, msg *events.Message)
 			ev["reaction_target_id"] = key.GetID()
 		}
 	}
+	// The chat's disappearing-message timer. A message carrying one tells us of a timer set
+	// before we were here; a change to it arrives on its own.
+	if ctx := contextInfoOf(raw); ctx.GetEphemeralSettingTimestamp() != 0 {
+		ev["ephemeral_expiration"] = ctx.GetExpiration()
+		ev["ephemeral_setting_timestamp"] = ctx.GetEphemeralSettingTimestamp()
+	}
 	if pm := raw.GetProtocolMessage(); pm != nil {
 		switch pm.GetType() {
 		case waProto.ProtocolMessage_REVOKE:
@@ -684,9 +691,8 @@ func (e *Engine) emitMessageEvent(client *whatsmeow.Client, msg *events.Message)
 			}
 			ev["edit_text"] = extractTextContent(pm.GetEditedMessage())
 		case waProto.ProtocolMessage_EPHEMERAL_SETTING:
-			if em := pm.GetEphemeralExpiration(); em > 0 {
-				ev["ephemeral_expiration"] = em
-			}
+			ev["ephemeral_expiration"] = pm.GetEphemeralExpiration() // 0 switches it off
+			ev["ephemeral_setting_timestamp"] = cmp.Or(pm.GetEphemeralSettingTimestamp(), ts.Unix())
 		}
 	}
 
