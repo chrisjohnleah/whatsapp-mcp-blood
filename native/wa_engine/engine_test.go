@@ -1,6 +1,9 @@
 package main
 
 import (
+	"go.mau.fi/whatsmeow/proto/waWeb"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"errors"
 	"crypto/sha256"
 	"bytes"
 	"context"
@@ -530,6 +533,29 @@ func TestContactCardsKeepTheirNumbersAndWhatTheyReplyTo(t *testing.T) {
 	} {
 		if id, _, text := extractQuotedMessageInfo(m); id != "ORIG" || text != "quoted" || len(extractMentionedJIDs(m)) != 1 {
 			t.Errorf("a reply made with a card lost its context: %q %q", id, text)
+		}
+	}
+}
+
+func TestHistoryKeepsTheGroupAuthorAndWhatWasRead(t *testing.T) {
+	client := whatsmeow.NewClient(&store.Device{}, waLog.Noop)
+	eng := &Engine{events: newEventQueue(8), origTS: map[string]time.Time{}}
+	eng.groupSubject = func(*whatsmeow.Client, types.JID) (string, error) { return "", errors.New("offline") }
+	group := "120363000000000001@g.us"
+	eng.emitHistorySyncEvent(client, &events.HistorySync{Data: &waHistorySync.HistorySync{Conversations: []*waHistorySync.Conversation{{
+		ID:          proto.String(group),
+		UnreadCount: proto.Uint32(0),
+		Messages: []*waHistorySync.HistorySyncMsg{{Message: &waWeb.WebMessageInfo{
+			Key:              &waCommon.MessageKey{ID: proto.String("H1"), RemoteJID: proto.String(group)},
+			Participant:      proto.String("440000000001@s.whatsapp.net"),
+			MessageTimestamp: proto.Uint64(1766570400),
+			Message:          &waE2E.Message{Conversation: proto.String("x")},
+		}}},
+	}}}})
+	raw, _ := eng.events.Poll(0)
+	for _, want := range []string{`"sender":"440000000001"`, `"read_up_to":"2025-12-24T10:00:00Z"`} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("missing %s in %s", want, raw)
 		}
 	}
 }

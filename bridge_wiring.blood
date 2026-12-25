@@ -879,6 +879,11 @@ priv fn apply_history_sync(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs 
                         ""
                     }
                     s.store_chat(jid, kept, "")?
+                    // Set by the engine when WhatsApp reports nothing unread.
+                    let read_up_to = ch.str_or("read_up_to", "") catch { std.json.Bad { .. } => "" }
+                    if !read_up_to.is_empty() {
+                        s.update_chat_last_read(jid, read_up_to)?
+                    }
                 }
             }
         }

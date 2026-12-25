@@ -709,6 +709,7 @@ func (e *Engine) emitHistorySyncEvent(client *whatsmeow.Client, hs *events.Histo
 			chatEntry["marked_as_unread"] = conv.GetMarkedAsUnread()
 		}
 		chats = append(chats, chatEntry)
+		var newest int64
 
 		for _, m := range conv.Messages {
 			if m == nil || m.Message == nil {
@@ -726,9 +727,15 @@ func (e *Engine) emitHistorySyncEvent(client *whatsmeow.Client, hs *events.Histo
 			if key != nil {
 				msgID = key.GetID()
 				fromMe = key.GetFromMe()
+				// A group's author is on the message itself; the key's field is an old fallback.
+				// In a one-to-one chat the sender is the chat.
+				p := ""
+				if jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer && jid.Server != types.NewsletterServer {
+					p = cmp.Or(m.Message.GetParticipant(), key.GetParticipant())
+				}
 				if fromMe && client.Store != nil && client.Store.ID != nil {
 					sender = client.Store.ID.User
-				} else if p := key.GetParticipant(); p != "" {
+				} else if p != "" {
 					if pj, err := types.ParseJID(p); err == nil {
 						sender = resolveUserJID(client, pj, types.EmptyJID).User
 					}
@@ -739,6 +746,7 @@ func (e *Engine) emitHistorySyncEvent(client *whatsmeow.Client, hs *events.Histo
 			if content == "" && mediaType == "" {
 				continue
 			}
+			newest = max(newest, tsSec)
 			entry := map[string]any{
 				"id":         msgID,
 				"chat_jid":   chatJID,
@@ -757,6 +765,10 @@ func (e *Engine) emitHistorySyncEvent(client *whatsmeow.Client, hs *events.Histo
 				entry["file_length"] = fileLength
 			}
 			msgs = append(msgs, entry)
+		}
+		// Only when WhatsApp says so: a partial sync leaves the count out, which reads as zero.
+		if newest > 0 && conv.UnreadCount != nil && conv.GetUnreadCount() == 0 && !conv.GetMarkedAsUnread() {
+			chatEntry["read_up_to"] = time.Unix(newest, 0).UTC().Format(time.RFC3339)
 		}
 	}
 	e.events.Push(marshalJSON(map[string]any{
