@@ -411,6 +411,31 @@ priv fn http_bridge_request(
     try http.Client.execute(authed)
 }
 
+/// False only when the request cannot have got to the bridge.
+priv fn may_have_reached_bridge(e: http.ClientError) -> bool {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } | .Dns { .. } | .Tls { .. } | .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure => false,
+            .Timeout { phase } => match phase {
+                .Connect => false,
+                _ => true,
+            },
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+/// The wording callers already look for before they send anything a second time.
+priv fn delivery_unknown(why: str) -> EngineResponse {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("success", false)
+    w.field_str("message", "Delivery unknown: the bridge stopped answering, so the message may have been sent. Check the chat before sending it again ($why)")
+    w.end_object()
+    EngineResponse { ok: false, body: w.finish() }
+}
+
 /// `EngineBackend` layer forwarding actions to a running bridge over localhost HTTP.
 pub layer HttpBridgeEngine(
     api_url: str,
@@ -455,7 +480,11 @@ pub layer HttpBridgeEngine(
                     EngineResponse.error("bridge returned HTTP ${resp.status}")
                 }
             },
-            .Err(e) => EngineResponse.error("bridge request failed: ${e.describe()}"),
+            .Err(e) => if action == "send" && may_have_reached_bridge(e) {
+                delivery_unknown(e.describe())
+            } else {
+                EngineResponse.error("bridge request failed: ${e.describe()}")
+            },
         }
     }
 

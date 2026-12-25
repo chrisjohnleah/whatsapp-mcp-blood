@@ -198,3 +198,24 @@ test "a sent message is saved as ours, with its quote and media" {
         release_store(move store)
     }
 }
+
+test "a send the bridge dies under is delivery unknown, one it never got is a plain failure" {
+    provide { std.sys.Stdio.Capture(), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { HttpBridgeEngine("http://127.0.0.1:1/api", "") } {
+            // An unmatched request fails in transit, as when the bridge is killed mid-send.
+            let resp = EngineBackend.call("send", "{}")
+            assert !resp.ok
+            assert resp.body.contains("Delivery unknown")
+            // Edits can safely be repeated, so they keep the plain error.
+            assert !EngineBackend.call("edit", "{}").body.contains("Delivery unknown")
+        }
+    }
+    let refused = http.StubRoute.err(.Post, http.StubMatch.Any, http.RequestError.Connect { detail: "refused" })
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(move refused)) } {
+        provide { HttpBridgeEngine("http://127.0.0.1:1/api", "") } {
+            let resp = EngineBackend.call("send", "{}")
+            assert resp.body.contains("bridge request failed")
+            assert !resp.body.contains("Delivery unknown")
+        }
+    }
+}
