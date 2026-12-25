@@ -88,6 +88,11 @@ pub fn release_store(move s: std.sync.Shared<std.sync.Mutex<Store>>) needs { std
 /// other off it, so a second one must stop here, before it touches the store or connects. The
 /// same file and `flock` as the Go bridge, so the two also keep each other out.
 priv fn under_bridge_lock(cfg: Config, f: || -> u8 from { f }) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    // Before anything here is opened or made.
+    if database_left_its_wal(cfg.db_path) {
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: not starting: ${cfg.db_path} is missing but ${cfg.db_path}-wal still holds data. Put the database back. To start empty instead, move the -wal and -shm files elsewhere first.")
+        return 1u8
+    }
     let dir = store_dir_for_db(cfg.whatsmeow_db_path)
     let lock = "${dir}/.bridge.lock"
     // Already there, usually. If it truly cannot be made, the lock fails and says why.

@@ -1034,40 +1034,16 @@ pub layer KeepShm: std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
-/// SQLite's dead-man switch: every connection using a -shm holds a lock on this byte.
-const SHM_DMS_BYTE: u64 = 128
-
-priv fn move_aside(path: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    if !(std.sys.Fs.exists(path) ?? false) {
-        return
+/// True only when the database is known to be gone while its -wal still holds data: rows
+/// that are lost if anything is made or moved in its place. A file system error is not "gone".
+pub fn database_left_its_wal(db_path: str) -> bool needs { std.sys.Fs } {
+    match move (try std.sys.Fs.exists(db_path)) {
+        .Ok(false) => match move (try std.sys.Fs.stat("$db_path-wal")) {
+            .Ok(wal) => wal.len > 0,
+            .Err(_) => false,
+        },
+        _ => false,
     }
-    let aside = "$path.orphan-${std.time.wall_ns()}"
-    if (try std.sys.Fs.rename(path, aside)) is .Ok(()) {
-        std.sys.Stdio.eprintln("whatsapp-mcp-blood: the database is gone, moved its leftover to $aside")
-    }
-}
-
-/// A deleted messages.db leaves its -wal and (see KeepShm) its -shm, and bsqlite
-/// then refuses to make a new database, every time. Moves both aside, only while
-/// the database is missing and no process holds the index. Call with the bridge lock held.
-pub fn set_aside_orphans(db_path: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    if std.sys.Fs.exists(db_path) ?? true {
-        return
-    }
-    let shm = "$db_path-shm"
-    if !(std.sys.Fs.exists(shm) ?? true) {
-        move_aside("$db_path-wal")
-        return
-    }
-    let .Ok(fd) = move (try std.sys.Fs.open(shm, .ReadWrite)) else { return }
-    // Held until both are moved; closing releases it.
-    defer std.sys.Fs.close_quiet(move fd)
-    if (try std.sys.Fs.lock(fd, .RangeExclusive { start: SHM_DMS_BYTE, len: 1 })) is .Err(_) {
-        std.sys.Stdio.eprintln("whatsapp-mcp-blood: $db_path is gone but a process still has it open; stop that process")
-        return
-    }
-    move_aside("$db_path-wal")
-    move_aside(shm)
 }
 
 priv fn open_connection(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {

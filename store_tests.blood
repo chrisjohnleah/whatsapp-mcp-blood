@@ -615,26 +615,35 @@ test "a leftover, half-written or empty -shm is rebuilt" {
     }
 }
 
-test "a deleted database does not stop the next start" {
+/// A file system that cannot say whether messages.db is there.
+layer CannotTell: std.sys.Fs needs { std.sys.Fs } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        if path.ends_with("messages.db") {
+            let _ = std.sys.Fs.stat("$path/not-a-folder")?
+        }
+        std.sys.Fs.exists(path)?
+    }
+    ..
+}
+
+test "only a database known to be gone, with a -wal holding data, stops a start" {
     provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("wa-shm-")?
+        let tmp = std.r#test.TempDir.with_prefix("wa-gone-")?
         defer { let _ = try std.r#test.TempDir.close(move tmp) }
         let db = std.path.join(tmp.path(), "messages.db")
-        provide { KeepShm } {
-            t_seed(db)?
-            std.sys.Fs.remove(db)?
-            assert(std.sys.Fs.exists("$db-shm")?)
-            assert(t_open_and_read(db, false) != "ok") // stuck without the move
+        assert(!database_left_its_wal(db)) // a first start: neither file
 
-            let st = open_store_waiting(db, "")?
-            st.close()
-            assert(std.sys.Fs.exists(db)?)
-            assert(t_open_and_read(db, false) == "chats: 0")
-
-            // While the database is there, nothing is moved.
-            set_aside_orphans(db)
-            assert(std.sys.Fs.exists("$db-wal")? && std.sys.Fs.exists("$db-shm")?)
+        std.sys.Fs.write("$db-wal", std.bytes.of_str(""))?
+        assert(!database_left_its_wal(db))
+        std.sys.Fs.write("$db-wal", std.bytes.of_str("rows"))?
+        assert(database_left_its_wal(db))
+        provide { CannotTell } {
+            assert((try std.sys.Fs.exists(db)) is .Err(_))
+            assert(!database_left_its_wal(db))
         }
+
+        std.sys.Fs.write(db, std.bytes.of_str(""))?
+        assert(!database_left_its_wal(db))
     }
 }
 

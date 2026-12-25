@@ -179,7 +179,6 @@ pub fn has_failed_file(db_path: str) -> bool needs { std.sys.Fs } {
 
 /// `open_and_migrate`, waiting out another process's lock instead of failing start-up.
 pub fn open_store_waiting(db_path: str, whatsmeow_db_path: str) -> Store needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { StoreError } {
-    set_aside_orphans(db_path)
     let deadline = std.perf.now_ns() + OPEN_WAIT_NS
     loop {
         match move (try open_and_migrate(db_path, whatsmeow_db_path)) {

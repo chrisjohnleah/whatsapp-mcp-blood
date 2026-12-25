@@ -45,6 +45,18 @@ time.sleep(float(sys.argv[2]))
 db.execute("COMMIT")
 """
 
+ONLY_IN_WAL = """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("PRAGMA wal_autocheckpoint=0")
+db.execute("BEGIN")
+db.execute("INSERT OR IGNORE INTO chats (jid) VALUES (?)", (sys.argv[2],))
+db.executemany("INSERT INTO messages (id, chat_jid, content) VALUES (?, ?, 'kept')",
+               [(f"W{i}", sys.argv[2]) for i in range(3031)])
+db.execute("COMMIT")
+os._exit(0)
+"""
+
 
 def free_port():
     with socket.socket() as s:
@@ -661,7 +673,7 @@ class Stopping(Base):
 
 
 class Index(Base):
-    """messages.db-shm is never deleted (KeepShm), and a deleted database still starts."""
+    """messages.db-shm is never deleted (KeepShm), and a missing database is left alone."""
 
     def clean_stop(self):
         self.proc.send_signal(signal.SIGTERM)
@@ -674,21 +686,36 @@ class Index(Base):
         self.assertTrue(os.path.exists(self.db + "-shm"), self.logs())
         self.start()
 
-    def test_a_deleted_database_is_replaced_only_once_nobody_holds_it(self):
+    def test_a_database_moved_away_and_back_keeps_every_row(self):
         self.start()
         self.clean_stop()
-        holder = sqlite3.connect(self.db)
-        self.addCleanup(holder.close)
-        holder.execute("SELECT count(*) FROM messages").fetchone()
-        os.remove(self.db)
-        self.start(wait=False)
-        self.assertNotEqual(self.proc.wait(90), 0)  # after the usual minute of retries
-        self.assertIn("a process still has it open", self.logs())
-        self.assertTrue(os.path.exists(self.db + "-shm"))
-        self.assertFalse(os.path.exists(self.db))
-        holder.close()
+        # Rows that are only in the -wal: written, then gone without a checkpoint.
+        subprocess.run([sys.executable, "-c", ONLY_IN_WAL, self.db, CHAT], check=True)
+        store = os.path.dirname(self.db)
+        away = os.path.join(self.tmp, "messages.db.away")
+        os.rename(self.db, away)
+
+        def snapshot():
+            found = {}
+            for name in os.listdir(store):
+                with open(os.path.join(store, name), "rb") as f:
+                    found[name] = f.read()
+            return found
+
+        before = snapshot()
+        self.assertGreater(len(before["messages.db-wal"]), 0)
+        for command in ("bridge", "serve"):
+            run = subprocess.run([BIN, command, "--offline"], cwd=self.tmp, env=self.env, timeout=30,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 1, run.stderr)
+            self.assertIn("is missing but", run.stderr)
+            self.assertTrue(snapshot() == before, "something in the store changed")
+
+        os.rename(away, self.db)
         self.start()
-        self.assertTrue(os.path.exists(self.db))
+        self.clean_stop()
+        with contextlib.closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone()[0], 3031)
 
 
 class Build(unittest.TestCase):
