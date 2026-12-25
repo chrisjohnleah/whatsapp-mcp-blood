@@ -15,6 +15,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -587,6 +588,28 @@ func (e *Engine) emitMessageEvent(client *whatsmeow.Client, msg *events.Message)
 				ev["ephemeral_expiration"] = em
 			}
 		}
+	}
+
+	// Current phone clients send an edit as a SecretEncryptedMessage, encrypted with the
+	// original message's secret. Nothing else of that type is a message of its own.
+	if enc := msg.Message.GetSecretEncryptedMessage(); enc != nil {
+		if enc.GetSecretEncType() != waE2E.SecretEncryptedMessage_MESSAGE_EDIT {
+			return
+		}
+		targetID := enc.GetTargetMessageKey().GetID()
+		edited, err := client.DecryptSecretEncryptedMessage(context.Background(), msg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "wa_engine: cannot decrypt the edit of message %s: %v\n", targetID, err)
+			return
+		}
+		if p := edited.GetProtocolMessage(); p.GetType() == waE2E.ProtocolMessage_MESSAGE_EDIT {
+			edited = p.GetEditedMessage()
+		}
+		ev["is_edit"] = true
+		ev["edit_target_id"] = targetID
+		ev["edit_text"] = extractTextContent(edited)
+		e.events.Push(marshalJSON(ev))
+		return
 	}
 
 	mediaType, filename, rawURL, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(raw, ts, msg.Info.ID)

@@ -770,7 +770,8 @@ priv fn apply_message(mut s: Store, c: std.json.Cursor) needs { std.sys.Fs } fai
     if is_edit {
         let target_id = c.str_or("edit_target_id", "") catch { std.json.Bad { .. } => "" }
         let edit_text = c.str_or("edit_text", "") catch { std.json.Bad { .. } => "" }
-        if !target_id.is_empty() {
+        // As Go: an edit with no new text never blanks the message.
+        if !target_id.is_empty() && !edit_text.is_empty() {
             let _ = s.update_message_edit(target_id, chat_jid, edit_text, ts, is_from_me, sender)?
         }
         return

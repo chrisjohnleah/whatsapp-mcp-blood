@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,7 +13,15 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	"go.mau.fi/whatsmeow/util/gcmutil"
+	"go.mau.fi/whatsmeow/util/hkdfutil"
+	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestInitStatusUnknownActionAndStop(t *testing.T) {
@@ -291,5 +301,69 @@ func TestSendFailureSaysWhenDeliveryIsUnknown(t *testing.T) {
 		if got := sendFailureMessage(err); !strings.HasPrefix(got, "Error sending message") {
 			t.Errorf("%v: %q", err, got)
 		}
+	}
+}
+
+// oneSecret is the message secret of a single original message.
+type oneSecret struct {
+	store.MsgSecretStore
+	secret []byte
+	sender types.JID
+}
+
+func (o oneSecret) GetMessageSecret(context.Context, types.JID, types.JID, types.MessageID) ([]byte, types.JID, error) {
+	return o.secret, o.sender, nil
+}
+
+func TestEncryptedEditBecomesAnEditEvent(t *testing.T) {
+	group := types.NewJID("120363000000000001", types.GroupServer)
+	sender := types.NewJID("440000000001", types.DefaultUserServer)
+	secret := bytes.Repeat([]byte{7}, 32)
+	plain, err := proto.Marshal(&waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+		Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+		EditedMessage: &waE2E.Message{Conversation: proto.String("the new wording")},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// WhatsApp's derivation: original id, original sender, editor, use case.
+	key := hkdfutil.SHA256(secret, nil, []byte("ORIG"+sender.String()+sender.String()+"Message Edit"), 32)
+	iv := bytes.Repeat([]byte{1}, 12)
+	sealed, err := gcmutil.Encrypt(key, iv, plain, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := whatsmeow.NewClient(&store.Device{MsgSecrets: oneSecret{secret: secret, sender: sender}}, waLog.Noop)
+	eng := &Engine{events: newEventQueue(4), origTS: map[string]time.Time{}}
+	edit := func(kind waE2E.SecretEncryptedMessage_SecretEncType, payload []byte) *events.Message {
+		return &events.Message{
+			Info: types.MessageInfo{ID: "E1", MessageSource: types.MessageSource{Chat: group, Sender: sender, IsGroup: true}},
+			Message: &waE2E.Message{SecretEncryptedMessage: &waE2E.SecretEncryptedMessage{
+				SecretEncType:    kind.Enum(),
+				TargetMessageKey: &waCommon.MessageKey{ID: proto.String("ORIG"), RemoteJID: proto.String(group.String()), Participant: proto.String(sender.String())},
+				EncIV:            iv,
+				EncPayload:       payload,
+			}},
+		}
+	}
+
+	eng.emitMessageEvent(client, edit(waE2E.SecretEncryptedMessage_MESSAGE_EDIT, sealed))
+	raw, ok := eng.events.Poll(0)
+	if !ok {
+		t.Fatal("no event for an encrypted edit")
+	}
+	var ev map[string]any
+	if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+		t.Fatal(err)
+	}
+	if ev["is_edit"] != true || ev["edit_target_id"] != "ORIG" || ev["edit_text"] != "the new wording" {
+		t.Fatalf("not reported as an edit: %v", ev)
+	}
+
+	// One that will not decrypt, and other secret types, are not messages: nothing is stored.
+	eng.emitMessageEvent(client, edit(waE2E.SecretEncryptedMessage_MESSAGE_EDIT, []byte("rubbish-rubbish-rubbish")))
+	eng.emitMessageEvent(client, edit(waE2E.SecretEncryptedMessage_EVENT_EDIT, sealed))
+	if raw, ok := eng.events.Poll(0); ok {
+		t.Fatalf("unexpected event: %s", raw)
 	}
 }
