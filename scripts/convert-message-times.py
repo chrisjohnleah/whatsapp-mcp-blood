@@ -54,6 +54,12 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             args.error("a bridge is running on this store: stop it, or pass --running for the second pass")
+    cursors = []
+    for path in opts.cursor:  # read them all first: a wrong path must not leave the database half the job
+        try:
+            cursors.append((path, path.read_text()))
+        except OSError as error:
+            args.error(f"cannot read --cursor {path}: {error.strerror}; nothing changed")
     mode = "rw" if opts.apply else "ro"
     db = sqlite3.connect(f"{opts.messages.resolve().as_uri()}?mode={mode}", uri=True, timeout=30)
     with db:  # one transaction
@@ -68,8 +74,8 @@ def main():
                     db.executemany(f"UPDATE {table} SET {column} = ? WHERE rowid = ?", changes)
                 print(f"{table}.{column}: {len(changes)}")
     db.close()
-    for path in opts.cursor:
-        time, sep, rest = path.read_text().rstrip("\n").partition("|")
+    for path, text in cursors:
+        time, sep, rest = text.rstrip("\n").partition("|")
         new = old_form(time)
         if new and opts.apply:
             path.write_text(f"{new}{sep}{rest}\n")
