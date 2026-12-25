@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"rsc.io/qr"
 	"strings"
 	"syscall"
 	"testing"
@@ -617,5 +618,32 @@ func TestPresenceCanBeSwitchedOff(t *testing.T) {
 	}
 	if attempted("false") || attempted("0") {
 		t.Fatal("presence was still sent")
+	}
+}
+
+func TestTheQRCodeIsDrawnForATerminal(t *testing.T) {
+	q, err := qr.Encode("2@not-a-real-pairing-code", qr.L)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	drawQR(&out, q)
+	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	if len(lines) != (q.Size+5)/2 {
+		t.Fatalf("%d lines for %d modules", len(lines), q.Size)
+	}
+	// Read the drawing back: every module must be where the code has it.
+	shades := map[rune][2]bool{'█': {false, false}, '▀': {false, true}, '▄': {true, false}, ' ': {true, true}}
+	for i, line := range lines {
+		cells := []rune(line)
+		for x := 0; x < q.Size; x++ {
+			got := shades[cells[x+2]]
+			for half := 0; half < 2; half++ {
+				y := i*2 - 2 + half
+				if y >= 0 && y < q.Size && got[half] != q.Black(x, y) {
+					t.Fatalf("module %d,%d drawn wrong", x, y)
+				}
+			}
+		}
 	}
 }

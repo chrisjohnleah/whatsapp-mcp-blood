@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -449,7 +450,31 @@ func (e *Engine) writeQRPNG(code string) {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(filepath.Join(e.cfg.StoreDir, "qr.png"), q.PNG(), 0o600)
+	path := filepath.Join(e.cfg.StoreDir, "qr.png")
+	_ = os.WriteFile(path, q.PNG(), 0o600)
+	// stderr, never stdout: stdout can be the MCP protocol. Drawn only for a person at a terminal.
+	if info, err := os.Stderr.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
+		drawQR(os.Stderr, q)
+	}
+	fmt.Fprintf(os.Stderr, "wa_engine: scan the QR code with WhatsApp (Linked devices) to pair; also saved as %s\n", path)
+}
+
+// drawQR draws the code in half blocks, light on a dark terminal, two rows of modules a line.
+func drawQR(w io.Writer, q *qr.Code) {
+	dark := func(x, y int) int {
+		if x >= 0 && y >= 0 && x < q.Size && y < q.Size && q.Black(x, y) {
+			return 1
+		}
+		return 0
+	}
+	blocks := [4]string{"█", "▀", "▄", " "} // by (top dark, bottom dark)
+	for y := -2; y < q.Size+2; y += 2 {
+		line := ""
+		for x := -2; x < q.Size+2; x++ {
+			line += blocks[dark(x, y)*2+dark(x, y+1)]
+		}
+		fmt.Fprintln(w, line)
+	}
 }
 
 func (e *Engine) handleEvent(client *whatsmeow.Client, evt any) {
