@@ -260,7 +260,7 @@ priv fn outgoing_text(
     recipient: str,
     text: str,
     media_path: str,
-) -> Result<str, str> needs { std.sys.Process } {
+) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
     let shaped = match run_send_hook(cfg.send_hook, tool, recipient, text, media_path) {
         .Ok(m) => m,
         .Err(reason) => return Result<str, str>.Err(reason),
@@ -489,7 +489,7 @@ priv fn change_own_message(
 }
 
 priv fn edit_message_result(args: std.json.Cursor, cfg: McpConfig) -> str
-    needs { StoreBackend, EngineBackend, std.sys.Process }
+    needs { StoreBackend, EngineBackend, std.sys.Process, std.sys.Fs }
 {
     let chat_jid = str_arg(args, "chat_jid")
     let raw_text = str_arg(args, "new_text")

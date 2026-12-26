@@ -664,3 +664,49 @@ test "an open made from a forked task keeps the index too" {
         assert(std.sys.Fs.exists("$db-shm")?)
     }
 }
+
+test "context order: nearest instant first, one instant newest text first, offsets honoured" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("wa_ctx_")?
+        defer dir.close_quiet()
+        let db_path = dir.join("messages.db")?
+        let wa_path = dir.join("whatsapp.db")?
+        let res = try {
+            setup_wa_db(wa_path)?
+            let s = open_and_migrate(db_path, wa_path)?
+            defer s.close()
+            let chat = "120363000000000001@g.us"
+            s.store_chat(chat.clone(), "Test", "2026-10-10 11:00:00+00:00")?
+            let ids = ["A", "B", "C", "T", "D"]
+            let stamps = [
+                "2026-10-10 09:00:00+00:00",
+                "2026-10-10 10:00:00+00:00",
+                "2026-10-10 11:00:00+01:00",
+                "2026-10-10 10:30:00+00:00",
+                "2026-10-10 11:00:00+00:00",
+            ]
+            for i in 0..ids.len() {
+                s.store_message(StoreMessageInput {
+                    id: ids[i].clone(),
+                    chat_jid: chat.clone(),
+                    sender: "440000000001",
+                    content: "x",
+                    timestamp: stamps[i].clone(),
+                    is_from_me: false,
+                })?
+            }
+            let .Some(ctx) = s.get_message_context("T", 2, 5)? else { assert false; return }
+            assert ctx.before.len() == 2 && ctx.before[0].id == "C" && ctx.before[1].id == "B"
+            assert ctx.after.len() == 1 && ctx.after[0].id == "D"
+            // Messages of the same instant as the target are on neither side.
+            let .Some(tied) = s.get_message_context("B", 5, 5)? else { assert false; return }
+            assert tied.before.len() == 1 && tied.before[0].id == "A"
+            assert tied.after.len() == 2 && tied.after[0].id == "T"
+            // list_messages shares one reading of the chat across its hits.
+            let listed = s.list_messages(ListMessagesParams { chat_jid: .Some(chat.clone()), limit: 2, include_context: true })?
+            // Hits D and T, each with its neighbours, none twice.
+            assert listed.len() == 3 && listed[0].id == "T" && listed[1].id == "D" && listed[2].id == "C"
+        }
+        if res is .Err(e) { dbg(e); assert false }
+    }
+}

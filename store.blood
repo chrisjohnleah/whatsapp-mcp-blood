@@ -290,6 +290,15 @@ priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
     }
 }
 
+priv fn cell_f64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<f64> {
+    let .Some(v) = rows.cell(row, col) else { return .None }
+    match v {
+        .Real(f) => .Some(f)
+        .Int(n) => .Some(n.to_f64())
+        _ => .None
+    }
+}
+
 priv fn cell_blob(rows: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> {
     let .Some(v) = rows.cell(row, col) else { return [] }
     match v {
@@ -1826,8 +1835,9 @@ pub fn Store.list_messages(mut s: Store, params: ListMessagesParams) -> Vec<Mess
     }
     let seen: Set<str> = Set.new()
     let out: Vec<Message> = []
+    let timelines: Map<str, Timeline> = Map.new()
     for hit in found {
-        if s.get_message_context(hit.id, context_count(params.context_before), context_count(params.context_after))? is .Some(ctx) {
+        if s.context_of(hit.id, context_count(params.context_before), context_count(params.context_after), mut timelines)? is .Some(ctx) {
             let MessageContext { message, before, after } = move ctx
             for m in move before {
                 push_unseen(mut out, mut seen, move m)
@@ -1853,6 +1863,16 @@ priv fn push_unseen(mut out: Vec<Message>, mut seen: Set<str>, move m: Message) 
     }
 }
 
+/// A date bound as the stored times are compared, worked out once rather than
+/// for every row. NULL, which matches nothing, when SQLite cannot read it.
+priv fn Store.utc_text(mut s: Store, bound: str) -> bsqlite.OwnedVal needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(bound)]
+    let rs = s.db.query_params("SELECT strftime('%Y-%m-%d %H:%M:%f', ?)", p.view_of()) catch {
+        e => fail db_err("list_messages", e)
+    }
+    if cell_opt_str(rs, 0, 0) is .Some(text) { bsqlite.OwnedVal.text(text) } else { bsqlite.OwnedVal.Null }
+}
+
 priv fn Store.match_messages(mut s: Store, params: ListMessagesParams) -> Vec<Message> needs { std.sys.Fs } fails { StoreError } {
     let limit = if params.limit == 0 { 50u64 } else { params.limit }
     let offset = params.page * limit
@@ -1860,12 +1880,12 @@ priv fn Store.match_messages(mut s: Store, params: ListMessagesParams) -> Vec<Me
     let sql_params: Vec<bsqlite.OwnedVal> = []
 
     if params.after is .Some(after) && !after.is_empty() {
-        where_parts.push("strftime('%Y-%m-%d %H:%M:%f', messages.timestamp) > strftime('%Y-%m-%d %H:%M:%f', ?)")
-        sql_params.push(bsqlite.OwnedVal.text(after))
+        where_parts.push("strftime('%Y-%m-%d %H:%M:%f', messages.timestamp) > ?")
+        sql_params.push(s.utc_text(after)?)
     }
     if params.before is .Some(before) && !before.is_empty() {
-        where_parts.push("strftime('%Y-%m-%d %H:%M:%f', messages.timestamp) < strftime('%Y-%m-%d %H:%M:%f', ?)")
-        sql_params.push(bsqlite.OwnedVal.text(before))
+        where_parts.push("strftime('%Y-%m-%d %H:%M:%f', messages.timestamp) < ?")
+        sql_params.push(s.utc_text(before)?)
     }
     if params.sender_phone_number is .Some(sender) && !sender.is_empty() {
         let phs: Vec<str> = []
@@ -1898,36 +1918,47 @@ priv fn Store.match_messages(mut s: Store, params: ListMessagesParams) -> Vec<Me
 
     let where_sql = if where_parts.is_empty() { "" } else { "WHERE ${std.text.join(where_parts, " AND ")}" }
     let order = if params.sort_by == "newest" { "DESC" } else { "ASC" }
-    let page_sql = if folded is .Some(_) {
-        ""
-    } else {
-        sql_params.push(bsqlite.OwnedVal.Int(limit.to_i64()))
-        sql_params.push(bsqlite.OwnedVal.Int(offset.to_i64()))
-        "LIMIT ? OFFSET ?"
-    }
     let cols = s.joined_msg_cols()
-    let rs = s.db.query_params(
-        "SELECT $cols FROM messages JOIN chats ON messages.chat_jid = chats.jid $where_sql ORDER BY julianday(messages.timestamp) $order, $ties $page_sql",
-        sql_params.view_of(),
-    ) catch {
-        e => fail db_err("list_messages", e)
-    }
-
+    let joined = "FROM messages JOIN chats ON messages.chat_jid = chats.jid"
+    let sorted = "ORDER BY julianday(messages.timestamp) $order, $ties"
     let out: Vec<Message> = []
-    let skipped: u64 = 0
-    for r in 0..rs.len() {
-        if folded is .Some(needle) {
-            if !matches_query_fast(cell_str(rs, r, 3), needle, true) {
+    if folded is .Some(needle) {
+        // Every row is a candidate: match on rowid and text alone, then read only the page.
+        let rs = s.db.query_params(
+            "SELECT messages.rowid, messages.content, messages.chat_jid $joined $where_sql $sorted",
+            sql_params.view_of(),
+        ) catch {
+            e => fail db_err("list_messages", e)
+        }
+        let skipped: u64 = 0
+        for r in 0..rs.len() {
+            if out.len() >= limit {
+                break
+            }
+            if !matches_query_fast(cell_str(rs, r, 1), needle, true) {
                 continue
             }
             if skipped < offset {
                 skipped += 1
                 continue
             }
-            if out.len() >= limit {
-                break
+            let p = rowid_in_chat(cell_i64(rs, r, 0), cell_str(rs, r, 2))
+            let row = s.db.query_params("SELECT $cols $joined WHERE messages.rowid = ? AND messages.chat_jid = ?", p.view_of()) catch {
+                e => fail db_err("list_messages", e)
+            }
+            if row.len() > 0 {
+                let raw = raw_msg_from_rowset(row, 0)
+                out.push(s.build_message_from_raw(move raw, cell_opt_str(row, 0, 12)))
             }
         }
+        return out
+    }
+    sql_params.push(bsqlite.OwnedVal.Int(limit.to_i64()))
+    sql_params.push(bsqlite.OwnedVal.Int(offset.to_i64()))
+    let rs = s.db.query_params("SELECT $cols $joined $where_sql $sorted LIMIT ? OFFSET ?", sql_params.view_of()) catch {
+        e => fail db_err("list_messages", e)
+    }
+    for r in 0..rs.len() {
         let raw = raw_msg_from_rowset(rs, r)
         out.push(s.build_message_from_raw(move raw, cell_opt_str(rs, r, 12)))
     }
@@ -2124,12 +2155,29 @@ pub fn Store.get_last_interaction(mut s: Store, jid: str) -> Option<Message> nee
         sql_params.push(bsqlite.OwnedVal.text(a))
     }
     sql_params.push(bsqlite.OwnedVal.text(jid))
-    let cols = s.joined_msg_cols()
-    let rs = s.db.query_params(
-        "SELECT $cols FROM messages JOIN chats ON messages.chat_jid = chats.jid WHERE messages.sender IN (${std.text.join(phs, ",")}) OR chats.jid = ? ORDER BY julianday(messages.timestamp) DESC, messages.rowid LIMIT 1",
+    let sent = "messages.sender IN (${std.text.join(phs, ",")})"
+    let order = "ORDER BY julianday(messages.timestamp) DESC, messages.rowid LIMIT 1"
+    // Sorting whole joined rows costs twice as much as finding the row and then reading it.
+    let top = s.db.query_params(
+        "SELECT rowid, chat_jid FROM messages WHERE $sent OR messages.chat_jid = ? $order",
         sql_params.view_of(),
     ) catch {
         e => fail db_err("get_last_interaction", e)
+    }
+    if top.len() == 0 {
+        return .None
+    }
+    let cols = s.joined_msg_cols()
+    let joined = "SELECT $cols FROM messages JOIN chats ON messages.chat_jid = chats.jid"
+    let p_top = rowid_in_chat(cell_i64(top, 0, 0), cell_str(top, 0, 1))
+    let rs = s.db.query_params("$joined WHERE messages.rowid = ? AND messages.chat_jid = ?", p_top.view_of()) catch {
+        e => fail db_err("get_last_interaction", e)
+    }
+    // A message whose chat row is missing does not count: then search the join itself.
+    if rs.len() == 0 {
+        rs = s.db.query_params("$joined WHERE $sent OR chats.jid = ? $order", sql_params.view_of()) catch {
+            e => fail db_err("get_last_interaction", e)
+        }
     }
     if rs.len() == 0 {
         return .None
@@ -2141,10 +2189,82 @@ pub fn Store.get_last_interaction(mut s: Store, jid: str) -> Option<Message> nee
 /// Python parity (`get_message_context`): the message, then up to `before` earlier
 /// ones (nearest first) and `after` later ones from its chat.
 pub fn Store.get_message_context(mut s: Store, message_id: str, before: u64, after: u64) -> Option<MessageContext> needs { std.sys.Fs } fails { StoreError } {
+    let timelines: Map<str, Timeline> = Map.new()
+    s.context_of(message_id, before, after, mut timelines)?
+}
+
+/// A chat's messages in the order context is read in: oldest first and, within one
+/// instant, newest text first. No index gives that order (stored times carry
+/// different UTC offsets), so reading it scans the whole chat: once per call.
+priv struct Timeline {
+    pub at: Vec<f64>,
+    pub rows: Vec<i64>,
+}
+
+priv fn Store.timeline(mut s: Store, chat_jid: str) -> Timeline needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(chat_jid)]
+    let rs = s.db.query_params(
+        "SELECT julianday(timestamp), rowid FROM messages WHERE chat_jid = ? AND julianday(timestamp) IS NOT NULL ORDER BY julianday(timestamp), timestamp DESC, rowid",
+        p.view_of(),
+    ) catch {
+        e => fail db_err("get_message_context side", e)
+    }
+    let out = Timeline { at: Vec.with_capacity(rs.len()), rows: Vec.with_capacity(rs.len()) }
+    for r in 0..rs.len() {
+        out.at.push(cell_f64(rs, r, 0) ?? 0.0)
+        out.rows.push(cell_i64(rs, r, 1))
+    }
+    out
+}
+
+/// How many entries are earlier than `at`, or with `or_same`, not later.
+priv fn count_before(line: [f64], at: f64, or_same: bool) -> u64 {
+    let low = 0u64
+    let high = line.len()
+    while low < high {
+        let mid = low + (high - low) / 2u64
+        if line[mid] < at || (or_same && line[mid] == at) {
+            low = mid + 1u64
+        } else {
+            high = mid
+        }
+    }
+    low
+}
+
+/// Up to `count` rows before `at`, nearest instant first, each instant kept in timeline order.
+priv fn rows_earlier(line: Timeline, at: f64, count: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let end = count_before(line.at.view_of(), at, false)
+    while end > 0u64 && out.len() < count {
+        let start = count_before(line.at.view_of(), line.at[end - 1u64], false)
+        for i in start..end {
+            if out.len() < count {
+                out.push(line.rows[i])
+            }
+        }
+        end = start
+    }
+    out
+}
+
+priv fn rows_later(line: Timeline, at: f64, count: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let from = count_before(line.at.view_of(), at, true)
+    for i in from..line.rows.len() {
+        if out.len() >= count {
+            break
+        }
+        out.push(line.rows[i])
+    }
+    out
+}
+
+priv fn Store.context_of(mut s: Store, message_id: str, before: u64, after: u64, mut timelines: Map<str, Timeline>) -> Option<MessageContext> needs { std.sys.Fs } fails { StoreError } {
     let cols = s.joined_msg_cols()
     let p_target: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(message_id)]
     let target_rs = s.db.query_params(
-        "SELECT $cols FROM messages JOIN chats ON messages.chat_jid = chats.jid WHERE messages.id = ? ORDER BY messages.chat_jid LIMIT 1",
+        "SELECT $cols, julianday(messages.timestamp) FROM messages JOIN chats ON messages.chat_jid = chats.jid WHERE messages.id = ? ORDER BY messages.chat_jid LIMIT 1",
         p_target.view_of(),
     ) catch {
         e => fail db_err("get_message_context target", e)
@@ -2155,41 +2275,44 @@ pub fn Store.get_message_context(mut s: Store, message_id: str, before: u64, aft
     let chat_name = cell_opt_str(target_rs, 0, 12)
     let raw_target = raw_msg_from_rowset(target_rs, 0)
     let chat_jid = raw_target.chat_jid.clone()
-    let at = raw_target.timestamp.clone()
     let target = s.build_message_from_raw(move raw_target, chat_name.clone())
-    let earlier = s.context_side(chat_jid, at, "<", "DESC", before, chat_name)?
-    let later = s.context_side(chat_jid, at, ">", "ASC", after, chat_name)?
+    let earlier_rows: Vec<i64> = []
+    let later_rows: Vec<i64> = []
+    // A message with no readable time has no neighbours.
+    if (before > 0u64 || after > 0u64) && cell_f64(target_rs, 0, 13) is .Some(at) {
+        if !timelines.contains(chat_jid) {
+            let line = s.timeline(chat_jid)?
+            timelines.insert(chat_jid.clone(), move line)
+        }
+        if timelines.get_view(chat_jid) is .Some(line) {
+            earlier_rows = rows_earlier(line, at, before)
+            later_rows = rows_later(line, at, after)
+        }
+    }
+    let earlier = s.messages_at(earlier_rows.view_of(), chat_jid, chat_name)?
+    let later = s.messages_at(later_rows.view_of(), chat_jid, chat_name)?
     .Some(MessageContext { message: target, before: earlier, after: later })
 }
 
-priv fn Store.context_side(
-    mut s: Store,
-    chat_jid: str,
-    at: str,
-    cmp: str,
-    order: str,
-    count: u64,
-    chat_name: Option<str>,
-) -> Vec<Message> needs { std.sys.Fs } fails { StoreError } {
-    if count == 0 {
-        return []
-    }
+/// Parameters for a row read back by number: a rowid the bridge has since given
+/// to another chat's message must not bring that message with it.
+priv fn rowid_in_chat(rowid: i64, chat_jid: str) -> Vec<bsqlite.OwnedVal> {
+    [bsqlite.OwnedVal.Int(rowid), bsqlite.OwnedVal.text(chat_jid)]
+}
+
+/// The messages at these rowids of one chat, in this order.
+priv fn Store.messages_at(mut s: Store, rowids: [i64], chat_jid: str, chat_name: Option<str>) -> Vec<Message> needs { std.sys.Fs } fails { StoreError } {
     let cols = s.msg_select_cols_no_join()
-    let p: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(chat_jid),
-        bsqlite.OwnedVal.text(at),
-        bsqlite.OwnedVal.Int(std.num.min(count, std.i64.MAX.to_u64()).to_i64()),
-    ]
-    // No JOIN here: with one, bsqlite stops using the chat index.
-    let rs = s.db.query_params(
-        "SELECT $cols FROM messages WHERE chat_jid = ? AND julianday(timestamp) $cmp julianday(?) ORDER BY julianday(timestamp) $order, timestamp DESC, rowid LIMIT ?",
-        p.view_of(),
-    ) catch {
-        e => fail db_err("get_message_context side", e)
-    }
-    let raws: Vec<RawMsg> = Vec.with_capacity(rs.len())
-    for r in 0..rs.len() {
-        raws.push(raw_msg_from_rowset(rs, r))
+    let sql = "SELECT $cols FROM messages WHERE rowid = ? AND chat_jid = ?"
+    let raws: Vec<RawMsg> = Vec.with_capacity(rowids.len())
+    for rowid in rowids {
+        let p = rowid_in_chat(rowid, chat_jid)
+        let rs = s.db.query_params(sql, p.view_of()) catch {
+            e => fail db_err("get_message_context side", e)
+        }
+        for r in 0..rs.len() {
+            raws.push(raw_msg_from_rowset(rs, r))
+        }
     }
     s.materialize_raw_messages(move raws, .Some(chat_name.clone()))
 }

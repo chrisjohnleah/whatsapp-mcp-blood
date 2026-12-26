@@ -41,8 +41,9 @@ priv fn quoted_refusal(messages_db: str, recipient: str, quoted_message_id: str)
 /// Runs the operator's outbound guard: `python3 <script> --workers-live ...`.
 /// Only exit 3 refuses. A missing, broken or slow guard must not black-hole chat.
 /// It never rewrites the message.
-priv fn guard_refusal(script: str, recipient: str, message: str) -> Option<str> needs { std.sys.Process } {
-    if script.is_empty() {
+priv fn guard_refusal(script: str, recipient: str, message: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    // Starting Python only to find no script costs as long as a real check.
+    if script.is_empty() || !is_file(script) {
         return .None
     }
     let cmd = std.sys.command("python3")
