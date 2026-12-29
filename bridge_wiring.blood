@@ -892,6 +892,170 @@ priv fn notify_message_event(
     }
 }
 
+priv fn resolve_event_timestamp(raw_ts: str, now_ns: i64) -> (str, i64) {
+    let ns = match stored_time_ns(raw_ts.trim()) {
+        .Some(parsed) => parsed,
+        .None => (now_ns / 1_000_000_000) * 1_000_000_000,
+    }
+    let iso = std.time.format_rfc3339(std.time.Timestamp { ns })
+    (iso, ns / 1_000_000_000)
+}
+
+/// Builds an opt-in `MessageWebhookPayload` for a live message event, or `None` when the
+/// event should not be forwarded (status posts, edits, revokes, reactions, empty protocol
+/// traffic, or self-sent messages when `include_self` is false).
+pub fn build_outbound_message_webhook_from_event(
+    event_json: str,
+    include_self: bool,
+    now_ns: i64,
+) -> Option<MessageWebhookPayload> needs { StoreBackend } {
+    let c = std.json.Cursor.new(std.bytes.of_str(event_json))
+    let ev_type = c.str_or("type", "") catch { std.json.Bad { .. } => "" }
+    if ev_type != "message" {
+        return Option.None
+    }
+    let chat_jid = (c.str_or("chat_jid", "") catch { std.json.Bad { .. } => "" }).trim()
+    let is_from_me = c.bool_or("is_from_me", false) catch { std.json.Bad { .. } => false }
+    let is_revoke = c.bool_or("is_revoke", false) catch { std.json.Bad { .. } => false }
+    let is_edit = c.bool_or("is_edit", false) catch { std.json.Bad { .. } => false }
+    let is_reaction = c.bool_or("is_reaction", false) catch { std.json.Bad { .. } => false }
+    if chat_jid.is_empty() || chat_jid == "status@broadcast" || is_revoke || is_edit || is_reaction {
+        return Option.None
+    }
+    if is_from_me && !include_self {
+        return Option.None
+    }
+    let text = c.str_or("content", "") catch { std.json.Bad { .. } => "" }
+    let media_type = (c.str_or("media_type", "") catch { std.json.Bad { .. } => "" }).trim()
+    if text.is_empty() && media_type.is_empty() {
+        return Option.None
+    }
+
+    let msg_id = c.str_or("id", "") catch { std.json.Bad { .. } => "" }
+    let raw_ts = c.str_or("timestamp", "") catch { std.json.Bad { .. } => "" }
+    let (timestamp, timestamp_unix) = resolve_event_timestamp(raw_ts, now_ns)
+    let push_name = (c.str_or("push_name", "") catch { std.json.Bad { .. } => "" }).trim()
+    let event_chat_name = (c.str_or("chat_name", "") catch { std.json.Bad { .. } => "" }).trim()
+
+    let chat_opt = std.json.decode<Option<Chat>>(StoreBackend.get_chat_json(chat_jid, false)) catch {
+        std.json.Bad { .. } => Option<Chat>.None,
+    }
+    let chat_name = match chat_opt {
+        .Some(ch) => match ch.name {
+            .Some(n) if !n.trim().is_empty() => n.trim(),
+            _ => "",
+        },
+        .None => "",
+    }
+    if chat_name.is_empty() {
+        if !event_chat_name.is_empty() {
+            chat_name = event_chat_name.clone()
+        } else if !is_group_jid(chat_jid) && !is_from_me && !push_name.is_empty() {
+            chat_name = push_name.clone()
+        } else {
+            chat_name = jid_user(chat_jid)
+        }
+    }
+
+    let raw_sender = (c.str_or("sender", "") catch { std.json.Bad { .. } => "" }).trim()
+    let raw_sender_jid = (c.str_or("sender_jid", "") catch { std.json.Bad { .. } => "" }).trim()
+    let lookup_id = if !raw_sender_jid.is_empty() {
+        raw_sender_jid.clone()
+    } else if !is_from_me && !is_group_jid(chat_jid) && !raw_sender.contains("@") && jid_user(chat_jid) == raw_sender {
+        chat_jid.clone()
+    } else {
+        raw_sender.clone()
+    }
+
+    let has_usable_sender = !lookup_id.is_empty()
+        && lookup_id != "me"
+        && (lookup_id.contains("@") || !extract_digits(lookup_id).is_empty())
+
+    let contact_opt: Option<Contact> = if has_usable_sender {
+        std.json.decode<Option<Contact>>(StoreBackend.get_contact_json(lookup_id)) catch {
+            std.json.Bad { .. } => Option<Contact>.None,
+        }
+    } else {
+        Option.None
+    }
+
+    let sender_jid = if !has_usable_sender {
+        ""
+    } else if contact_opt is .Some(ct) && ct.is_lid && !ct.phone_number.is_empty() {
+        "${strip_device_suffix(ct.phone_number)}@s.whatsapp.net"
+    } else if contact_opt is .Some(ct) && !ct.jid.is_empty() {
+        ct.jid.clone()
+    } else if lookup_id.contains("@") {
+        lookup_id.clone()
+    } else {
+        "$lookup_id@s.whatsapp.net"
+    }
+
+    let sender_phone = if !has_usable_sender {
+        ""
+    } else if contact_opt is .Some(ct) && !ct.phone_number.is_empty() {
+        strip_device_suffix(ct.phone_number)
+    } else if !sender_jid.is_empty() && jid_server(sender_jid) != "lid" && jid_server(sender_jid) != "g.us" {
+        strip_device_suffix(jid_user(sender_jid))
+    } else {
+        ""
+    }
+
+    let resolved_contact_name = match contact_opt {
+        .Some(ct) if ct.resolved => match ct.name {
+            .Some(n) if !n.trim().is_empty() => n.trim(),
+            _ => match ct.display_name {
+                .Some(d) if !d.trim().is_empty() => d.trim(),
+                _ => "",
+            },
+        },
+        _ => "",
+    }
+    let sender_name = if !resolved_contact_name.is_empty() {
+        resolved_contact_name
+    } else if !push_name.is_empty() {
+        push_name
+    } else if is_from_me {
+        "Me"
+    } else if !sender_phone.is_empty() {
+        sender_phone.clone()
+    } else {
+        jid_user(sender_jid)
+    }
+
+    Option.Some(build_incoming_message_webhook(
+        chat_jid,
+        chat_name,
+        sender_jid,
+        sender_phone,
+        sender_name,
+        msg_id,
+        timestamp,
+        timestamp_unix,
+        text,
+        media_type,
+        is_from_me,
+    ))
+}
+
+priv fn notify_outbound_message_webhook(
+    event_json: str,
+    cfg: MessageWebhookConfig,
+    now_ns: i64,
+) needs { StoreBackend, http.Client, std.sys.Stdio, std.sys.Clock } {
+    if !cfg.is_enabled() {
+        return
+    }
+    let .Some(payload) = build_outbound_message_webhook_from_event(event_json, cfg.include_self, now_ns) else {
+        return
+    }
+    let msg_id = payload.message_id.clone()
+    let res = dispatch_outbound_message_webhook(cfg, payload)
+    if !res.delivered {
+        std.sys.Stdio.eprintln("whatsapp-mcp-blood: outbound message webhook failed for message $msg_id after ${res.attempts} attempt(s): ${res.last_error}")
+    }
+}
+
 priv fn name_group(mut s: Store, chat_jid: str, c: std.json.Cursor) needs { std.sys.Fs } fails { StoreError } {
     let subject = c.str_or("chat_name", "") catch { std.json.Bad { .. } => "" }
     if is_group_jid(chat_jid) && !subject.is_empty() {
@@ -1256,14 +1420,25 @@ priv fn fetch_files(files: std.sync.Channel<str>) needs { EngineBackend, StoreBa
 }
 
 /// The webhook half, for an event `keep_engine_event` answered true for.
-priv fn post_engine_event(event_json: str, wh_cfg: WebhookConfig, forward_self: bool, now_ns: i64, image_path: str) needs { StoreBackend, http.Client, std.sys.Fs, std.sys.Stdio } {
+priv fn post_engine_event(event_json: str, wh_cfg: WebhookConfig, forward_self: bool, now_ns: i64, image_path: str) needs { StoreBackend, http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let c = std.json.Cursor.new(std.bytes.of_str(event_json))
     let ev_type = c.str_or("type", "") catch {
         std.json.Bad { .. } => return,
     }
     match ev_type {
-        "message" => notify_message_event(c, wh_cfg, forward_self, image_path, quoted_is_ours(event_json)),
-        "typing" => notify_typing_event(c, wh_cfg, now_ns),
+        "message" => {
+            if wh_cfg.enabled {
+                notify_message_event(c, wh_cfg, forward_self, image_path, quoted_is_ours(event_json))
+            }
+            if wh_cfg.message_webhook.is_enabled() {
+                notify_outbound_message_webhook(event_json, wh_cfg.message_webhook, now_ns)
+            }
+        },
+        "typing" => {
+            if wh_cfg.enabled {
+                notify_typing_event(c, wh_cfg, now_ns)
+            }
+        },
         _ => (),
     }
 }
@@ -1325,7 +1500,7 @@ priv fn post_webhooks(
                 let _ = files.try_send(ev.clone())
             }
         }
-        if wh_cfg.enabled {
+        if wh_cfg.any_enabled() {
             post_engine_event(ev, wh_cfg, forward_self, std.sys.Clock.wall().ns, image_path)
         }
     }
@@ -1363,7 +1538,7 @@ pub fn run_event_loop(
 ) needs { EngineBackend, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, http.Client } {
     let queued = std.sync.Channel.new<str>(WEBHOOK_QUEUE)
     let files = std.sync.Channel.new<str>(WEBHOOK_QUEUE)
-    let post = wh_cfg.enabled || auto_download
+    let post = wh_cfg.any_enabled() || auto_download
     let s_post = store.share()
     let s_files = store.share()
     scope {

@@ -25,7 +25,10 @@ priv fn usage_text() -> str {
       WHATSAPP_MCP_HOST / WHATSAPP_MCP_PORT   Where http and sse listen (127.0.0.1:8000)
       WHATSAPP_PARENT_WATCHDOG_S              How often stdio mcp checks its parent is there (30)
       WHATSAPP_MEDIA_ROOTS                    Folders the bridge accepts media from
-      WEBHOOK_URL / WEBHOOK_ENABLED           Outbound webhook delivery settings
+      WEBHOOK_URL / WEBHOOK_ENABLED           Legacy AutoHub outbound webhook settings
+      WHATSAPP_WEBHOOK_URL                    Opt-in outbound JSON webhook URL for new messages
+      WHATSAPP_WEBHOOK_SECRET                 Optional HMAC-SHA256 secret for WHATSAPP_WEBHOOK_URL
+      WHATSAPP_WEBHOOK_INCLUDE_SELF=1         Also send is_from_me messages to WHATSAPP_WEBHOOK_URL
       WA_ALLOW_OWN_MESSAGE_CHANGES=1          Enable edit_message and delete_message MCP tools
       WA_SEND_DISABLED=1                      Refuse every MCP tool that changes anything on WhatsApp
       WHATSAPP_SEND_HOOK                      Program that may block or rewrite each MCP send
@@ -156,6 +159,11 @@ priv fn run_bridge_locked(cfg: Config, offline: bool) -> u8 needs { std.sys.Host
         url: cfg.webhook_url.clone(),
         explicit_url: cfg.webhook_url_explicit,
         auth_token: token_res.token.clone(),
+        message_webhook: MessageWebhookConfig {
+            url: cfg.message_webhook_url.clone(),
+            secret: cfg.message_webhook_secret.clone(),
+            include_self: cfg.message_webhook_include_self,
+        },
     }
 
     let note = if offline { " (offline mock)" } else { "" }
@@ -346,6 +354,11 @@ priv fn run_serve_locked(cfg: Config, offline: bool) -> u8 needs { std.sys.Host,
         url: cfg.webhook_url.clone(),
         explicit_url: cfg.webhook_url_explicit,
         auth_token: token_res.token.clone(),
+        message_webhook: MessageWebhookConfig {
+            url: cfg.message_webhook_url.clone(),
+            secret: cfg.message_webhook_secret.clone(),
+            include_self: cfg.message_webhook_include_self,
+        },
     }
 
     let init_resp = native_engine_init(make_engine_init_config(cfg))

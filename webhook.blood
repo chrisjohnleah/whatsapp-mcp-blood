@@ -6,6 +6,20 @@ pub const MAX_MEDIA_BASE64_BYTES: u64 = 10_485_760u64
 /// Outbound webhook HTTP timeout in milliseconds (10 seconds, inside launchd's 20s to stop).
 pub const WEBHOOK_TIMEOUT_MS: u64 = 10_000u64
 
+/// Event name and schema version for opt-in incoming-message webhooks (`WHATSAPP_WEBHOOK_URL`).
+pub const MESSAGE_WEBHOOK_EVENT: str = "message"
+pub const MESSAGE_WEBHOOK_VERSION: u32 = 1u32
+
+/// Short HTTP timeout and bounded retry limits for `WHATSAPP_WEBHOOK_URL`.
+pub const MESSAGE_WEBHOOK_TIMEOUT_MS: u64 = 5_000u64
+pub const MESSAGE_WEBHOOK_MAX_ATTEMPTS: u64 = 3u64
+pub const MESSAGE_WEBHOOK_RETRY_BASE_MS: i64 = 250
+
+/// Headers attached to `WHATSAPP_WEBHOOK_URL` deliveries.
+pub const WEBHOOK_SIGNATURE_HEADER: str = "X-Webhook-Signature"
+pub const WEBHOOK_TIMESTAMP_HEADER: str = "X-Webhook-Timestamp"
+pub const WEBHOOK_EVENT_HEADER: str = "X-Webhook-Event"
+
 /// Webhook payload matching `whatsapp-bridge/webhook.go` `WebhookPayload`.
 @derive(std.Json, std.Eq)
 pub struct WebhookPayload {
@@ -61,6 +75,60 @@ pub struct TypingWebhookPayload {
     pub timestamp: i64 = 0,
 }
 
+/// Opt-in outbound incoming-message webhook configuration (`WHATSAPP_WEBHOOK_*`).
+/// Off by default; enabled only when `url` is non-empty.
+@derive(std.Eq)
+pub struct MessageWebhookConfig {
+    pub url: str = "",
+    pub secret: str = "",
+    pub include_self: bool = false,
+}
+
+pub fn MessageWebhookConfig.is_enabled(cfg: MessageWebhookConfig) -> bool {
+    !cfg.url.trim().is_empty()
+}
+
+pub fn MessageWebhookConfig.from_env() -> MessageWebhookConfig needs { std.sys.Env } {
+    let url = (std.sys.Env.var("WHATSAPP_WEBHOOK_URL") ?? "").trim()
+    let secret = (std.sys.Env.var("WHATSAPP_WEBHOOK_SECRET") ?? "").trim()
+    let include_self = match std.sys.Env.var("WHATSAPP_WEBHOOK_INCLUDE_SELF") {
+        .Some(v) => parse_env_bool(v, false)
+        .None => false
+    }
+    MessageWebhookConfig {
+        url,
+        secret,
+        include_self,
+    }
+}
+
+/// Outbound JSON payload posted to `WHATSAPP_WEBHOOK_URL` when a new message arrives.
+@derive(std.Json, std.Eq)
+pub struct MessageWebhookPayload {
+    pub event: str = MESSAGE_WEBHOOK_EVENT,
+    pub version: u32 = MESSAGE_WEBHOOK_VERSION,
+    pub chat_jid: str = "",
+    pub chat_name: str = "",
+    pub sender_jid: str = "",
+    pub sender_phone: str = "",
+    pub sender_name: str = "",
+    pub message_id: str = "",
+    pub timestamp: str = "",
+    pub timestamp_unix: i64 = 0,
+    pub text: str = "",
+    pub media_type: Option<str> = Option.None,
+    pub is_from_me: bool = false,
+}
+
+/// Outcome of delivering an outbound message webhook (`WHATSAPP_WEBHOOK_URL`).
+@derive(std.Eq, std.Show)
+pub struct WebhookDeliveryResult {
+    pub delivered: bool,
+    pub status: u16,
+    pub attempts: u64,
+    pub last_error: str,
+}
+
 /// Resolved webhook delivery configuration.
 @derive(std.Eq)
 pub struct WebhookConfig {
@@ -68,9 +136,14 @@ pub struct WebhookConfig {
     pub url: str = DEFAULT_WEBHOOK_URL,
     pub explicit_url: bool = false,
     pub auth_token: str = "",
+    pub message_webhook: MessageWebhookConfig = MessageWebhookConfig {},
 }
 
-/// Loads `WEBHOOK_ENABLED` and `WEBHOOK_URL` from `std.sys.Env`.
+pub fn WebhookConfig.any_enabled(cfg: WebhookConfig) -> bool {
+    cfg.enabled || cfg.message_webhook.is_enabled()
+}
+
+/// Loads `WEBHOOK_ENABLED`, `WEBHOOK_URL`, and `WHATSAPP_WEBHOOK_*` from `std.sys.Env`.
 ///
 /// Mirrors `webhook.go`: `explicit_url` is true only when `WEBHOOK_URL` is non-empty,
 /// and `X-Bridge-Token` is attached only when `explicit_url` is true.
@@ -88,6 +161,7 @@ pub fn WebhookConfig.from_env(auth_token: str) -> WebhookConfig needs { std.sys.
         url,
         explicit_url,
         auth_token: auth_token.clone(),
+        message_webhook: MessageWebhookConfig.from_env(),
     }
 }
 
@@ -299,4 +373,186 @@ pub fn dispatch_typing_webhook(cfg: WebhookConfig, payload: TypingWebhookPayload
         _ => return false,
     }
     status == 200u16
+}
+
+/// Builds a `MessageWebhookPayload` for an incoming (or opt-in self-sent) WhatsApp message.
+pub fn build_incoming_message_webhook(
+    chat_jid: str,
+    chat_name: str,
+    sender_jid: str,
+    sender_phone: str,
+    sender_name: str,
+    message_id: str,
+    timestamp: str,
+    timestamp_unix: i64,
+    text: str,
+    media_type: str,
+    is_from_me: bool,
+) -> MessageWebhookPayload {
+    let mt = media_type.trim()
+    MessageWebhookPayload {
+        event: MESSAGE_WEBHOOK_EVENT,
+        version: MESSAGE_WEBHOOK_VERSION,
+        chat_jid: chat_jid.clone(),
+        chat_name: chat_name.clone(),
+        sender_jid: sender_jid.clone(),
+        sender_phone: sender_phone.clone(),
+        sender_name: sender_name.clone(),
+        message_id: message_id.clone(),
+        timestamp: timestamp.clone(),
+        timestamp_unix,
+        text: text.clone(),
+        media_type: if mt.is_empty() { Option.None } else { Option.Some(mt) },
+        is_from_me,
+    }
+}
+
+/// Computes `sha256=<lowercase-hex>` HMAC-SHA256 over the raw UTF-8 request body.
+pub fn sign_webhook_body(secret: str, raw_body: str) -> str {
+    let mac = std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(raw_body))
+    "sha256=${std.enc.hex_32(mac)}"
+}
+
+priv fn with_header_or_keep(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest {
+    let fallback = req.clone()
+    req.with_header(name, value) catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => fallback,
+    }
+}
+
+/// Builds an outbound message webhook POST request (no redirects, no `X-Bridge-Token`).
+///
+/// Always sends `Content-Type: application/json`, `X-Webhook-Event`, and `X-Webhook-Timestamp`.
+/// Sends `X-Webhook-Signature: sha256=<hex>` over `body_json` only when `cfg.secret` is non-empty.
+pub fn build_message_webhook_request(
+    cfg: MessageWebhookConfig,
+    body_json: str,
+    event_name: str,
+    sent_unix: i64,
+) -> http.ClientRequest {
+    let (url, basic) = split_basic_auth(cfg.url.trim())
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body_json)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: MESSAGE_WEBHOOK_TIMEOUT_MS,
+            headers_ms: MESSAGE_WEBHOOK_TIMEOUT_MS,
+            total_ms: MESSAGE_WEBHOOK_TIMEOUT_MS,
+            idle_ms: MESSAGE_WEBHOOK_TIMEOUT_MS,
+        })
+    let req = with_header_or_keep(move req, WEBHOOK_EVENT_HEADER, event_name)
+    let req = with_header_or_keep(move req, WEBHOOK_TIMESTAMP_HEADER, "${sent_unix}")
+    let req = if !basic.is_empty() {
+        with_header_or_keep(move req, "Authorization", basic)
+    } else {
+        req
+    }
+    let secret = cfg.secret.trim()
+    if !secret.is_empty() {
+        let sig = sign_webhook_body(secret, body_json)
+        return with_header_or_keep(move req, WEBHOOK_SIGNATURE_HEADER, sig)
+    }
+    req
+}
+
+pub fn is_retryable_webhook_status(status: u16) -> bool {
+    status == 429u16 || (status >= 500u16 && status < 600u16)
+}
+
+priv fn is_retryable_webhook_error(err: http.ClientError) -> bool {
+    match err {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } | .Dns { .. } | .Tls { .. } | .Timeout { .. } | .Transport { .. } | .BodyRead { .. } => true,
+            .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure | .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } | .Cancelled => false,
+        },
+        .Response { status, .. } => is_retryable_webhook_status(status),
+    }
+}
+
+/// Safe error summary that never includes `cfg.secret`, request headers, or raw URL credentials/query.
+priv fn describe_webhook_error(err: http.ClientError) -> str {
+    match err {
+        .Request { kind, .. } => match kind {
+            .InvalidUrl { .. } => "invalid webhook URL",
+            .InvalidHeader { .. } => "invalid request header",
+            .Insecure => "insecure URL rejected",
+            .Downgrade { .. } => "HTTPS downgrade rejected",
+            .BadRedirect { .. } => "redirect rejected",
+            .TooManyRedirects { .. } => "too many redirects",
+            .Connect { .. } => "connection failed",
+            .Dns { .. } => "DNS lookup failed",
+            .Tls { .. } => "TLS handshake failed",
+            .Timeout { .. } => "request timed out",
+            .Cancelled => "request cancelled",
+            .Transport { .. } => "transport error",
+            .BodyRead { .. } => "response read failed",
+        },
+        .Response { status, .. } => "HTTP $status",
+    }
+}
+
+/// Encodes and POSTs a `MessageWebhookPayload` with a short timeout and bounded retry.
+///
+/// No-op (`delivered: true, attempts: 0`) when `cfg` is disabled. Retries transient
+/// transport failures, HTTP 429, and HTTP 5xx up to `MESSAGE_WEBHOOK_MAX_ATTEMPTS`.
+pub fn dispatch_outbound_message_webhook(
+    cfg: MessageWebhookConfig,
+    payload: MessageWebhookPayload,
+) -> WebhookDeliveryResult needs { http.Client, std.sys.Clock } {
+    if !cfg.is_enabled() {
+        return WebhookDeliveryResult {
+            delivered: true,
+            status: 0u16,
+            attempts: 0u64,
+            last_error: "",
+        }
+    }
+    let body = std.json.encode(payload)
+    let attempts: u64 = 0u64
+    let last_status: u16 = 0u16
+    let last_err = ""
+    let delay_ms = MESSAGE_WEBHOOK_RETRY_BASE_MS
+
+    while attempts < MESSAGE_WEBHOOK_MAX_ATTEMPTS {
+        if attempts > 0u64 {
+            std.time.sleep(std.time.millis(delay_ms))
+            delay_ms *= 2
+        }
+        attempts += 1u64
+        let sent_unix = std.sys.Clock.wall().ns / 1_000_000_000
+        let req = build_message_webhook_request(cfg, body, payload.event, sent_unix)
+        match (try http.Client.execute(req)) {
+            .Ok(resp) => {
+                last_status = resp.status
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    return WebhookDeliveryResult {
+                        delivered: true,
+                        status: resp.status,
+                        attempts,
+                        last_error: "",
+                    }
+                }
+                last_err = "HTTP ${resp.status}"
+                if !is_retryable_webhook_status(resp.status) {
+                    break
+                }
+            },
+            .Err(e) => {
+                last_status = 0u16
+                last_err = describe_webhook_error(e)
+                if !is_retryable_webhook_error(e) {
+                    break
+                }
+            },
+        }
+    }
+
+    WebhookDeliveryResult {
+        delivered: false,
+        status: last_status,
+        attempts,
+        last_error: last_err,
+    }
 }

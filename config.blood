@@ -37,6 +37,9 @@ pub struct Config {
     pub webhook_url: str,
     pub webhook_url_explicit: bool,
     pub webhook_enabled: bool,
+    pub message_webhook_url: str = "",
+    pub message_webhook_secret: str = "",
+    pub message_webhook_include_self: bool = false,
     pub auto_download_media: bool,
     pub forward_self: bool,
     /// `bridge --full-history-pair`: ask for the whole history when pairing afresh.
@@ -130,6 +133,9 @@ pub fn default_config() -> Config {
         webhook_url: DEFAULT_WEBHOOK_URL,
         webhook_url_explicit: false,
         webhook_enabled: true,
+        message_webhook_url: "",
+        message_webhook_secret: "",
+        message_webhook_include_self: false,
         auto_download_media: true,
         forward_self: true,
         allow_own_message_changes: false,
@@ -187,6 +193,21 @@ pub fn load_config() -> Config needs { std.sys.Env } {
         .None => true
     }
 
+    let message_webhook_url = match std.sys.Env.var("WHATSAPP_WEBHOOK_URL") {
+        .Some(v) => v.trim()
+        .None => ""
+    }
+
+    let message_webhook_secret = match std.sys.Env.var("WHATSAPP_WEBHOOK_SECRET") {
+        .Some(v) => v.trim()
+        .None => ""
+    }
+
+    let message_webhook_include_self = match std.sys.Env.var("WHATSAPP_WEBHOOK_INCLUDE_SELF") {
+        .Some(v) => parse_env_bool(v, false)
+        .None => false
+    }
+
     let auto_download_media = match std.sys.Env.var("WHATSAPP_AUTO_DOWNLOAD_MEDIA") {
         .Some(v) => parse_env_bool(v, true)
         .None => true
@@ -220,6 +241,9 @@ pub fn load_config() -> Config needs { std.sys.Env } {
         webhook_url,
         webhook_url_explicit,
         webhook_enabled,
+        message_webhook_url,
+        message_webhook_secret,
+        message_webhook_include_self,
         auto_download_media,
         forward_self,
         allow_own_message_changes,
