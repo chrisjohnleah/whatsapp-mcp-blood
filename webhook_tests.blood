@@ -1,0 +1,529 @@
+namespace whatsapp_mcp_blood
+
+priv fn client_body_text(b: http.ClientBody) -> str {
+    match b {
+        .Empty => "",
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_slice(data.view_of()) catch { std.Malformed { .. } => "" },
+    }
+}
+
+priv struct SeqClientState {
+    pub statuses: Vec<u16>,
+    pub calls: Vec<http.ClientRequest> = [],
+}
+
+priv layer SequenceClient(
+    state: std.sync.Shared<std.sync.Mutex<SeqClientState>>,
+): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let status = state.with_mutex { mut s =>
+            let idx = s.calls.len()
+            s.calls.push(req.clone())
+            if idx < s.statuses.len() { s.statuses[idx] } else { 200u16 }
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Post, http.StubMatch.Any, status, ""))
+        http.Client.open(req)?
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+test "outbound_webhook: disabled by default and env config loading" {
+    let def = default_config()
+    assert def.message_webhook_url == ""
+    assert def.message_webhook_secret == ""
+    assert !def.message_webhook_include_self
+
+    provide { std.sys.Env.Test } {
+        let cfg = load_config()
+        assert cfg.message_webhook_url == ""
+        assert cfg.message_webhook_secret == ""
+        assert !cfg.message_webhook_include_self
+
+        let mw = MessageWebhookConfig.from_env()
+        assert !mw.is_enabled()
+
+        let wh = WebhookConfig.from_env("tok")
+        assert !wh.message_webhook.is_enabled()
+
+        std.sys.Env.Test.set("WHATSAPP_WEBHOOK_URL", "   ")
+        assert !MessageWebhookConfig.from_env().is_enabled()
+
+        std.sys.Env.Test.set("WHATSAPP_WEBHOOK_URL", "  https://hooks.example.com/wa  ")
+        std.sys.Env.Test.set("WHATSAPP_WEBHOOK_SECRET", "  whsec_abc123  ")
+        std.sys.Env.Test.set("WHATSAPP_WEBHOOK_INCLUDE_SELF", "true")
+        let loaded = load_config()
+        assert loaded.message_webhook_url == "https://hooks.example.com/wa"
+        assert loaded.message_webhook_secret == "whsec_abc123"
+        assert loaded.message_webhook_include_self
+
+        let mw2 = MessageWebhookConfig.from_env()
+        assert mw2.is_enabled()
+        assert mw2.url == "https://hooks.example.com/wa"
+        assert mw2.secret == "whsec_abc123"
+        assert mw2.include_self
+    }
+
+    // Disabled config makes zero HTTP requests.
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let payload = build_incoming_message_webhook(
+            "447700900111@s.whatsapp.net",
+            "Alice",
+            "447700900111@s.whatsapp.net",
+            "447700900111",
+            "Alice",
+            "M_OFF",
+            "2026-12-24T10:00:00Z",
+            1798106400,
+            "ignored",
+            "",
+            false,
+        )
+        let res = dispatch_outbound_message_webhook(MessageWebhookConfig {}, payload)
+        assert res.delivered
+        assert res.attempts == 0u64
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+
+    // End-to-end ingestion with disabled outbound webhook sends nothing and still persists the row.
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Fixed } {
+        let dir = std.test.TempDir.with_prefix("wa_wh_off_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let store = std.sync.Shared.new_mutex(move st)
+        defer release_store(move store)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        defer std.sync.Shared.release_mutex(move typing)
+
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            ingest_engine_event(
+                r#"{"type":"message","id":"M_SAVED","chat_jid":"447700900111@s.whatsapp.net","sender":"447700900111","push_name":"Alice","content":"Hello","timestamp":"2026-12-24T10:00:00Z","is_from_me":false}"#,
+                store,
+                typing,
+                WebhookConfig { enabled: false },
+                true,
+                1_798_106_400_000_000_000,
+            )
+            assert http.ClientStubCtrl.request_count() == 0u64
+        }
+
+        let s_ref = store.share()
+        provide { LiveStore(s_ref) } {
+            assert StoreBackend.get_message_sender_json("447700900111@s.whatsapp.net", "M_SAVED") is .Some(_)
+        }
+        release_store(move s_ref)
+    }
+}
+
+test "outbound_webhook: HMAC-SHA256 signing and headers" {
+    // RFC 4231 Test Case 2 reference vector.
+    assert sign_webhook_body("Jefe", "what do ya want for nothing?") == "sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+
+    let payload = build_incoming_message_webhook(
+        "447700900111@s.whatsapp.net",
+        "Alice",
+        "447700900111@s.whatsapp.net",
+        "447700900111",
+        "Alice",
+        "3EB0MSG1",
+        "2026-12-24T10:00:00Z",
+        1798106400,
+        "Hello from WhatsApp",
+        "",
+        false,
+    )
+    let raw_body = std.json.encode(payload)
+    assert raw_body == r#"{"event":"message","version":1,"chat_jid":"447700900111@s.whatsapp.net","chat_name":"Alice","sender_jid":"447700900111@s.whatsapp.net","sender_phone":"447700900111","sender_name":"Alice","message_id":"3EB0MSG1","timestamp":"2026-12-24T10:00:00Z","timestamp_unix":1798106400,"text":"Hello from WhatsApp","media_type":null,"is_from_me":false}"#
+
+    // Matches Python hmac.new(b"whsec_test_secret_123", raw_body.encode(), hashlib.sha256).hexdigest().
+    let expected_sig = "sha256=96c3273fc9e52ce77fcb9092cdcbef5146e7769979f945a2d4014a56bb2da76d"
+    assert sign_webhook_body("whsec_test_secret_123", raw_body) == expected_sig
+
+    let signed_cfg = MessageWebhookConfig {
+        url: "https://hooks.example.com/grok-routine",
+        secret: "whsec_test_secret_123",
+        include_self: false,
+    }
+    let req_signed = build_message_webhook_request(signed_cfg, raw_body, payload.event, 1798106405)
+    assert req_signed.url == "https://hooks.example.com/grok-routine"
+    assert req_signed.timeout.connect_ms == MESSAGE_WEBHOOK_TIMEOUT_MS
+    assert req_signed.timeout.total_ms == MESSAGE_WEBHOOK_TIMEOUT_MS
+    assert req_signed.headers.get(WEBHOOK_EVENT_HEADER) == .Some("message")
+    assert req_signed.headers.get(WEBHOOK_TIMESTAMP_HEADER) == .Some("1798106405")
+    assert req_signed.headers.get(WEBHOOK_SIGNATURE_HEADER) == .Some(expected_sig)
+    assert req_signed.headers.get("X-Bridge-Token").is_none()
+
+    // Without secret: signature header is omitted; timestamp and event headers remain.
+    let unsigned_cfg = MessageWebhookConfig {
+        url: "https://hooks.example.com/grok-routine",
+        secret: "",
+        include_self: false,
+    }
+    let req_unsigned = build_message_webhook_request(unsigned_cfg, raw_body, payload.event, 1798106405)
+    assert req_unsigned.headers.get(WEBHOOK_EVENT_HEADER) == .Some("message")
+    assert req_unsigned.headers.get(WEBHOOK_TIMESTAMP_HEADER) == .Some("1798106405")
+    assert req_unsigned.headers.get(WEBHOOK_SIGNATURE_HEADER).is_none()
+    assert req_unsigned.headers.get("X-Bridge-Token").is_none()
+}
+
+test "outbound_webhook: payload building for text, media, group, LID, self, and filtered events" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Fixed } {
+        let dir = std.test.TempDir.with_prefix("wa_wh_payload_")?
+        defer dir.close_quiet()
+        let wa_path = dir.join("whatsapp.db")?
+        let wa_db = bsqlite.Database.open_rw(wa_path)?
+        defer bsqlite.Database.close(move wa_db)
+        let _ = wa_db.exec("""
+            CREATE TABLE whatsmeow_contacts (our_jid TEXT, their_jid TEXT, first_name TEXT, full_name TEXT, push_name TEXT, business_name TEXT);
+            INSERT INTO whatsmeow_contacts VALUES ('447700900999@s.whatsapp.net', '447700900111@s.whatsapp.net', 'Alice', 'Alice Smith', 'Ali', '');
+            CREATE TABLE whatsmeow_lid_map (lid TEXT PRIMARY KEY, pn TEXT UNIQUE NOT NULL);
+            INSERT INTO whatsmeow_lid_map VALUES ('990000000002', '447700900333');
+        """)?
+
+        let st = open_and_migrate(dir.join("messages.db")?, wa_path)?
+        let store = std.sync.Shared.new_mutex(move st)
+        defer release_store(move store)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        defer std.sync.Shared.release_mutex(move typing)
+
+        let wh_cfg = WebhookConfig {
+            enabled: false,
+            message_webhook: MessageWebhookConfig {
+                url: "https://hooks.example.com/routine",
+                secret: "whsec_payload_test",
+                include_self: false,
+            },
+        }
+        let stub_cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(.Post, http.StubMatch.Any, 200u16, "ok"))
+
+        provide { http.Client.Stub(move stub_cfg) } {
+            // 1. Incoming text DM from address-book contact.
+            ingest_engine_event(
+                r#"{"type":"message","id":"DM1","chat_jid":"447700900111@s.whatsapp.net","sender":"447700900111","push_name":"Ali","content":"Hey there","timestamp":"2026-12-24T10:00:00Z","is_from_me":false}"#,
+                store,
+                typing,
+                wh_cfg,
+                true,
+                1_798_106_400_000_000_000,
+            )
+            // 2. Incoming captionless audio message (must still be forwarded with media_type="audio").
+            ingest_engine_event(
+                r#"{"type":"message","id":"AUD1","chat_jid":"447700900111@s.whatsapp.net","sender":"447700900111","push_name":"Ali","content":"","media_type":"audio","timestamp":"2026-12-24T10:01:00Z","is_from_me":false}"#,
+                store,
+                typing,
+                wh_cfg,
+                true,
+                1_798_106_460_000_000_000,
+            )
+            // 3. Group message from sender not in address book (uses group chat_name and sender push_name).
+            ingest_engine_event(
+                r#"{"type":"message","id":"GRP1","chat_jid":"120363000000000001@g.us","chat_name":"Ops Team","sender":"447700900222","push_name":"Bob","content":"Server is up","media_type":"image","timestamp":"2026-12-24T10:02:00Z","is_from_me":false}"#,
+                store,
+                typing,
+                wh_cfg,
+                true,
+                1_798_106_520_000_000_000,
+            )
+            // 4. Unmapped LID DM (sender_phone empty, sender_jid keeps @lid).
+            ingest_engine_event(
+                r#"{"type":"message","id":"LID_UNMAPPED","chat_jid":"990000000001@lid","sender":"990000000001","push_name":"Mystery","content":"Hi via LID","timestamp":"2026-12-24T10:03:00Z","is_from_me":false}"#,
+                store,
+                typing,
+                wh_cfg,
+                true,
+                1_798_106_580_000_000_000,
+            )
+            // 5. Mapped LID DM (resolves canonical phone JID & phone via whatsmeow_lid_map).
+            ingest_engine_event(
+                r#"{"type":"message","id":"LID_MAPPED","chat_jid":"990000000002@lid","sender":"990000000002","push_name":"Dana","content":"Mapped LID","timestamp":"2026-12-24T10:04:00Z","is_from_me":false}"#,
+                store,
+                typing,
+                wh_cfg,
+                true,
+                1_798_106_640_000_000_000,
+            )
+            // Filtered events (must NOT trigger any webhook):
+            // - self-sent message when include_self is false
+            ingest_engine_event(
+                r#"{"type":"message","id":"SELF_SKIP","chat_jid":"447700900111@s.whatsapp.net","sender":"447700900999","content":"My reply","timestamp":"2026-12-24T10:05:00Z","is_from_me":true}"#,
+                store,
+                typing,
+                wh_cfg,
+                true,
+                1_798_106_700_000_000_000,
+            )
+            // - status broadcast
+            ingest_engine_event(
+                r#"{"type":"message","id":"STAT1","chat_jid":"status@broadcast","sender":"447700900111","content":"Story","timestamp":"2026-12-24T10:05:00Z","is_from_me":false}"#,
+                store,
+                typing,
+                wh_cfg,
+                true,
+                1_798_106_700_000_000_000,
+            )
+            // - reaction, edit, revoke, empty protocol traffic, typing
+            ingest_engine_event(
+                r#"{"type":"message","id":"RX1","chat_jid":"447700900111@s.whatsapp.net","sender":"447700900111","is_reaction":true,"reaction_emoji":"👍","reaction_target_id":"DM1","timestamp":"2026-12-24T10:05:00Z","is_from_me":false}"#,
+                store,
+                typing,
+                wh_cfg,
+                true,
+                1_798_106_700_000_000_000,
+            )
+            ingest_engine_event(
+                r#"{"type":"message","id":"ED1","chat_jid":"447700900111@s.whatsapp.net","sender":"447700900111","is_edit":true,"edit_target_id":"DM1","edit_text":"Edited","timestamp":"2026-12-24T10:05:00Z","is_from_me":false}"#,
+                store,
+                typing,
+                wh_cfg,
+                true,
+                1_798_106_700_000_000_000,
+            )
+            ingest_engine_event(
+                r#"{"type":"message","id":"RV1","chat_jid":"447700900111@s.whatsapp.net","sender":"447700900111","is_revoke":true,"revoke_target_id":"DM1","timestamp":"2026-12-24T10:05:00Z","is_from_me":false}"#,
+                store,
+                typing,
+                wh_cfg,
+                true,
+                1_798_106_700_000_000_000,
+            )
+            ingest_engine_event(
+                r#"{"type":"message","id":"PROTO1","chat_jid":"447700900111@s.whatsapp.net","sender":"447700900111","content":"","timestamp":"2026-12-24T10:05:00Z","is_from_me":false}"#,
+                store,
+                typing,
+                wh_cfg,
+                true,
+                1_798_106_700_000_000_000,
+            )
+            ingest_engine_event(
+                r#"{"type":"typing","chat_jid":"447700900111@s.whatsapp.net","sender_jid":"447700900111@s.whatsapp.net","is_typing":true,"media":"text"}"#,
+                store,
+                typing,
+                wh_cfg,
+                true,
+                1_798_106_700_000_000_000,
+            )
+
+            // 6. Self-sent message when include_self is explicitly true.
+            let wh_self = WebhookConfig {
+                enabled: false,
+                message_webhook: MessageWebhookConfig {
+                    url: "https://hooks.example.com/routine",
+                    secret: "whsec_payload_test",
+                    include_self: true,
+                },
+            }
+            ingest_engine_event(
+                r#"{"type":"message","id":"SELF_OK","chat_jid":"447700900111@s.whatsapp.net","sender":"447700900999","push_name":"Chris","content":"Sending from phone","timestamp":"2026-12-24T10:06:00Z","is_from_me":true}"#,
+                store,
+                typing,
+                wh_self,
+                true,
+                1_798_106_760_000_000_000,
+            )
+
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 6u64
+
+            let dm1 = std.json.decode<MessageWebhookPayload>(client_body_text(reqs[0].body))?
+            assert dm1.event == "message"
+            assert dm1.version == 1u32
+            assert dm1.chat_jid == "447700900111@s.whatsapp.net"
+            assert dm1.chat_name == "Alice Smith"
+            assert dm1.sender_jid == "447700900111@s.whatsapp.net"
+            assert dm1.sender_phone == "447700900111"
+            assert dm1.sender_name == "Alice Smith"
+            assert dm1.message_id == "DM1"
+            assert dm1.timestamp == "2026-12-24T10:00:00Z"
+            assert dm1.timestamp_unix == 1798106400
+            assert dm1.text == "Hey there"
+            assert dm1.media_type is .None
+            assert !dm1.is_from_me
+            assert client_body_text(reqs[0].body).contains("\"media_type\":null")
+
+            let aud1 = std.json.decode<MessageWebhookPayload>(client_body_text(reqs[1].body))?
+            assert aud1.message_id == "AUD1"
+            assert aud1.text == ""
+            assert aud1.media_type == .Some("audio")
+
+            let grp1 = std.json.decode<MessageWebhookPayload>(client_body_text(reqs[2].body))?
+            assert grp1.chat_jid == "120363000000000001@g.us"
+            assert grp1.chat_name == "Ops Team"
+            assert grp1.sender_jid == "447700900222@s.whatsapp.net"
+            assert grp1.sender_phone == "447700900222"
+            assert grp1.sender_name == "Bob"
+            assert grp1.media_type == .Some("image")
+
+            let lid_unmapped = std.json.decode<MessageWebhookPayload>(client_body_text(reqs[3].body))?
+            assert lid_unmapped.sender_jid == "990000000001@lid"
+            assert lid_unmapped.sender_phone == ""
+            assert lid_unmapped.sender_name == "Mystery"
+
+            let lid_mapped = std.json.decode<MessageWebhookPayload>(client_body_text(reqs[4].body))?
+            assert lid_mapped.sender_jid == "447700900333@s.whatsapp.net"
+            assert lid_mapped.sender_phone == "447700900333"
+            assert lid_mapped.sender_name == "Dana"
+
+            let self_ok = std.json.decode<MessageWebhookPayload>(client_body_text(reqs[5].body))?
+            assert self_ok.message_id == "SELF_OK"
+            assert self_ok.chat_name == "Alice Smith"
+            assert self_ok.sender_jid == "447700900999@s.whatsapp.net"
+            assert self_ok.sender_phone == "447700900999"
+            assert self_ok.sender_name == "Chris"
+            assert self_ok.is_from_me
+        }
+    }
+}
+
+test "outbound_webhook: bounded retry, non-retryable 4xx, and secret-safe failure logs" {
+    let payload = build_incoming_message_webhook(
+        "447700900111@s.whatsapp.net",
+        "Alice",
+        "447700900111@s.whatsapp.net",
+        "447700900111",
+        "Alice",
+        "RETRY_1",
+        "2026-12-24T10:00:00Z",
+        1798106400,
+        "Hello",
+        "",
+        false,
+    )
+    let cfg = MessageWebhookConfig {
+        url: "https://hooks.example.com/trigger?token=url-secret-xyz",
+        secret: "super-secret-hmac-key-999",
+        include_self: false,
+    }
+
+    // 1. Transient 503 -> 429 -> 200 succeeds on attempt 3 with 250ms + 500ms = 750ms backoff.
+    let seq_state = std.sync.Shared.new_mutex(SeqClientState { statuses: [503u16, 429u16, 200u16] })
+    defer std.sync.Shared.release_mutex(move seq_state)
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { SequenceClient(seq_state) } {
+            let res = dispatch_outbound_message_webhook(cfg, payload)
+            assert res.delivered
+            assert res.status == 200u16
+            assert res.attempts == 3u64
+            assert std.sys.Clock.Test.reading() == 750_000_000u64
+        }
+    }
+
+    // 2. Non-retryable 401 stops after 1 attempt with zero backoff.
+    let stub_401 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, http.StubMatch.Any, 401u16, "unauthorized"))
+    provide { std.sys.Clock.Test, http.Client.Stub(move stub_401) } {
+        let res = dispatch_outbound_message_webhook(cfg, payload)
+        assert !res.delivered
+        assert res.status == 401u16
+        assert res.attempts == 1u64
+        assert http.ClientStubCtrl.request_count() == 1u64
+        assert std.sys.Clock.Test.reading() == 0u64
+    }
+
+    // 3. Persistent timeout retries up to MESSAGE_WEBHOOK_MAX_ATTEMPTS and never leaks secret or URL token.
+    let stub_timeout = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.err(.Post, http.StubMatch.Any, http.RequestError.Timeout { phase: .Header }))
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(move stub_timeout) } {
+        let dir = std.test.TempDir.with_prefix("wa_wh_log_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let store = std.sync.Shared.new_mutex(move st)
+        defer release_store(move store)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        defer std.sync.Shared.release_mutex(move typing)
+
+        let wh_cfg = WebhookConfig {
+            enabled: false,
+            message_webhook: cfg,
+        }
+        ingest_engine_event(
+            r#"{"type":"message","id":"FAIL_SAFE_1","chat_jid":"447700900111@s.whatsapp.net","sender":"447700900111","push_name":"Alice","content":"Test","timestamp":"2026-12-24T10:00:00Z","is_from_me":false}"#,
+            store,
+            typing,
+            wh_cfg,
+            true,
+            1_798_106_400_000_000_000,
+        )
+        assert http.ClientStubCtrl.request_count() == MESSAGE_WEBHOOK_MAX_ATTEMPTS
+        let err_log = std.sys.Stdio.Capture.stderr_text()?
+        assert err_log.contains("FAIL_SAFE_1")
+        assert err_log.contains("3 attempt(s)")
+        assert err_log.contains("request timed out")
+        assert !err_log.contains("super-secret-hmac-key-999")
+        assert !err_log.contains("url-secret-xyz")
+        assert !err_log.contains("sha256=")
+    }
+}
+
+test "outbound_webhook: async event loop delivers messages and survives webhook failures" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        std.sys.Clock.Test.advance(std.time.seconds(1798106405))
+        let dir = std.test.TempDir.with_prefix("wa_wh_async_")?
+        defer dir.close_quiet()
+        let st = open_and_migrate(dir.join("messages.db")?, dir.join("whatsapp.db")?)?
+        let store = std.sync.Shared.new_mutex(move st)
+        defer release_store(move store)
+        let typing = std.sync.Shared.new_mutex(TypingStore.new())
+        defer std.sync.Shared.release_mutex(move typing)
+        let engine_state = std.sync.Shared.new_mutex(MockEngineState.new())
+        defer std.sync.Shared.release_mutex(move engine_state)
+
+        engine_state.with_mutex { mut m =>
+            m.events.push(r#"{"type":"message","id":"ASYNC_1","chat_jid":"447700900111@s.whatsapp.net","sender":"447700900111","push_name":"Alice","content":"First","timestamp":"2026-12-24T10:00:00Z","is_from_me":false}"#)
+            m.events.push(r#"{"type":"message","id":"ASYNC_2","chat_jid":"447700900111@s.whatsapp.net","sender":"447700900111","push_name":"Alice","content":"Second","timestamp":"2026-12-24T10:00:05Z","is_from_me":false}"#)
+        }
+
+        // First message fails (500 x3), second succeeds (200): bridge must save both and never crash.
+        let seq = std.sync.Shared.new_mutex(SeqClientState { statuses: [500u16, 500u16, 500u16, 200u16] })
+        defer std.sync.Shared.release_mutex(move seq)
+        let stop = std.sync.Shared.new_atomic(true)
+        defer std.sync.Shared.release_atomic(move stop)
+        let wh_cfg = WebhookConfig {
+            enabled: false,
+            message_webhook: MessageWebhookConfig {
+                url: "https://hooks.example.com/grok",
+                secret: "whsec_async_test",
+                include_self: false,
+            },
+        }
+        provide { MockEngine(engine_state), http.Client.Stub(http.ClientStubConfig.empty()) } {
+            provide { SequenceClient(seq) } {
+                run_event_loop(stop, store, typing, wh_cfg, false, false)
+            }
+        }
+
+        // Both messages persisted in SQLite.
+        let s_ref = store.share()
+        provide { LiveStore(s_ref) } {
+            assert StoreBackend.get_message_sender_json("447700900111@s.whatsapp.net", "ASYNC_1") is .Some(_)
+            assert StoreBackend.get_message_sender_json("447700900111@s.whatsapp.net", "ASYNC_2") is .Some(_)
+        }
+        release_store(move s_ref)
+
+        // 3 failed attempts for ASYNC_1 + 1 successful attempt for ASYNC_2 = 4 HTTP calls.
+        seq.with_mutex { s =>
+            assert s.calls.len() == 4u64
+            let last_body = client_body_text(s.calls[3].body)
+            assert last_body.contains("\"message_id\":\"ASYNC_2\"")
+            assert s.calls[3].headers.get(WEBHOOK_SIGNATURE_HEADER) == .Some(sign_webhook_body("whsec_async_test", last_body))
+            assert s.calls[3].headers.get(WEBHOOK_EVENT_HEADER) == .Some("message")
+            assert s.calls[3].headers.get(WEBHOOK_TIMESTAMP_HEADER) is .Some(_)
+        }
+        let err_log = std.sys.Stdio.Capture.stderr_text()?
+        assert err_log.contains("ASYNC_1")
+        assert !err_log.contains("whsec_async_test")
+    }
+}

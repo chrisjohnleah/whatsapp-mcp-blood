@@ -176,10 +176,13 @@ With one client only, `"args": ["serve"]` runs both in that process and needs no
 | `WHATSAPP_BRIDGE_TOKEN` | `.bridge-token` beside `WHATSMEOW_DB_PATH` | Bearer token for bridge REST auth (auto-generated mode `0600` if missing; env override must be ≥ 16 chars) |
 | `WHATSAPP_MEDIA_ROOTS` | `~/.local/share/whatsapp-mcp/outbox` | Colon-separated directories allowed for outbound `media_path` |
 | `WHATSAPP_DEVICE_NAME` | `whatsmeow` | Linked-device label (pair time only) |
-| `WEBHOOK_URL` | `http://localhost:8769/whatsapp/webhook` | Outbound webhook POST URL (`X-Bridge-Token` header sent only when explicitly set) |
-| `WEBHOOK_ENABLED` | `true` | Set to `false` to disable outbound webhooks |
+| `WEBHOOK_URL` | `http://localhost:8769/whatsapp/webhook` | Legacy AutoHub outbound webhook POST URL (`X-Bridge-Token` header sent only when explicitly set) |
+| `WEBHOOK_ENABLED` | `true` | Set to `false` to disable legacy AutoHub outbound webhooks |
+| `WHATSAPP_WEBHOOK_URL` | unset (off) | Opt-in outbound JSON webhook URL for incoming messages (disabled when unset; never sends `X-Bridge-Token`) |
+| `WHATSAPP_WEBHOOK_SECRET` | unset | Optional HMAC-SHA256 signing secret for `WHATSAPP_WEBHOOK_URL` (`X-Webhook-Signature: sha256=<hex>`) |
+| `WHATSAPP_WEBHOOK_INCLUDE_SELF` | `false` | Set to `true` to also send `is_from_me: true` messages to `WHATSAPP_WEBHOOK_URL` |
 | `WHATSAPP_AUTO_DOWNLOAD_MEDIA` | `true` | Automatically download incoming media |
-| `FORWARD_SELF` | `true` | Forward self-sent messages to webhooks |
+| `FORWARD_SELF` | `true` | Forward self-sent messages to legacy `WEBHOOK_URL` |
 | `WA_ALLOW_OWN_MESSAGE_CHANGES` | `false` | Set to `1` to expose `edit_message` and `delete_message` (24 tools vs 22 default) |
 | `WA_OFFLINE_MOCK` | `false` | Same as `--offline`: use mock connected engine instead of `whatsmeow` |
 | `WA_MOCK_EVENTS_DIR`, `WA_MOCK_SEND_LOG`, `WA_MOCK_DELAY_MS` | unset | `bridge --offline` only: feed engine events from files, log sends, slow sends and downloads (tests) |
@@ -187,6 +190,106 @@ With one client only, `"args": ["serve"]` runs both in that process and needs no
 | `WHATSAPP_MCP_HOST` | `127.0.0.1` | Where `http` and `sse` listen (IPv4 or `localhost`) |
 | `WHATSAPP_MCP_PORT` | `8000` | Port for `http` and `sse` |
 | `WHATSAPP_PARENT_WATCHDOG_S` | `30` | How often stdio `mcp` checks its parent is still there |
+
+### Outbound Message Webhooks (`WHATSAPP_WEBHOOK_URL`)
+
+The bridge supports opt-in JSON webhooks for new WhatsApp messages so an external consumer (such as a Grok Bot webhook routine) can wake on incoming messages instead of polling.
+
+This builds on the existing async webhook queue (`webhook.blood` and `post_webhooks` in `bridge_wiring.blood`) while keeping the legacy AutoHub webhook (`WEBHOOK_URL` / `WEBHOOK_ENABLED` / `FORWARD_SELF`) completely unchanged.
+
+#### Configuration
+
+- `WHATSAPP_WEBHOOK_URL` (unset by default): Target HTTP/HTTPS URL to POST JSON payloads to. When unset or blank, the feature is disabled and bridge behaviour is unchanged. Never attaches `X-Bridge-Token`.
+- `WHATSAPP_WEBHOOK_SECRET` (optional, unset by default): Shared secret used to sign the exact raw UTF-8 request body with HMAC-SHA256. Never logged.
+- `WHATSAPP_WEBHOOK_INCLUDE_SELF` (optional, default `false`): Self-sent (`is_from_me: true`) messages are **skipped by default** so automated responders do not wake on their own replies. Set `WHATSAPP_WEBHOOK_INCLUDE_SELF=true` to include them (they are always flagged with `"is_from_me": true`).
+
+To point the bridge at a webhook URL (for example a Grok Bot webhook routine):
+
+```bash
+WHATSAPP_WEBHOOK_URL="https://hooks.example.com/your-routine-endpoint" \
+WHATSAPP_WEBHOOK_SECRET="your-shared-secret" \
+WEBHOOK_ENABLED=false \
+./whatsapp-mcp-blood bridge
+```
+
+(If you also run AutoHub on `WEBHOOK_URL`, omit `WEBHOOK_ENABLED=false`; both targets share the same background queue.)
+
+#### Delivery Behaviour
+
+- **Async & non-blocking:** Dispatched from the bridge's background webhook queue (`WEBHOOK_QUEUE = 1000`), never blocking WhatsApp event intake or SQLite persistence.
+- **Short timeout & bounded retry:** 5-second timeout per attempt (`connect`, `headers`, `idle`, `total`), up to 3 total attempts with exponential backoff (`250 ms`, `500 ms`) on network/timeout errors, HTTP `429`, and HTTP `5xx`. Non-retryable `4xx` responses stop after 1 attempt. HTTP `3xx` redirects are never followed.
+- **Safe failure logging:** Failed deliveries log only the message ID, attempt count, and sanitized reason to `stderr` — never the secret, signature, or raw URL credentials/query parameters.
+- **Event filtering:** Sends live text and media messages (including captionless audio, images, videos, documents, and stickers). Skips status broadcasts (`status@broadcast`), typing indicators, reactions, edits, revokes, empty protocol traffic, and history sync backfills.
+
+#### Headers
+
+| Header | Presence | Value |
+|---|---|---|
+| `Content-Type` | Always | `application/json` |
+| `X-Webhook-Event` | Always | `message` |
+| `X-Webhook-Timestamp` | Always | Unix timestamp in seconds when the delivery attempt was sent (e.g. `1798106405`) |
+| `X-Webhook-Signature` | Only when `WHATSAPP_WEBHOOK_SECRET` is set | `sha256=<64-char lowercase hex HMAC-SHA256 of raw UTF-8 body>` |
+
+#### Payload Example
+
+```json
+{
+  "event": "message",
+  "version": 1,
+  "chat_jid": "447700900111@s.whatsapp.net",
+  "chat_name": "Alice Smith",
+  "sender_jid": "447700900111@s.whatsapp.net",
+  "sender_phone": "447700900111",
+  "sender_name": "Alice Smith",
+  "message_id": "3EB0MSG1",
+  "timestamp": "2026-12-24T10:00:00Z",
+  "timestamp_unix": 1798106400,
+  "text": "Hello from WhatsApp",
+  "media_type": null,
+  "is_from_me": false
+}
+```
+
+- `media_type` is `null` for text-only messages, or `"image"`, `"video"`, `"audio"`, `"document"`, `"sticker"` for media messages.
+- `sender_phone` is `""` when WhatsApp only supplied an unmapped `@lid` identifier; mapped LIDs resolve to their canonical phone JID and number.
+
+#### Signature Verification Example
+
+Verify `X-Webhook-Signature` against the **exact raw request body bytes** using a constant-time comparison. For replay protection, you can also check `X-Webhook-Timestamp` and the signed `timestamp_unix` field in the JSON body against the current time (for example rejecting deliveries older than 5 minutes):
+
+```python
+import hashlib
+import hmac
+import time
+
+def verify_whatsapp_webhook(secret: str, raw_body: bytes, sig_header: str, ts_header: str, max_age_s: int = 300) -> bool:
+    if not sig_header.startswith("sha256="):
+        return False
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig_header):
+        return False
+    try:
+        if abs(int(time.time()) - int(ts_header)) > max_age_s:
+            return False
+    except ValueError:
+        return False
+    return True
+```
+
+```javascript
+import crypto from "node:crypto";
+
+export function verifyWhatsAppWebhook(secret, rawBody, sigHeader, tsHeader, maxAgeSec = 300) {
+  if (!sigHeader?.startsWith("sha256=")) return false;
+  const expected = "sha256=" + crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(sigHeader, "utf8");
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  const ts = Number(tsHeader);
+  if (!Number.isFinite(ts) || Math.abs(Math.floor(Date.now() / 1000) - ts) > maxAgeSec) return false;
+  return true;
+}
+```
 
 ### Events the database will not take
 
